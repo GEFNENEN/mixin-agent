@@ -368,6 +368,17 @@ impl Worker {
         let runtime = Arc::clone(&self.ledger);
         let core = Arc::clone(&self.core);
         let events = Arc::clone(&self.events);
+        // Publish the claimed slot before the child starts. The roster summary
+        // already flips `reviewing` at this point; without this event the
+        // in-session chip and transcript scan stay stale until the first chunk
+        // finishes.
+        emit_ledger_state_changed(
+            &self.core,
+            &self.events,
+            &start.store.session_id(),
+            start.ledger.revision,
+            start.ledger.generation,
+        );
         tokio::spawn(async move {
             let runner = ReviewChildRunner::new(children);
             let session_id = start.store.session_id().to_string();
@@ -883,6 +894,11 @@ async fn run_automatic_review(
     let session_id = start.store.session_id().to_string();
     let generation = start.ledger.generation;
     let mut revision = start.ledger.revision;
+    // The automatic review starts from the turn-settled path, not a client
+    // command, so it must publish the claimed slot itself. The roster summary
+    // is already `reviewing`; this event keeps the in-session chip and scan
+    // in step instead of waiting for the child's first commit.
+    emit_ledger_state_changed(&core, &events, &session_id, revision, generation);
     let verification = verification_targets.as_deref();
     let (prompt, context) = match verification {
         Some(targets) => (
