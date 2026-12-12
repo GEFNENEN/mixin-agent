@@ -107,8 +107,7 @@ pub use command::{
     CycleDirection, DaemonCommand, DaemonCommandEnvelope, DaemonCommandFrameType,
     DaemonCommandWire, DaemonReviewDecision, DaemonReviewModel, DaemonReviewOverride,
     DaemonSessionLifecycle, ForkPosition, PromptInput, ReviewOutputLanguage, StreamingBehavior,
-    TranscriptPage,
-    ACTIVITY_POLL_INTERVAL,
+    TranscriptPage, ACTIVITY_POLL_INTERVAL,
 };
 pub use outbound::{
     DaemonClosingReason, DaemonErrorInfo, DaemonEventEnvelope, DaemonOutbound,

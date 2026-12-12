@@ -660,9 +660,7 @@ impl LedgerRuntime {
         let ledger = store
             .load()
             .map_err(|error| LedgerAuditError::Unavailable(error.reason()))?;
-        if trigger == LedgerAuditTrigger::Automatic
-            && !ledger.effective_review_enabled(&settings)
-        {
+        if trigger == LedgerAuditTrigger::Automatic && !ledger.effective_review_enabled(&settings) {
             return Err(LedgerAuditError::Disabled);
         }
         let mut state = lock(&self.state);

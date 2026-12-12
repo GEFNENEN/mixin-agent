@@ -192,15 +192,11 @@ impl Worker {
         }
         let enable = match parse_override_value(payload, "enableOverride") {
             Ok(value) => value,
-            Err(error) => {
-                return response_failure(None, "review_update_session", &error, None)
-            }
+            Err(error) => return response_failure(None, "review_update_session", &error, None),
         };
         let verify = match parse_override_value(payload, "verifyOverride") {
             Ok(value) => value,
-            Err(error) => {
-                return response_failure(None, "review_update_session", &error, None)
-            }
+            Err(error) => return response_failure(None, "review_update_session", &error, None),
         };
         let changed = match self.ledger.update_session_overrides(enable, verify) {
             Ok(changed) => changed,
