@@ -1,7 +1,7 @@
 //! Native review settings: the connection-level reviewer model, reasoning,
-//! format retries, output language, audit window, and the two automatic
-//! switches. Review runs inherit the model's own output budget and have no
-//! parent-imposed wall-clock timeout.
+//! format retries, output language, and the two automatic switches. Review
+//! runs inherit the model's own output budget and have no parent-imposed
+//! wall-clock timeout.
 //!
 //! Settings live daemon-side at `<agent-dir>/review-settings.json` and apply
 //! to every session on that connection. The two automatic switches are the
@@ -19,7 +19,6 @@ use pa_types::ai::ModelThinkingLevel;
 use pa_types::daemon::{DaemonReviewModel, ReviewOutputLanguage};
 use serde::{Deserialize, Serialize};
 
-use super::ledger::REVIEW_AUDIT_DEFAULT_WINDOW_TURNS;
 use super::limits::{REVIEW_DEFAULT_FORMAT_RETRIES, REVIEW_MAX_FORMAT_RETRIES};
 use super::schema::now_ms;
 
@@ -31,10 +30,6 @@ pub const REVIEW_SETTINGS_FILE_NAME: &str = "review-settings.json";
 
 fn default_format_retries() -> u64 {
     REVIEW_DEFAULT_FORMAT_RETRIES
-}
-
-fn default_audit_window() -> u32 {
-    REVIEW_AUDIT_DEFAULT_WINDOW_TURNS
 }
 
 const LOCK_STALE_MS: u64 = 10_000;
@@ -77,10 +72,6 @@ pub struct ConnectionReviewSettings {
     /// evidence stay unchanged.
     #[serde(default)]
     pub output_language: ReviewOutputLanguage,
-    /// The default manual-audit window in turns. `0` audits the whole
-    /// session; `N` audits the last `N` turns.
-    #[serde(default = "default_audit_window")]
-    pub audit_window: u32,
     /// The default for whether every completed agent turn starts one
     /// automatic last-turn review child. Inherit sessions follow it live;
     /// fixed sessions ignore it. Off by default; manual Audit does not
@@ -103,7 +94,6 @@ impl Default for ConnectionReviewSettings {
             model: None,
             format_retries: REVIEW_DEFAULT_FORMAT_RETRIES,
             output_language: ReviewOutputLanguage::Auto,
-            audit_window: REVIEW_AUDIT_DEFAULT_WINDOW_TURNS,
             default_enabled: false,
             verify_fixes_enabled: false,
             updated_at: 0,
@@ -121,7 +111,6 @@ impl ConnectionReviewSettings {
             model: self.model.as_ref().map(ReviewModelSetting::to_wire),
             format_retries: self.format_retries,
             output_language: self.output_language,
-            audit_window: self.audit_window,
             default_enabled: self.default_enabled,
             verify_fixes_enabled: self.verify_fixes_enabled,
             configured: self.model.is_some(),
@@ -137,7 +126,6 @@ pub struct ReviewSettingsView {
     pub model: Option<DaemonReviewModel>,
     pub format_retries: u64,
     pub output_language: ReviewOutputLanguage,
-    pub audit_window: u32,
     /// The connection default that inherit sessions follow live.
     pub default_enabled: bool,
     /// The connection default for automatic Fix verification; inert while
@@ -155,7 +143,6 @@ pub struct ReviewSettingsUpdate {
     pub model: Option<Option<ReviewModelSetting>>,
     pub format_retries: Option<u64>,
     pub output_language: Option<ReviewOutputLanguage>,
-    pub audit_window: Option<u32>,
     pub default_enabled: Option<bool>,
     pub verify_fixes_enabled: Option<bool>,
 }
@@ -214,9 +201,6 @@ pub fn update_connection_settings(
     }
     if let Some(output_language) = update.output_language {
         settings.output_language = output_language;
-    }
-    if let Some(audit_window) = update.audit_window {
-        settings.audit_window = audit_window;
     }
     if let Some(default_enabled) = update.default_enabled {
         settings.default_enabled = default_enabled;

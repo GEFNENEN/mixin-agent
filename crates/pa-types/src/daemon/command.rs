@@ -1019,9 +1019,8 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
-    /// Manual Audit now (#71): audit one session window against the current
-    /// ledger. `window` is a free non-negative integer: `0` audits the whole
-    /// session, `N` the last `N` turns, and an absent value uses the default.
+    /// Manual Audit now (#71): re-audit the last completed agent turn against
+    /// the current ledger. The command carries no scope arguments.
     ReviewAuditNow {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -1076,8 +1075,8 @@ pub enum DaemonCommand {
         rest: JsonMap,
     },
     /// The connection-level reviewer settings: model, reasoning, format
-    /// retries, prose language, audit window, and the two automatic switches.
-    /// Connection-scoped, so it carries no session selector.
+    /// retries, prose language, and the two automatic switches. Connection-
+    /// scoped, so it carries no session selector.
     ReviewGetSettings {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -1103,9 +1102,6 @@ pub enum DaemonCommand {
         /// Human-readable review prose language. Absent keeps the stored value.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output_language: Option<ReviewOutputLanguage>,
-        /// The default manual-audit window in turns; `0` is the whole session.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        audit_window: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_enabled: Option<bool>,
         /// Whether automatic review may verify a Fix turn's target findings.

@@ -28,10 +28,10 @@ pub use apply::{
     LedgerOperation,
 };
 pub use audit::{
-    audit_selection, audit_turn_selection, build_context, build_fix_verification_context,
-    combine_audit_summaries, parse_proposal, AuditChunk, AuditSelection, LedgerAuditError,
-    LedgerAuditResult, LedgerAuditStart, LedgerAuditStatus, LedgerAuditTrigger, LedgerRuntime,
-    AUTOMATIC_REVIEW_PROMPT, FIX_VERIFICATION_PROMPT, MANUAL_AUDIT_PROMPT,
+    audit_last_turn_selection, audit_turn_selection, bounded_audit_summary, build_context,
+    build_fix_verification_context, parse_proposal, AuditSelection, AuditTurnContext,
+    LedgerAuditError, LedgerAuditResult, LedgerAuditStart, LedgerAuditStatus, LedgerAuditTrigger,
+    LedgerRuntime, AUTOMATIC_REVIEW_PROMPT, FIX_VERIFICATION_PROMPT, MANUAL_AUDIT_PROMPT,
 };
 pub use fix::{
     begin_fix, delete_finding, fix_turn_message, settle_fix, FixStart, LedgerActionError,
@@ -40,7 +40,7 @@ pub use fix::{
 pub use schema::{
     canonical_ledger_key, dedupe_evidence, finding_is_stale, migrate_legacy_state,
     LedgerActiveAudit, LedgerFinding, LedgerFindingStatus, LedgerFindingView, LedgerLastAudit,
-    LedgerSnapshot, ReviewLedger, REVIEW_AUDIT_DEFAULT_WINDOW_TURNS, REVIEW_LEDGER_EVIDENCE_CAP,
-    REVIEW_LEDGER_MAX_BYTES, REVIEW_LEDGER_SCHEMA_VERSION,
+    LedgerSnapshot, ReviewLedger, REVIEW_LEDGER_EVIDENCE_CAP, REVIEW_LEDGER_MAX_BYTES,
+    REVIEW_LEDGER_SCHEMA_VERSION,
 };
 pub use store::{LedgerStore, LedgerStoreError};

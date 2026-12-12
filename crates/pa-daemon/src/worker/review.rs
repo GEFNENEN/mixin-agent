@@ -24,8 +24,8 @@ use super::{
 };
 use crate::protocol::DaemonResponse;
 use crate::review::ledger::{
-    audit_selection, audit_turn_selection, build_context, build_fix_verification_context,
-    combine_audit_summaries, fix_turn_message, parse_proposal, LedgerApplyPolicy,
+    audit_last_turn_selection, audit_turn_selection, bounded_audit_summary, build_context,
+    build_fix_verification_context, fix_turn_message, parse_proposal, LedgerApplyPolicy,
     LedgerAuditResult, LedgerAuditStatus, LedgerAuditTrigger, LedgerDelete, LedgerFinding,
     AUTOMATIC_REVIEW_PROMPT, FIX_VERIFICATION_PROMPT, MANUAL_AUDIT_PROMPT,
 };
@@ -232,40 +232,14 @@ impl Worker {
         )
     }
 
-    /// `review_audit_now`: audit a free non-negative window. `0` means the
-    /// whole session, `N > 0` the last `N` turns, and a missing window uses
-    /// the default. The selected turns are split into deterministic ranges;
-    /// one hidden review child runs per chunk and each valid `ledger.apply`
-    /// proposal commits atomically. A later chunk failure keeps earlier
-    /// commits and reports a partial audit.
-    pub(crate) async fn handle_review_audit_now(&self, payload: &Value) -> DaemonResponse {
+    /// `review_audit_now`: re-audit the last completed agent turn. The daemon
+    /// pins that turn from the current compacted transcript; there is no
+    /// window, focus, or chunking argument. One hidden review child runs and its
+    /// valid `ledger.apply` proposal commits atomically.
+    pub(crate) async fn handle_review_audit_now(&self, _payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("review_audit_now") {
             return response;
         }
-        let window = match payload.get("window") {
-            None | Some(Value::Null) => self.ledger.default_audit_window(),
-            Some(Value::Number(number)) => {
-                match number.as_u64().and_then(|value| u32::try_from(value).ok()) {
-                    Some(window) => window,
-                    None => {
-                        return response_failure(
-                            None,
-                            "review_audit_now",
-                            "review_audit_now window must be a non-negative integer",
-                            None,
-                        )
-                    }
-                }
-            }
-            Some(_) => {
-                return response_failure(
-                    None,
-                    "review_audit_now",
-                    "review_audit_now window must be a non-negative integer",
-                    None,
-                )
-            }
-        };
         // Manual Audit has priority: cancel an in-flight automatic last-turn
         // child and let its slot close before this run claims it. The
         // automatic result is transient and never blocks an explicit audit.
@@ -322,10 +296,9 @@ impl Worker {
                 .map_or_else(Vec::default, crate::session_store::SessionFile::messages);
             (core.cwd.clone(), messages)
         };
-        let selection = audit_selection(&messages, window);
-        if selection.chunks.is_empty() {
+        let Some(turn) = audit_last_turn_selection(&messages).turn else {
             self.ledger
-                .mark_nothing_to_review(LedgerAuditTrigger::Manual, window);
+                .mark_nothing_to_review(LedgerAuditTrigger::Manual);
             let snapshot = self.ledger.snapshot(Path::new(&cwd), "");
             emit_ledger_state_changed(
                 &self.core,
@@ -339,7 +312,7 @@ impl Worker {
                 "review_audit_now",
                 Some(json!({ "status": "nothing_to_review" })),
             );
-        }
+        };
         let Some(children) = self
             .agent_engine
             .as_ref()
@@ -353,20 +326,18 @@ impl Worker {
             );
         };
         let fingerprint = current_workspace_fingerprint(Path::new(&cwd)).await;
-        let start = match self.ledger.begin(window, fingerprint) {
+        let start = match self.ledger.begin(fingerprint) {
             Ok(start) => start,
             Err(error) => {
                 return response_failure(None, "review_audit_now", &error.reason(), None);
             }
         };
-        let chunks = selection.chunks;
-        let chunks_total = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
         let runtime = Arc::clone(&self.ledger);
         let core = Arc::clone(&self.core);
         let events = Arc::clone(&self.events);
         // Publish the claimed slot before the child starts. The roster summary
         // already flips `reviewing` at this point; without this event the
-        // in-session chip and transcript scan stay stale until the first chunk
+        // in-session chip and transcript scan stay stale until the child
         // finishes.
         emit_ledger_state_changed(
             &self.core,
@@ -378,146 +349,78 @@ impl Worker {
         tokio::spawn(async move {
             let runner = ReviewChildRunner::new(children);
             let session_id = start.store.session_id().to_string();
-            let mut current = start.ledger.clone();
-            let generation = current.generation;
-            let mut revision = current.revision;
-            let mut operations = 0usize;
-            let mut chunks_completed = 0u32;
-            let mut summaries: Vec<String> = Vec::new();
-            let mut failure: Option<(LedgerAuditStatus, String)> = None;
-            for chunk in chunks {
-                let context = build_context(
-                    &current,
-                    Path::new(&cwd),
-                    &start.fingerprint,
-                    LedgerAuditTrigger::Manual,
-                    window,
-                    &chunk,
-                );
-                let mut request = ReviewChildRequest::new(MANUAL_AUDIT_PROMPT, context);
-                request.model = start.model_selector();
-                request.thinking = start.thinking();
-                request.cwd = Some(cwd.clone());
-                request.format_retries = start.settings.format_retries;
-                request.output_language = start.settings.output_language;
-                let outcome = match run_review_child(&runner, request, &start.cancel).await {
-                    Ok(outcome) => outcome,
-                    Err(error) => {
-                        failure = Some((
-                            LedgerAuditStatus::Failed,
-                            format!(
-                                "chunk {}/{} could not run: {error}",
-                                chunk.index, chunks_total
-                            ),
-                        ));
-                        break;
-                    }
-                };
-                if outcome.status != ReviewChildStatus::Completed {
-                    let status = match outcome.status {
-                        ReviewChildStatus::Cancelled => LedgerAuditStatus::Cancelled,
-                        ReviewChildStatus::Failed => LedgerAuditStatus::Failed,
-                        ReviewChildStatus::Completed => {
-                            unreachable!("completed children are handled above")
-                        }
-                    };
-                    let error = outcome.error.unwrap_or_else(|| {
-                        format!(
-                            "chunk {}/{} ended without a reason",
-                            chunk.index, chunks_total
-                        )
-                    });
-                    failure = Some((
-                        status,
-                        format!("chunk {}/{}: {error}", chunk.index, chunks_total),
-                    ));
-                    break;
-                }
-                let Some(answer) = outcome.answer else {
-                    failure = Some((
-                        LedgerAuditStatus::Failed,
-                        format!(
-                            "chunk {}/{} ended without a final answer",
-                            chunk.index, chunks_total
-                        ),
-                    ));
-                    break;
-                };
-                let proposal = match parse_proposal(&answer) {
-                    Ok(proposal) => proposal,
-                    Err(error) => {
-                        failure = Some((
-                            LedgerAuditStatus::InvalidProposal,
-                            format!("chunk {}/{}: {error}", chunk.index, chunks_total),
-                        ));
-                        break;
-                    }
-                };
-                match start.store.apply(
-                    &proposal,
-                    LedgerApplyPolicy::ManualAudit,
-                    None,
-                    &start.fingerprint,
-                ) {
-                    Ok(applied) => {
-                        revision = applied.revision;
-                        operations += applied.operations;
-                        if let Some(summary) = applied.summary {
-                            summaries.push(summary);
-                        }
-                        chunks_completed = chunks_completed.saturating_add(1);
-                        emit_ledger_state_changed(
-                            &core,
-                            &events,
-                            &session_id,
-                            revision,
-                            generation,
-                        );
-                        match start.store.load() {
-                            Ok(next) => current = next,
-                            Err(error) => {
-                                failure = Some((
-                                    LedgerAuditStatus::Failed,
-                                    format!(
-                                        "chunk {}/{} applied but the ledger could not be reloaded: {}",
-                                        chunk.index,
-                                        chunks_total,
-                                        error.reason()
-                                    ),
-                                ));
-                                break;
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        failure = Some((
-                            LedgerAuditStatus::InvalidProposal,
-                            format!("chunk {}/{}: {}", chunk.index, chunks_total, error.reason()),
-                        ));
-                        break;
-                    }
-                }
-            }
-            let status = match &failure {
-                None => LedgerAuditStatus::Done,
-                Some((status, _))
-                    if chunks_completed == 0 || *status == LedgerAuditStatus::Cancelled =>
-                {
-                    *status
-                }
-                Some(_) => LedgerAuditStatus::Partial,
-            };
-            let result = LedgerAuditResult {
+            let generation = start.ledger.generation;
+            let mut revision = start.ledger.revision;
+            let context = build_context(
+                &start.ledger,
+                Path::new(&cwd),
+                &start.fingerprint,
+                LedgerAuditTrigger::Manual,
+                &turn,
+            );
+            let mut request = ReviewChildRequest::new(MANUAL_AUDIT_PROMPT, context);
+            request.model = start.model_selector();
+            request.thinking = start.thinking();
+            request.cwd = Some(cwd);
+            request.format_retries = start.settings.format_retries;
+            request.output_language = start.settings.output_language;
+            let mut result = LedgerAuditResult {
                 trigger: LedgerAuditTrigger::Manual,
-                status,
-                finished_at: crate::review::now_ms(),
-                window,
-                chunks_total,
-                chunks_completed,
-                summary: combine_audit_summaries(&summaries),
-                error: failure.map(|(_, error)| error),
-                operations,
+                status: LedgerAuditStatus::Failed,
+                finished_at: 0,
+                summary: None,
+                error: None,
+                operations: 0,
             };
+            match run_review_child(&runner, request, &start.cancel).await {
+                Err(error) => {
+                    result.error = Some(format!("the review child could not run: {error}"));
+                }
+                Ok(outcome) => match outcome.status {
+                    ReviewChildStatus::Completed => {
+                        if let Some(answer) = outcome.answer {
+                            match parse_proposal(&answer) {
+                                Ok(proposal) => match start.store.apply(
+                                    &proposal,
+                                    LedgerApplyPolicy::ManualAudit,
+                                    None,
+                                    &start.fingerprint,
+                                ) {
+                                    Ok(applied) => {
+                                        revision = applied.revision;
+                                        result.operations = applied.operations;
+                                        result.summary = bounded_audit_summary(applied.summary);
+                                        result.status = LedgerAuditStatus::Done;
+                                    }
+                                    Err(error) => {
+                                        result.status = LedgerAuditStatus::InvalidProposal;
+                                        result.error = Some(error.reason());
+                                    }
+                                },
+                                Err(error) => {
+                                    result.status = LedgerAuditStatus::InvalidProposal;
+                                    result.error = Some(error);
+                                }
+                            }
+                        } else {
+                            result.error =
+                                Some("the review child ended without a final answer".to_string());
+                        }
+                    }
+                    ReviewChildStatus::Cancelled => {
+                        result.status = LedgerAuditStatus::Cancelled;
+                        result.error = outcome
+                            .error
+                            .or_else(|| Some("the review child was cancelled".to_string()));
+                    }
+                    ReviewChildStatus::Failed => {
+                        result.error = outcome
+                            .error
+                            .or_else(|| Some("the review child failed".to_string()));
+                    }
+                },
+            }
+            result.finished_at = crate::review::now_ms();
             runtime.finish(start.seq, result);
             emit_ledger_state_changed(&core, &events, &session_id, revision, generation);
         });
@@ -869,13 +772,13 @@ async fn run_automatic_review(
         (core.cwd.clone(), messages)
     };
     let selection = audit_turn_selection(&messages, &turn_id);
-    let Some(chunk) = selection.chunks.into_iter().next() else {
+    let Some(turn) = selection.turn else {
         return;
     };
     // A delayed run must not review a turn that is no longer the last one:
     // the transcript has a newer completed turn, whose own settle triggers
     // the review. Best-effort review never works backwards.
-    if chunk.last_turn != chunk.total_turns {
+    if turn.last_turn != turn.total_turns {
         return;
     }
     let observation = observe_from_core(&core, Some(&agent_engine), &user_bash).await;
@@ -883,7 +786,7 @@ async fn run_automatic_review(
         return;
     }
     let fingerprint = current_workspace_fingerprint(Path::new(&cwd)).await;
-    let start = match ledger.begin_automatic(1, fingerprint) {
+    let start = match ledger.begin_automatic(fingerprint) {
         Ok(start) => start,
         Err(_) => return,
     };
@@ -903,7 +806,7 @@ async fn run_automatic_review(
                 &start.ledger,
                 Path::new(&cwd),
                 &start.fingerprint,
-                &chunk,
+                &turn,
                 targets,
             ),
         ),
@@ -914,8 +817,7 @@ async fn run_automatic_review(
                 Path::new(&cwd),
                 &start.fingerprint,
                 LedgerAuditTrigger::Automatic,
-                1,
-                &chunk,
+                &turn,
             ),
         ),
     };
@@ -930,9 +832,6 @@ async fn run_automatic_review(
         trigger: LedgerAuditTrigger::Automatic,
         status: LedgerAuditStatus::Failed,
         finished_at: 0,
-        window: 1,
-        chunks_total: 1,
-        chunks_completed: 0,
         summary: None,
         error: None,
         operations: 0,
@@ -983,10 +882,7 @@ async fn run_automatic_review(
                                     revision = applied.revision;
                                     result.status = LedgerAuditStatus::Done;
                                     result.operations = applied.operations;
-                                    result.chunks_completed = 1;
-                                    let summaries =
-                                        applied.summary.iter().cloned().collect::<Vec<_>>();
-                                    result.summary = combine_audit_summaries(&summaries);
+                                    result.summary = bounded_audit_summary(applied.summary);
                                     if applied.applied {
                                         emit_ledger_state_changed(
                                             &core,

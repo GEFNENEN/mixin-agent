@@ -667,7 +667,6 @@ impl Supervisor {
                 model,
                 format_retries,
                 output_language,
-                audit_window,
                 default_enabled,
                 verify_fixes_enabled,
                 ..
@@ -686,7 +685,6 @@ impl Supervisor {
                             model,
                             format_retries: *format_retries,
                             output_language: *output_language,
-                            audit_window: *audit_window,
                             default_enabled: *default_enabled,
                             verify_fixes_enabled: *verify_fixes_enabled,
                         };
