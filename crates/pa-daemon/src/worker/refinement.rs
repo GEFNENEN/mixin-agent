@@ -93,11 +93,24 @@ impl Worker {
                 Some(get_global_harness_state_dir(&agent_dir)),
             ),
         ];
-        let rows = match tokio::task::spawn_blocking(move || {
+        let (rows, entry_counts) = match tokio::task::spawn_blocking(move || {
             let mut rows: Vec<serde_json::Value> = Vec::new();
+            let mut entry_counts: serde_json::Map<String, serde_json::Value> =
+                serde_json::Map::new();
             for (scope, dir) in dirs {
                 let Some(dir) = dir else { continue };
                 let state = load_harness_state(&dir, scope);
+                let mut counts = serde_json::Map::new();
+                for (kind, entries) in &state.entries {
+                    let Ok(kind) = serde_json::to_value(kind) else {
+                        continue;
+                    };
+                    let Some(kind) = kind.as_str() else {
+                        continue;
+                    };
+                    counts.insert(kind.to_string(), json!(entries.len()));
+                }
+                entry_counts.insert(scope.as_str().to_string(), json!(counts));
                 for event in state.refinements {
                     let Ok(mut row) = serde_json::to_value(event) else {
                         continue;
@@ -119,11 +132,11 @@ impl Worker {
                     .unwrap_or_default();
                 right.cmp(left)
             });
-            rows
+            (rows, entry_counts)
         })
         .await
         {
-            Ok(rows) => rows,
+            Ok(result) => result,
             Err(error) => {
                 return response_failure(
                     None,
@@ -133,6 +146,10 @@ impl Worker {
                 );
             }
         };
-        response_success(None, COMMAND, Some(json!({ "refinements": rows })))
+        response_success(
+            None,
+            COMMAND,
+            Some(json!({ "refinements": rows, "entry_counts": entry_counts })),
+        )
     }
 }
