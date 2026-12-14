@@ -765,6 +765,14 @@ fn agent_peer_summary(summary: &Value) -> Value {
             .get("isStreaming")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        "activity": summary
+            .get("activity")
+            .and_then(Value::as_str)
+            .unwrap_or("idle"),
+        "isSessionActive": summary
+            .get("isSessionActive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         "unfinishedActionCount": summary
             .get("unfinishedActionCount")
             .and_then(Value::as_u64)
@@ -781,6 +789,7 @@ fn agent_peer_summary(summary: &Value) -> Value {
         // parent registry's roster read joins them onto its subagent rows.
         "progressNote",
         "toolUseCount",
+        "hasRunningSubagents",
         "workerInstanceId",
         "rosterDeltaSequence",
     ] {

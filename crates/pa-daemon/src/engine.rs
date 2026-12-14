@@ -530,6 +530,15 @@ pub trait SessionEngine: Send + Sync {
         Box::pin(async { Vec::new() })
     }
 
+    /// The `get_rlm_children` rows with each child's latest display status.
+    /// The default keeps the cached rows for engines without a child
+    /// registry.
+    fn rlm_child_display_snapshots(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Value>> + Send + '_>> {
+        self.rlm_child_snapshots()
+    }
+
     /// Fold this session's semantic-edge ledger (and any descendant child
     /// ledgers) into a Verifiers `SemanticEdgeSet`.
     fn semantic_edges_export(

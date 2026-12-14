@@ -35,7 +35,7 @@ impl Worker {
             let core = self.core.lock().unwrap();
             core.last_event_sequence
         };
-        let mut children = self.engine.rlm_child_snapshots().await;
+        let mut children = self.engine.rlm_child_display_snapshots().await;
         // The parent's own RLM node id overlays each child's `parentId`
         // (absent for top-level sessions, serialized out on the wire).
         let parent_id = {

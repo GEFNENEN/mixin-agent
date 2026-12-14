@@ -373,6 +373,10 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     review_child: request.kind == RlmSpawnKind::Review,
                     retirement: Retirement::live(),
                     session_file: created.session_file.clone(),
+                    current_status: None,
+                    current_error: None,
+                    current_status_stamp: None,
+                    display_generation: 0,
                     last_emitted_status: None,
                     last_published_outcome: None,
                     outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
@@ -638,7 +642,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
             let request_order = this
                 .observation_requests
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if let Some(peers) = this.child_roster_rows(&records).await {
+            if let Some(peers) = this.child_roster_rows(&records, false).await {
                 for record in &records {
                     let (rlm_child_id, active_session_id) = {
                         let record = record.lock().await;

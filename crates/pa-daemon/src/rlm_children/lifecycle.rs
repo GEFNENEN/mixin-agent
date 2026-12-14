@@ -567,11 +567,22 @@ impl SupervisorChildSessionsInner {
             .as_deref()
             .map(|text| cap_text(text, ANSWER_TEXT_MAX_CHARS));
         let mut record = record.lock().await;
+        let display_error = final_turn_error.clone();
         // The verdict is one-shot, the answer capture is not: a first
         // capture can miss (the settle raced the worker's answer hand-off),
         // so every refresh fills a row that has no answer yet, and a
         // settled preview is never overwritten with a later miss.
-        record.run.apply(RunEvent::IdleRead { final_turn_error });
+        let settled_here = record.run.apply(RunEvent::IdleRead { final_turn_error });
+        if running && settled_here {
+            record.set_current_status(
+                if display_error.is_some() {
+                    "error"
+                } else {
+                    "done"
+                },
+                display_error,
+            );
+        }
         if (!record.answer_captured || record.answer_preview.is_none()) && answer.is_some() {
             record.answer_preview = answer;
             record.answer_text = answer_text;
@@ -897,7 +908,9 @@ impl SupervisorChildSessionsInner {
                 &error,
                 now_ms(),
             );
+            let display_error = compact_rlm_text(&error);
             record.run.apply(RunEvent::Failed(error));
+            record.set_current_status("error", Some(display_error));
             message
         };
         self.emit_child_update(record).await;
@@ -1151,15 +1164,55 @@ pub(super) fn final_turn_error_from_file(session_file: &str) -> Option<String> {
     None
 }
 
+/// The latest child-session run's display status from its durable session
+/// file (the spawn run's verdict is not involved): the newest assistant row
+/// decides `error`, `cancelled`, or `done`. Unlike
+/// `final_turn_error_from_file`, this scan does not stop at a task boundary:
+/// a later clean run recovers an earlier error. A file with no assistant
+/// row answers `None`, leaving the caller's run verdict in place.
+pub(super) fn last_assistant_display_status_from_file(
+    session_file: &str,
+) -> Option<(&'static str, Option<String>)> {
+    use pa_types::session::{AgentMessage, FileEntry};
+
+    let content = std::fs::read_to_string(session_file).ok()?;
+    for line in content.lines().rev() {
+        let Ok(entry) = serde_json::from_str::<FileEntry>(line.trim()) else {
+            continue;
+        };
+        let FileEntry::Message {
+            message: AgentMessage::Assistant(assistant),
+            ..
+        } = entry
+        else {
+            continue;
+        };
+        return Some(match assistant.stop_reason {
+            pa_types::ai::StopReason::Error => {
+                let error = assistant
+                    .error_message
+                    .filter(|message| !message.trim().is_empty())
+                    .unwrap_or_else(|| "The final model call failed".to_string());
+                ("error", Some(compact_rlm_text(&format!("Error: {error}"))))
+            }
+            pa_types::ai::StopReason::Aborted => ("cancelled", None),
+            _ => ("done", None),
+        });
+    }
+    None
+}
+
 /// The busy flags of one child `get_state` summary (streaming, its own
 /// descendants, queued work in flight, or owed background completions — a
 /// detached kernel cell and a queued completion both mean the child has
 /// work that will still land, so an ordinary child must not settle while the
 /// count is non-zero; the child's `waitForRlmQuiescence` wait holds on the
 /// same count).
-fn child_busy_flags(state: &Value) -> bool {
+pub(super) fn child_busy_flags(state: &Value) -> bool {
     let flag = |name: &str| state.get(name).and_then(Value::as_bool).unwrap_or(false);
     flag("isStreaming")
+        || flag("isSessionActive")
+        || state.get("activity").and_then(Value::as_str) == Some("working")
         || flag("hasRunningSubagents")
         || state
             .get("sessionActions")

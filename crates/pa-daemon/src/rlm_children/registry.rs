@@ -68,6 +68,9 @@ impl SupervisorChildSessionsInner {
                     && record.run.apply(RunEvent::Cancel {
                         reason: Some("Cancelled by user".to_string()),
                     });
+                if claimed {
+                    record.set_current_status("cancelled", None);
+                }
                 claimed.then(|| {
                     // The no-reply terminal notice is suppressed for a
                     // cancelled run; a settle watcher that already claimed
@@ -119,6 +122,7 @@ impl SupervisorChildSessionsInner {
                 // an unclaimed one stays owed exactly once.
                 let mut row = record.lock().await;
                 row.run.apply(RunEvent::CancelRefused);
+                row.clear_current_status();
                 row.notice_delivered = notice_was_delivered;
                 drop(row);
                 // The pre-abort update published `cancelled`; publish the
@@ -627,6 +631,10 @@ fn ledger_child_records(
             review_child: display.as_ref().is_some_and(|display| display.review_child),
             retirement: Retirement::live(),
             session_file: Some(edge.child),
+            current_status: None,
+            current_error: None,
+            current_status_stamp: None,
+            display_generation: 0,
             last_emitted_status: None,
             last_published_outcome: None,
             outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),

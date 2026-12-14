@@ -1147,6 +1147,18 @@ impl SessionEngine for AgentSessionEngine {
         })
     }
 
+    fn rlm_child_display_snapshots(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Value>> + Send + '_>> {
+        let children = self.children.clone();
+        Box::pin(async move {
+            let Some(children) = children else {
+                return Vec::new();
+            };
+            children.display_snapshots().await
+        })
+    }
+
     fn semantic_edges_export(
         &self,
     ) -> std::pin::Pin<

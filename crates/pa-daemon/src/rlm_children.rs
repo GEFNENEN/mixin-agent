@@ -231,6 +231,19 @@ struct ChildRecord {
     retirement: Retirement,
     /// The child's durable session file.
     session_file: Option<String>,
+    /// The latest child-session run's display status (`running` | `done` |
+    /// `error` | `cancelled`). The spawn run's verdict stays in `run` for
+    /// collect and lifecycle; this field is the Subagents panel's status.
+    current_status: Option<&'static str>,
+    /// The latest child-session error text while `current_status` is `error`.
+    current_error: Option<String>,
+    /// The session-file generation (modified time, length) behind
+    /// `current_status`; a changed stamp means the cached status must be
+    /// re-read. `None` when the status came from a live observation.
+    current_status_stamp: Option<(u128, u64)>,
+    /// Guards a file read against a live observation that landed while it
+    /// was in flight: a changed generation discards the older file outcome.
+    display_generation: u64,
     last_emitted_status: Option<&'static str>,
     /// Last projected outcome acknowledged by the supervisor roster for a
     /// registration epoch (deduplicates identical updates within an epoch while
@@ -254,6 +267,39 @@ struct PublishedChildOutcome {
 }
 
 impl ChildRecord {
+    /// The Subagents panel's status: the live run while one is active,
+    /// otherwise the latest child-session outcome. The spawn run's verdict
+    /// stays in `run` for collect and lifecycle.
+    fn display_status(&self) -> &'static str {
+        if self.run.is_running() {
+            return "running";
+        }
+        self.current_status.unwrap_or_else(|| self.run.status())
+    }
+
+    /// The current error text only while the display status is `error`; a
+    /// recovered child keeps its older `run.error()` as history.
+    fn display_error(&self) -> Option<&str> {
+        if self.display_status() != "error" {
+            return None;
+        }
+        self.current_error.as_deref().or_else(|| self.run.error())
+    }
+
+    fn set_current_status(&mut self, status: &'static str, error: Option<String>) {
+        self.current_status = Some(status);
+        self.current_error = if status == "error" { error } else { None };
+        self.current_status_stamp = None;
+        self.display_generation = self.display_generation.wrapping_add(1);
+    }
+
+    fn clear_current_status(&mut self) {
+        self.current_status = None;
+        self.current_error = None;
+        self.current_status_stamp = None;
+        self.display_generation = self.display_generation.wrapping_add(1);
+    }
+
     fn snapshot_value(&self) -> Value {
         let mut snapshot = json!({
             "id": self.rlm_child_id,
@@ -261,6 +307,7 @@ impl ChildRecord {
             "sessionName": self.session_name,
             "label": self.label,
             "status": self.run.status(),
+            "currentStatus": self.display_status(),
             "durationMs": now_ms().saturating_sub(self.started_at_ms),
             "sessionDir": self.session_dir,
         });
@@ -272,6 +319,9 @@ impl ChildRecord {
         }
         if let Some(error) = self.run.error() {
             snapshot["error"] = json!(error);
+        }
+        if let Some(error) = self.display_error() {
+            snapshot["currentError"] = json!(error);
         }
         snapshot
     }
@@ -345,6 +395,32 @@ async fn unsettled_counts(children: &[Arc<Mutex<ChildRecord>>]) -> (usize, usize
 /// Whether any record's settle funnel has not fired yet.
 async fn any_unsettled(children: &[Arc<Mutex<ChildRecord>>]) -> bool {
     count_unsettled(children).await > 0
+}
+
+/// The child session file generation used to cache its display status.
+fn session_file_stamp(path: &str) -> Option<(u128, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?;
+    let nanos = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((nanos, metadata.len()))
+}
+
+/// A missing or unreadable child session file keeps the display status on
+/// the spawn-run verdict instead of leaving a cached live status behind.
+async fn fall_back_to_run_status(record: &Arc<Mutex<ChildRecord>>, generation: u64) {
+    let mut record = record.lock().await;
+    if record.display_generation != generation || record.run.is_running() {
+        return;
+    }
+    let status = record.run.status();
+    let error = record.run.error().map(str::to_string);
+    if record.current_status == Some(status) && record.current_error == error {
+        return;
+    }
+    record.set_current_status(status, error);
 }
 
 /// A deleted child's retained identity (TS `_deletedRlmChildRuns`
@@ -944,6 +1020,32 @@ impl SupervisorChildSessions {
         snapshots
     }
 
+    /// The `get_rlm_children` rows with each child's latest display status.
+    /// Only this read joins the supervisor's live roster and re-reads a
+    /// changed child session file; the context tree keeps the cached rows.
+    pub async fn display_snapshots(&self) -> Vec<Value> {
+        let records = self.inner.children.lock().await.clone();
+        let roster = if records.is_empty() {
+            None
+        } else {
+            self.inner.child_roster_rows(&records, true).await
+        };
+        for record in &records {
+            self.inner
+                .refresh_display_status(record, roster.as_deref())
+                .await;
+        }
+        let mut snapshots = Vec::new();
+        for record in &records {
+            let record = record.lock().await;
+            if record.hidden {
+                continue;
+            }
+            snapshots.push(record.snapshot_value());
+        }
+        snapshots
+    }
+
     /// One tracked child's full final-assistant text, uncapped: the live
     /// worker's answer, else its durable session file's last assistant
     /// row. The hidden review runner reads its child's output through this
@@ -1182,6 +1284,10 @@ impl SupervisorChildSessions {
                 review_child: false,
                 retirement: Retirement::live(),
                 session_file: None,
+                current_status: None,
+                current_error: None,
+                current_status_stamp: None,
+                display_generation: 0,
                 last_emitted_status: None,
                 last_published_outcome: None,
                 outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
@@ -1406,24 +1512,29 @@ impl SupervisorChildSessionsInner {
 
     /// The supervisor's pushed worker roster (`list_agent_peers`): one
     /// in-memory read per roster call, no child-worker round trip. `None`
-    /// when no child is live (settled rows keep their cached values), or
     /// when the supervisor is unreachable: the rows keep the last observed
-    /// values instead of failing the read.
+    /// values instead of failing the read. `include_idle` keeps the roster
+    /// read for settled rows too (the display-status join needs a child
+    /// that was retasked after its spawn run settled); the ordinary
+    /// agent-message/list path leaves it false.
     pub(super) async fn child_roster_rows(
         &self,
         records: &[Arc<Mutex<ChildRecord>>],
+        include_idle: bool,
     ) -> Option<Vec<Value>> {
-        let running = async {
-            for record in records {
-                if record.lock().await.run.is_running() {
-                    return true;
+        if !include_idle {
+            let running = async {
+                for record in records {
+                    if record.lock().await.run.is_running() {
+                        return true;
+                    }
                 }
+                false
             }
-            false
-        }
-        .await;
-        if !running {
-            return None;
+            .await;
+            if !running {
+                return None;
+            }
         }
         let data = self
             .link
@@ -1466,6 +1577,86 @@ impl SupervisorChildSessionsInner {
         .await
         .ok()
         .flatten()
+    }
+
+    /// Refresh one child's display status from the live roster and its
+    /// durable session file. `roster` is `None` only when the supervisor
+    /// read failed; a live row that reads busy wins over any cached
+    /// verdict. A terminal status is cached by the session file's
+    /// `(mtime, len)` so the three-second Subagents poll does not re-read an
+    /// unchanged transcript.
+    pub(super) async fn refresh_display_status(
+        &self,
+        record: &Arc<Mutex<ChildRecord>>,
+        roster: Option<&[Value]>,
+    ) {
+        let (rlm_child_id, active_session_id, session_file, running, generation) = {
+            let record = record.lock().await;
+            (
+                record.rlm_child_id.clone(),
+                record.active_session_id.clone(),
+                record.session_file.clone().filter(|path| !path.is_empty()),
+                record.run.is_running(),
+                record.display_generation,
+            )
+        };
+        if running {
+            return;
+        }
+        if let Some(rows) = roster {
+            if let Some(row) = rows.iter().find(|row| {
+                row.get("rlmChildId").and_then(Value::as_str) == Some(rlm_child_id.as_str())
+                    || row.get("activeSessionId").and_then(Value::as_str)
+                        == Some(active_session_id.as_str())
+            }) {
+                if lifecycle::child_busy_flags(row) {
+                    let mut record = record.lock().await;
+                    if record.display_generation == generation {
+                        record.set_current_status("running", None);
+                    }
+                    return;
+                }
+            }
+        }
+        let Some(path) = session_file else {
+            fall_back_to_run_status(record, generation).await;
+            return;
+        };
+        let Some(stamp) = session_file_stamp(&path) else {
+            fall_back_to_run_status(record, generation).await;
+            return;
+        };
+        {
+            let record = record.lock().await;
+            if record.display_generation != generation {
+                return;
+            }
+            if record.current_status_stamp == Some(stamp) && record.current_status.is_some() {
+                return;
+            }
+        }
+        let outcome = tokio::task::spawn_blocking(move || {
+            lifecycle::last_assistant_display_status_from_file(&path)
+        })
+        .await
+        .ok()
+        .flatten();
+        let mut record = record.lock().await;
+        if record.display_generation != generation || record.run.is_running() {
+            return;
+        }
+        record.current_status_stamp = Some(stamp);
+        match outcome {
+            Some((status, error)) => record.set_current_status(status, error),
+            // No assistant row yet: keep the spawn run's verdict explicit
+            // so the cached stamp also suppresses repeated empty reads.
+            None => {
+                let status = record.run.status();
+                let error = record.run.error().map(str::to_string);
+                record.set_current_status(status, error);
+            }
+        }
+        record.current_status_stamp = Some(stamp);
     }
 
     /// Merge both read paths by the worker's captured counter, not response
@@ -1544,6 +1735,12 @@ impl SupervisorChildSessionsInner {
             .and_then(|usage| usage.get("cost"))
             .and_then(Value::as_f64);
         record.live_observation = Some(observation);
+        // A live busy summary is the authoritative "currently running"
+        // signal for a child retasked after its spawn run settled. The
+        // terminal status still comes from the session file.
+        if lifecycle::child_busy_flags(summary) {
+            record.set_current_status("running", None);
+        }
     }
 
     /// Attempt a single serialized `worker_child_outcome` delivery for one child.
@@ -1577,7 +1774,7 @@ impl SupervisorChildSessionsInner {
         };
         let row = {
             let mut record = record.lock().await;
-            let status = record.run.status();
+            let status = record.display_status();
             if record.last_emitted_status == Some(status) {
                 return;
             }
