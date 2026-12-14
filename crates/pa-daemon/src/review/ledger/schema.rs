@@ -1,21 +1,24 @@
-//! The schema-2 active-only review ledger.
+//! The schema-3 status-free review ledger.
 //!
-//! Findings are the whole persisted state. `stale` is derived at read time,
-//! never stored; evidence is current only and capped at five entries. The
-//! migration from schema 1 keeps open findings and drops every run, chain,
-//! decision, continuation, and delivery record.
+//! Findings are the whole persisted state. A finding's content is immutable
+//! after creation; the collection changes only through `create` and `delete`.
+//! The user's stance and comment are the only editable fields. `stale` is
+//! derived at read time, never stored; evidence is current only and capped at
+//! five entries. Schema-1 and schema-2 files are migrated in place once.
 
 use std::collections::HashSet;
 
-use pa_types::daemon::DaemonReviewOverride;
+use pa_types::daemon::{DaemonReviewOverride, DaemonReviewStance};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use super::super::legacy::{LegacyFindingStatus, LegacyReviewState};
+use super::super::limits::REVIEW_MAX_USER_COMMENT_CHARS;
 use super::super::schema::{ReviewEvidence, ReviewEvidenceKind, ReviewSeverity};
 use super::super::settings::{ConnectionReviewSettings, ReviewSettingsView};
 
 /// The only ledger schema version this build reads and writes.
-pub const REVIEW_LEDGER_SCHEMA_VERSION: u32 = 2;
+pub const REVIEW_LEDGER_SCHEMA_VERSION: u32 = 3;
 
 /// The hard cap for one serialized ledger file (2 MiB).
 pub const REVIEW_LEDGER_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -23,44 +26,19 @@ pub const REVIEW_LEDGER_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// The current evidence cap per finding.
 pub const REVIEW_LEDGER_EVIDENCE_CAP: usize = 5;
 
-/// One finding's active lifecycle state. Only `open` may start a Fix and only
-/// `awaiting_verification` may be reopened by a manual audit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LedgerFindingStatus {
-    Open,
-    Fixing,
-    AwaitingVerification,
-}
-
-impl LedgerFindingStatus {
-    /// Whether this finding may be merged.
-    #[must_use]
-    pub const fn is_open(self) -> bool {
-        matches!(self, Self::Open)
-    }
-
-    /// Whether a fix is already in progress for this finding.
-    #[must_use]
-    pub const fn has_active_fix(self) -> bool {
-        matches!(self, Self::Fixing | Self::AwaitingVerification)
-    }
-}
-
 /// One current finding. `finding_id` is daemon-assigned and never reused;
-/// `canonical_key` is derived from the normalized path plus claim and may
-/// change while the finding stays active, in which case the old key becomes
-/// an alias.
+/// `canonical_key` is derived from the normalized path plus claim.
+///
+/// The finding text, path, severity, evidence, and creation turn are
+/// immutable after creation. `user_stance` and `user_comment` are the user's
+/// opinion and may change without changing the claim.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LedgerFinding {
     pub finding_id: String,
     pub canonical_key: String,
-    #[serde(default)]
-    pub aliases: Vec<String>,
     pub path: String,
     pub severity: ReviewSeverity,
-    pub status: LedgerFindingStatus,
     pub summary: String,
     #[serde(default)]
     pub details: String,
@@ -69,17 +47,21 @@ pub struct LedgerFinding {
     /// The workspace fingerprint recorded when this evidence was accepted.
     #[serde(default)]
     pub evidence_fingerprint: String,
-    #[serde(default)]
-    pub fix_attempts: u32,
-    /// The last transcript turn that produced or updated this finding.
+    /// The turn that first saw this finding. Never rewritten.
     #[serde(default)]
     pub last_seen_turn_id: Option<String>,
+    /// The user's opinion: `none`, `not_issue`, or `won't_fix`.
+    #[serde(default)]
+    pub user_stance: DaemonReviewStance,
+    /// Optional user text with no revision history.
+    #[serde(default)]
+    pub user_comment: String,
     pub created_at: i64,
     pub updated_at: i64,
     pub updated_revision: u64,
 }
 
-/// The whole schema-2 `reviews/state.json` document.
+/// The whole schema-3 `reviews/state.json` document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewLedger {
@@ -94,13 +76,10 @@ pub struct ReviewLedger {
     pub updated_at: i64,
     #[serde(default)]
     pub workspace_fingerprint: Option<String>,
-    /// This session's automatic-review switch override (#79). `inherit`
-    /// follows the connection default live; `on` and `off` are fixed.
+    /// This session's automatic-review switch override. `inherit` follows
+    /// the connection default live; `on` and `off` are fixed.
     #[serde(default)]
     pub enable_override: DaemonReviewOverride,
-    /// This session's automatic Fix-verification switch override (#79).
-    #[serde(default)]
-    pub verify_override: DaemonReviewOverride,
     #[serde(default)]
     pub findings: Vec<LedgerFinding>,
 }
@@ -118,7 +97,6 @@ impl ReviewLedger {
             updated_at: 0,
             workspace_fingerprint: None,
             enable_override: DaemonReviewOverride::Inherit,
-            verify_override: DaemonReviewOverride::Inherit,
             findings: Vec::new(),
         }
     }
@@ -135,21 +113,6 @@ impl ReviewLedger {
         }
     }
 
-    /// Whether automatic Fix verification is on for this session. It is inert
-    /// whenever effective automatic review is off, even when the verify
-    /// switch itself is fixed on.
-    #[must_use]
-    pub fn effective_verify_enabled(&self, settings: &ConnectionReviewSettings) -> bool {
-        if !self.effective_review_enabled(settings) {
-            return false;
-        }
-        match self.verify_override {
-            DaemonReviewOverride::Inherit => settings.verify_fixes_enabled,
-            DaemonReviewOverride::On => true,
-            DaemonReviewOverride::Off => false,
-        }
-    }
-
     /// The finding with `finding_id`, if it is still active.
     #[must_use]
     pub fn finding(&self, finding_id: &str) -> Option<&LedgerFinding> {
@@ -158,16 +121,12 @@ impl ReviewLedger {
             .find(|finding| finding.finding_id == finding_id)
     }
 
-    /// The finding whose canonical key or alias is `key`, if exactly one
-    /// matches. An ambiguous match is `None`: the caller then creates a new
-    /// finding instead of guessing.
+    /// The finding whose canonical key is exactly `key`.
     #[must_use]
     pub fn finding_for_key(&self, key: &str) -> Option<&LedgerFinding> {
-        let mut matches = self.findings.iter().filter(|finding| {
-            finding.canonical_key == key || finding.aliases.iter().any(|alias| alias == key)
-        });
-        let first = matches.next()?;
-        matches.next().is_none().then_some(first)
+        self.findings
+            .iter()
+            .find(|finding| finding.canonical_key == key)
     }
 }
 
@@ -181,7 +140,7 @@ pub struct LedgerFindingView {
     pub stale: bool,
 }
 
-/// The active manual/automatic review in flight. Child identity is internal.
+/// The manual/automatic review in flight. Child identity is internal.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LedgerActiveAudit {
@@ -218,14 +177,9 @@ pub struct LedgerSnapshot {
     pub workspace_fingerprint: Option<String>,
     /// This session's automatic-review switch override.
     pub enable_override: DaemonReviewOverride,
-    /// This session's automatic Fix-verification switch override.
-    pub verify_override: DaemonReviewOverride,
     /// The resolved automatic-review switch: a fixed override, or the live
     /// connection default while inherited.
     pub effective_review_enabled: bool,
-    /// The resolved Fix-verification switch. Always false while effective
-    /// automatic review is off.
-    pub effective_verify_enabled: bool,
     pub findings: Vec<LedgerFindingView>,
     pub settings: ReviewSettingsView,
     #[serde(default)]
@@ -252,9 +206,7 @@ impl LedgerSnapshot {
             updated_at: 0,
             workspace_fingerprint: None,
             enable_override: DaemonReviewOverride::Inherit,
-            verify_override: DaemonReviewOverride::Inherit,
             effective_review_enabled: false,
-            effective_verify_enabled: false,
             findings: Vec::new(),
             settings,
             audit: None,
@@ -373,16 +325,16 @@ pub fn finding_is_stale(
         && finding.evidence_fingerprint != current_fingerprint
 }
 
-/// Migrate one schema-1 review state into the active-only ledger.
+/// Migrate one schema-1 review state into the status-free ledger.
 ///
 /// Only open findings survive. Each reuses the old chain id as an opaque
-/// finding id when present (or gets a fresh id), gains aliases from its old
-/// identities, carries at most five current evidence entries, and records the
-/// latest turn that touched it.
+/// finding id when present (or gets a fresh id), carries at most five current
+/// evidence entries, and records the latest turn that touched it.
 #[must_use]
 pub fn migrate_legacy_state(state: &LegacyReviewState, now: i64) -> ReviewLedger {
     let mut findings = Vec::new();
     let mut used_ids = HashSet::new();
+    let mut used_keys = HashSet::new();
     for (index, finding) in state.findings.iter().enumerate() {
         if finding.status != LegacyFindingStatus::Open {
             continue;
@@ -401,19 +353,9 @@ pub fn migrate_legacy_state(state: &LegacyReviewState, now: i64) -> ReviewLedger
             finding.normalized.as_str()
         };
         let canonical_key = canonical_ledger_key(&finding.path, claim);
-        let mut aliases: Vec<String> = Vec::new();
-        for alias in [
-            finding.key.as_str(),
-            finding.normalized.as_str(),
-            finding.finding_id.as_str(),
-        ] {
-            let alias = alias.trim();
-            if !alias.is_empty() && alias != canonical_key && alias != finding_id {
-                aliases.push(alias.to_string());
-            }
+        if !used_keys.insert(canonical_key.clone()) {
+            continue;
         }
-        aliases.sort();
-        aliases.dedup();
         let last_seen_turn_id = state
             .runs
             .iter()
@@ -426,16 +368,15 @@ pub fn migrate_legacy_state(state: &LegacyReviewState, now: i64) -> ReviewLedger
         findings.push(LedgerFinding {
             finding_id,
             canonical_key,
-            aliases,
             path: finding.path.clone(),
             severity: finding.severity,
-            status: LedgerFindingStatus::Open,
             summary: finding.summary.clone(),
             details: finding.details.clone(),
             evidence: dedupe_evidence(finding.evidence.clone()),
             evidence_fingerprint: state.workspace_fingerprint.clone().unwrap_or_default(),
-            fix_attempts: 0,
             last_seen_turn_id,
+            user_stance: DaemonReviewStance::None,
+            user_comment: String::new(),
             created_at: finding.first_seen_at,
             updated_at: finding.updated_at,
             updated_revision: finding.updated_revision.min(state.revision),
@@ -450,7 +391,70 @@ pub fn migrate_legacy_state(state: &LegacyReviewState, now: i64) -> ReviewLedger
         updated_at: now,
         workspace_fingerprint: state.workspace_fingerprint.clone(),
         enable_override: DaemonReviewOverride::Inherit,
-        verify_override: DaemonReviewOverride::Inherit,
         findings,
     }
+}
+
+/// Migrate one schema-2 ledger document into schema 3.
+///
+/// Every finding survives. Status, aliases, fix attempts, and the old
+/// verification override are dropped. User stance starts at `none` and the
+/// comment is empty.
+///
+/// # Errors
+///
+/// Returns a human-readable reason when the document is not a ledger object
+/// or cannot be deserialized after the field transform.
+pub fn migrate_v2_ledger(mut value: Value) -> Result<ReviewLedger, String> {
+    let object = value
+        .as_object_mut()
+        .ok_or_else(|| "review ledger must be a JSON object".to_string())?;
+    object.insert(
+        "schemaVersion".to_string(),
+        Value::from(REVIEW_LEDGER_SCHEMA_VERSION),
+    );
+    object.remove("verifyOverride");
+    if let Some(findings) = object.get_mut("findings").and_then(Value::as_array_mut) {
+        for finding in findings {
+            let Some(finding) = finding.as_object_mut() else {
+                return Err("review ledger finding must be a JSON object".to_string());
+            };
+            finding.remove("aliases");
+            finding.remove("status");
+            finding.remove("fixAttempts");
+            if let Some(evidence) = finding.get_mut("evidence").and_then(Value::as_array_mut) {
+                if evidence.len() > REVIEW_LEDGER_EVIDENCE_CAP {
+                    let drop = evidence.len() - REVIEW_LEDGER_EVIDENCE_CAP;
+                    evidence.drain(0..drop);
+                }
+            }
+            finding
+                .entry("userStance".to_string())
+                .or_insert_with(|| json!("none"));
+            finding
+                .entry("userComment".to_string())
+                .or_insert_with(|| json!(""));
+        }
+    }
+    let mut ledger: ReviewLedger =
+        serde_json::from_value(value).map_err(|error| error.to_string())?;
+    let revision = ledger.revision;
+    let mut keys = HashSet::new();
+    let mut ids = HashSet::new();
+    ledger.findings.retain(|finding| {
+        !finding.finding_id.trim().is_empty()
+            && !finding.canonical_key.trim().is_empty()
+            && ids.insert(finding.finding_id.clone())
+            && keys.insert(finding.canonical_key.clone())
+    });
+    for finding in &mut ledger.findings {
+        finding.updated_revision = finding.updated_revision.min(revision);
+    }
+    Ok(ledger)
+}
+
+/// Validate the user comment cap at the store boundary.
+#[must_use]
+pub fn user_comment_is_valid(comment: &str) -> bool {
+    comment.chars().count() <= REVIEW_MAX_USER_COMMENT_CHARS
 }

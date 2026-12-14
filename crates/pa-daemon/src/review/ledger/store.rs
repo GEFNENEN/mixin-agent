@@ -1,9 +1,10 @@
-//! The atomic, locked schema-2 ledger file.
+//! The atomic, locked schema-3 ledger file.
 //!
 //! The file path is the same `reviews/state.json` the schema-1 store used, so
-//! migration is one-way and in place. A schema-1 file is read once, converted
-//! to the active-only ledger, and atomically replaced; a corrupt or unknown
-//! version fails closed and is never overwritten with partial data.
+//! migration is one-way and in place. Schema-1 and schema-2 files are read
+//! once, converted to the status-free ledger, and atomically replaced; a
+//! corrupt or unknown version fails closed and is never overwritten with
+//! partial data.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -15,12 +16,10 @@ use pa_core::platform::LockDir;
 use super::super::fs::atomic_write_private;
 use super::super::legacy::LegacyReviewState;
 use super::super::schema::{now_ms, REVIEWS_DIR_NAME, REVIEW_STATE_FILE_NAME};
-use super::apply::{
-    apply_proposal, validate_proposal_shape, ApplyOutcome, LedgerApplyPolicy, LedgerApplyProposal,
-};
+use super::apply::{apply_proposal, validate_proposal_shape, ApplyOutcome, LedgerApplyProposal};
 use super::schema::{
-    migrate_legacy_state, ReviewLedger, REVIEW_LEDGER_EVIDENCE_CAP, REVIEW_LEDGER_MAX_BYTES,
-    REVIEW_LEDGER_SCHEMA_VERSION,
+    migrate_legacy_state, migrate_v2_ledger, user_comment_is_valid, ReviewLedger,
+    REVIEW_LEDGER_EVIDENCE_CAP, REVIEW_LEDGER_MAX_BYTES, REVIEW_LEDGER_SCHEMA_VERSION,
 };
 
 const LOCK_STALE: Duration = Duration::from_secs(10);
@@ -57,7 +56,7 @@ impl LedgerStoreError {
     }
 }
 
-/// One session's schema-2 ledger store.
+/// One session's schema-3 ledger store.
 #[derive(Debug, Clone)]
 pub struct LedgerStore {
     artifact_dir: PathBuf,
@@ -88,7 +87,8 @@ impl LedgerStore {
         &self.session_id
     }
 
-    /// Load the ledger, migrating a schema-1 file in place on first read.
+    /// Load the ledger, migrating a schema-1 or schema-2 file in place on
+    /// first read.
     ///
     /// # Errors
     ///
@@ -137,6 +137,23 @@ impl LedgerStore {
                     });
                 }
                 let ledger = migrate_legacy_state(&legacy, now_ms());
+                validate_ledger(&ledger)?;
+                self.save(&ledger)?;
+                Ok(ledger)
+            }
+            2 => {
+                let found_session = value
+                    .get("sessionId")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if found_session != self.session_id {
+                    return Err(LedgerStoreError::SessionMismatch {
+                        expected: self.session_id.clone(),
+                        found: found_session,
+                    });
+                }
+                let ledger = migrate_v2_ledger(value).map_err(LedgerStoreError::Corrupt)?;
                 validate_ledger(&ledger)?;
                 self.save(&ledger)?;
                 Ok(ledger)
@@ -190,8 +207,6 @@ impl LedgerStore {
     pub fn apply(
         &self,
         proposal: &LedgerApplyProposal,
-        policy: LedgerApplyPolicy,
-        targets: Option<&[String]>,
         workspace_fingerprint: &str,
     ) -> Result<ApplyOutcome, LedgerStoreError> {
         validate_proposal_shape(proposal).map_err(LedgerStoreError::Invalid)?;
@@ -211,16 +226,11 @@ impl LedgerStore {
             });
         }
         self.update(|ledger| {
-            let (next, outcome) = apply_proposal(
-                ledger,
-                proposal,
-                policy,
-                targets,
-                workspace_fingerprint,
-                now_ms(),
-            )
-            .map_err(LedgerStoreError::Invalid)?;
-            *ledger = next;
+            let (next, outcome) = apply_proposal(ledger, proposal, workspace_fingerprint, now_ms())
+                .map_err(LedgerStoreError::Invalid)?;
+            if outcome.applied {
+                *ledger = next;
+            }
             Ok(outcome)
         })
     }
@@ -246,6 +256,7 @@ fn validate_ledger(ledger: &ReviewLedger) -> Result<(), LedgerStoreError> {
         )));
     }
     let mut ids = HashSet::new();
+    let mut keys = HashSet::new();
     for finding in &ledger.findings {
         if !ids.insert(finding.finding_id.as_str()) {
             return Err(LedgerStoreError::Invalid(format!(
@@ -257,6 +268,18 @@ fn validate_ledger(ledger: &ReviewLedger) -> Result<(), LedgerStoreError> {
             return Err(LedgerStoreError::Invalid(
                 "a finding has an empty id or canonical key".to_string(),
             ));
+        }
+        if !keys.insert(finding.canonical_key.as_str()) {
+            return Err(LedgerStoreError::Invalid(format!(
+                "duplicate canonical key {}",
+                finding.canonical_key
+            )));
+        }
+        if !user_comment_is_valid(&finding.user_comment) {
+            return Err(LedgerStoreError::Invalid(format!(
+                "finding {} has a user comment over the cap",
+                finding.finding_id
+            )));
         }
         if finding.evidence.len() > REVIEW_LEDGER_EVIDENCE_CAP {
             return Err(LedgerStoreError::Invalid(format!(

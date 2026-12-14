@@ -843,6 +843,10 @@ impl Supervisor {
                 .get("createdAt")
                 .and_then(Value::as_u64)
                 .unwrap_or_else(crate::util::now_ms),
+            review_child: metadata
+                .get("reviewChild")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         };
         let written =
             crate::rlm_ledger::write_rlm_subagent_display(&display).inspect_err(|error| {

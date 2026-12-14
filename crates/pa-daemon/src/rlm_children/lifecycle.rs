@@ -115,13 +115,15 @@ impl SupervisorChildSessionsInner {
         if let Some(max_output_tokens) = max_output_tokens {
             config["maxOutputTokens"] = json!(max_output_tokens);
         }
-        // A review child is hidden from the family graph: no parent binding
-        // would let `agent_observe`/`agent_message` classify it as a child
-        // (its runtime kind alone keeps it out of those views).
-        if kind != RlmSpawnKind::Review {
-            if let Some(parent_file) = &identity.session_file {
-                config["parentSessionPath"] = json!(parent_file);
-            }
+        // Every child, including the reviewer, carries its parent binding so
+        // the family graph and `agent_observe` can classify it.
+        if let Some(parent_file) = &identity.session_file {
+            config["parentSessionPath"] = json!(parent_file);
+        }
+        if kind == RlmSpawnKind::Review {
+            // The worker reads this marker to skip automatic review of the
+            // reviewer's own turns.
+            config["reviewChild"] = json!(true);
         }
         if let Some(request_id) = spawned_by_request_id {
             config["spawnedByRequestId"] = json!(request_id);
@@ -157,11 +159,7 @@ impl SupervisorChildSessionsInner {
             id: None,
             session_path: None,
             continue_recent: None,
-            // A review child is one-shot and hidden: its in-memory session
-            // gives the parent the same worker, tools, and answer lane as a
-            // normal subagent while leaving no transcript of the review on
-            // disk after the run.
-            no_session: (kind == RlmSpawnKind::Review).then_some(true),
+            no_session: None,
             name: name.map(str::to_string),
             config: Some(config),
             // RLM children never report telemetry (the depth-0 gate installs
@@ -809,9 +807,9 @@ impl SupervisorChildSessionsInner {
     async fn deliver_settle_notice(&self, record: &Arc<Mutex<ChildRecord>>) {
         let message = {
             let mut record = record.lock().await;
-            // The hidden review child's outcome returns to its runner
-            // through collect, never as a parent conversation row.
-            if record.hidden {
+            // The review child's outcome returns to its runner through
+            // collect, never as a parent conversation row.
+            if record.hidden || record.review_child {
                 return;
             }
             // A refinement child's end reaches its parent engine even when

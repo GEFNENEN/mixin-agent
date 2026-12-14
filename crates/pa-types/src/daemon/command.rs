@@ -135,13 +135,14 @@ where
     Deserialize::deserialize(deserializer).map(Some)
 }
 
-/// A user's direct ledger action (#72). Both delete the finding immediately:
-/// `Mark fixed` and `Won't fix` carry no decision record, tombstone, archive,
-/// or undo.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The user's opinion about one finding. A stance never deletes a finding and
+/// never suppresses a future review. `None` clears the stance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum DaemonReviewDecision {
-    MarkFixed,
+pub enum DaemonReviewStance {
+    #[default]
+    None,
+    NotIssue,
     WontFix,
 }
 
@@ -1037,46 +1038,52 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
-    /// Delete one ledger finding (#72): `mark_fixed` or `wont_fix`.
-    ReviewDecide {
+    /// Set one finding's user stance and comment. `stance` is `none`,
+    /// `not_issue`, or `won't_fix`; the comment is plain editable text.
+    ReviewSetStance {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         active_session_id: String,
         finding_id: String,
-        kind: DaemonReviewDecision,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        note: Option<String>,
+        stance: DaemonReviewStance,
+        #[serde(default)]
+        comment: String,
         #[serde(flatten)]
         rest: JsonMap,
     },
-    /// Manual batch Fix (#72): one normal host turn for the selected open
-    /// findings. There is no per-finding continuation budget.
-    ReviewFixInNewTurn {
+    /// Delete one finding as a direct user action. No reason, tombstone,
+    /// archive, or undo is recorded.
+    ReviewDelete {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         active_session_id: String,
-        finding_ids: Vec<String>,
+        finding_id: String,
         #[serde(flatten)]
         rest: JsonMap,
     },
-    /// Update one session's two automatic-review switch overrides. Absent
-    /// fields keep the stored value. Session-scoped: each session persists
-    /// inherit, on, or off independently for automatic review and automatic
-    /// Fix verification.
+    /// Remove inactive reviewer subagent sessions for this session. The
+    /// daemon applies the stored cleanup age; running children are skipped.
+    ReviewCleanupSessions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Update one session's automatic-review switch override. Absent keeps the
+    /// stored value; `inherit`, `on`, or `off` are the three values.
     ReviewUpdateSession {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         active_session_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         enable_override: Option<DaemonReviewOverride>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        verify_override: Option<DaemonReviewOverride>,
         #[serde(flatten)]
         rest: JsonMap,
     },
     /// The connection-level reviewer settings: model, reasoning, format
-    /// retries, prose language, and the two automatic switches. Connection-
-    /// scoped, so it carries no session selector.
+    /// retries, prose language, automatic review, and reviewer-session
+    /// cleanup. Connection-scoped, so it carries no session selector.
     ReviewGetSettings {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -1104,9 +1111,12 @@ pub enum DaemonCommand {
         output_language: Option<ReviewOutputLanguage>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         default_enabled: Option<bool>,
-        /// Whether automatic review may verify a Fix turn's target findings.
+        /// Whether reviewer sessions are cleaned before a review starts.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        verify_fixes_enabled: Option<bool>,
+        cleanup_enabled: Option<bool>,
+        /// Reviewer-session cleanup age in hours (1-168).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cleanup_hours: Option<u64>,
         #[serde(flatten)]
         rest: JsonMap,
     },

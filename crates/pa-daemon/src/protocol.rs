@@ -103,8 +103,9 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "review_get_state",
     "review_audit_now",
     "review_cancel",
-    "review_decide",
-    "review_fix_in_new_turn",
+    "review_set_stance",
+    "review_delete",
+    "review_cleanup_sessions",
     "review_update_session",
     "review_get_settings",
     "review_update_settings",
@@ -948,10 +949,13 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::ReviewCancel {
             active_session_id, ..
         }
-        | DaemonCommand::ReviewDecide {
+        | DaemonCommand::ReviewSetStance {
             active_session_id, ..
         }
-        | DaemonCommand::ReviewFixInNewTurn {
+        | DaemonCommand::ReviewDelete {
+            active_session_id, ..
+        }
+        | DaemonCommand::ReviewCleanupSessions {
             active_session_id, ..
         }
         | DaemonCommand::ReviewUpdateSession {
@@ -1086,8 +1090,9 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::ReviewGetState { .. } => "review_get_state",
         DaemonCommand::ReviewAuditNow { .. } => "review_audit_now",
         DaemonCommand::ReviewCancel { .. } => "review_cancel",
-        DaemonCommand::ReviewDecide { .. } => "review_decide",
-        DaemonCommand::ReviewFixInNewTurn { .. } => "review_fix_in_new_turn",
+        DaemonCommand::ReviewSetStance { .. } => "review_set_stance",
+        DaemonCommand::ReviewDelete { .. } => "review_delete",
+        DaemonCommand::ReviewCleanupSessions { .. } => "review_cleanup_sessions",
         DaemonCommand::ReviewUpdateSession { .. } => "review_update_session",
         DaemonCommand::ReviewGetSettings { .. } => "review_get_settings",
         DaemonCommand::ReviewUpdateSettings { .. } => "review_update_settings",

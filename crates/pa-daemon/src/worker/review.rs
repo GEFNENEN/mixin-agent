@@ -1,45 +1,40 @@
-//! Native review worker wiring: the ledger RPC handlers, the batch-Fix host
-//! turn, the automatic last-turn review, and the observation probes.
+//! Native review worker wiring: the ledger RPC handlers, the automatic
+//! last-turn review, reviewer-session cleanup, and the observation probes.
 //!
-//! The ledger is the only review store. There is no old run/chain scheduler,
-//! no reviewer-advice delivery, and no auto-continue. Each session stores its
-//! automatic review and Fix-verification overrides in its ledger (#79). A
-//! manual Audit and the automatic last-turn review both commit through the
-//! ledger; a batch-Fix turn is an ordinary host turn whose marker row lists
-//! its targets.
+//! The ledger is the only review store. There is no run/chain scheduler, no
+//! reviewer-advice delivery, no auto-continue, no Fix turn, and no
+//! verification lane. A manual Audit and the automatic last-turn review both
+//! recheck the whole ledger, inspect the last completed agent turn, and commit
+//! one `ledger.apply` proposal. User stance edits and deletes are separate
+//! direct commands.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use pa_types::daemon::{DaemonReviewDecision, DaemonReviewOverride};
+use pa_types::daemon::{DaemonReviewOverride, DaemonReviewStance};
 
 use super::turn::TurnRunner;
-use super::{
-    checkpoint_queue_recovery, emit_worker_event_with, response_failure, response_success,
-    QueueCheckpoint, QueuePriority, QueuedItem, SessionCore, TurnPolicy, WorkNotify, Worker,
-};
+use super::{emit_worker_event_with, response_failure, response_success, SessionCore, Worker};
 use crate::protocol::DaemonResponse;
 use crate::review::ledger::{
     audit_last_turn_selection, audit_turn_selection, bounded_audit_summary, build_context,
-    build_fix_verification_context, fix_turn_message, parse_proposal, LedgerApplyPolicy,
-    LedgerAuditResult, LedgerAuditStatus, LedgerAuditTrigger, LedgerDelete, LedgerFinding,
-    AUTOMATIC_REVIEW_PROMPT, FIX_VERIFICATION_PROMPT, MANUAL_AUDIT_PROMPT,
+    parse_proposal, LedgerAuditResult, LedgerAuditStatus, LedgerAuditTrigger, LedgerDelete,
+    LedgerStanceUpdate, REVIEW_PROMPT,
 };
 use crate::review::{
-    current_workspace_fingerprint, ReviewChildOutcome, ReviewChildRequest, ReviewChildRunner,
-    ReviewChildStatus, ReviewObservation,
+    current_workspace_fingerprint, read_connection_settings, ConnectionReviewSettings,
+    ReviewChildOutcome, ReviewChildRequest, ReviewChildRunner, ReviewChildStatus,
+    ReviewObservation,
 };
+use crate::rlm_children::{ReviewChildSession, SupervisorChildSessions};
 
-/// The custom row kind of a batch-Fix host turn. It marks the turn's targets;
-/// it is not a continuation record and creates no scheduler state.
+/// The custom row kind of a legacy batch-Fix host turn. New turns are never
+/// created; the reserved kind is still refused from client-supplied rows.
 pub(crate) const REVIEW_FIX_CUSTOM_TYPE: &str = "review_fix";
-
-/// The queue key of the one queued batch-Fix host turn.
-pub(crate) const REVIEW_FIX_QUEUE_KEY: &str = "review_fix";
 
 /// Whether durable custom rows claiming a review kind must be refused.
 #[must_use]
@@ -102,10 +97,64 @@ async fn run_review_child(
     }
 }
 
+/// The outcome of one reviewer-session cleanup pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CleanupReport {
+    removed: u32,
+    skipped_running: u32,
+    skipped_recent: u32,
+    hours: u64,
+}
+
+/// Remove this session's inactive reviewer children older than the configured
+/// age. Running children and normal subagents are never touched; findings and
+/// the ledger are never touched.
+async fn cleanup_review_sessions(
+    children: &Arc<SupervisorChildSessions>,
+    settings: &ConnectionReviewSettings,
+    automatic: bool,
+) -> CleanupReport {
+    let mut report = CleanupReport {
+        hours: settings.cleanup_hours,
+        ..CleanupReport::default()
+    };
+    if automatic && !settings.cleanup_enabled {
+        return report;
+    }
+    let cutoff = crate::review::now_ms()
+        - i64::try_from(settings.cleanup_hours.saturating_mul(3_600_000)).unwrap_or(i64::MAX);
+    let sessions: Vec<ReviewChildSession> = children.review_child_sessions().await;
+    for session in sessions {
+        if session.running {
+            report.skipped_running += 1;
+            continue;
+        }
+        if i64::try_from(session.last_activity_at).unwrap_or(i64::MAX) > cutoff {
+            report.skipped_recent += 1;
+            continue;
+        }
+        match children
+            .delete_inactive_subagent(&session.rlm_child_id)
+            .await
+        {
+            Ok("deleted") => report.removed += 1,
+            Ok("running") => report.skipped_running += 1,
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!(
+                    "pa-daemon: reviewer cleanup for {} failed: {error:#}",
+                    session.rlm_child_id
+                );
+            }
+        }
+    }
+    report
+}
+
 impl Worker {
     /// Rebind the active-only ledger onto the current session after create
     /// or a session replacement. The ledger owns manual Audit and the
-    /// automatic last-turn review (#74).
+    /// automatic last-turn review.
     ///
     /// A session with no durable artifact directory stays unbound (the
     /// ledger is unavailable rather than writing somewhere else).
@@ -131,7 +180,7 @@ impl Worker {
                 return;
             };
             crate::review::ReviewBinding {
-                cwd: std::path::PathBuf::from(&cwd),
+                cwd: PathBuf::from(&cwd),
                 artifact_dir,
                 session_id: store.session_id().to_string(),
             }
@@ -182,10 +231,10 @@ impl Worker {
         response_success(None, "review_get_state", Some(json!({ "state": snapshot })))
     }
 
-    /// `review_update_session`: persist this session's automatic-review and
-    /// Fix-verification overrides. An absent or null field keeps the stored
-    /// value; a change bumps the ledger revision and notifies clients. The
-    /// full snapshot comes back so the panel updates in one round trip.
+    /// `review_update_session`: persist this session's automatic-review
+    /// override. An absent or null field keeps the stored value; a change
+    /// bumps the ledger revision and notifies clients. The full snapshot
+    /// comes back so the panel updates in one round trip.
     pub(crate) async fn handle_review_update_session(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("review_update_session") {
             return response;
@@ -194,11 +243,7 @@ impl Worker {
             Ok(value) => value,
             Err(error) => return response_failure(None, "review_update_session", &error, None),
         };
-        let verify = match parse_override_value(payload, "verifyOverride") {
-            Ok(value) => value,
-            Err(error) => return response_failure(None, "review_update_session", &error, None),
-        };
-        let changed = match self.ledger.update_session_overrides(enable, verify) {
+        let changed = match self.ledger.update_session_overrides(enable) {
             Ok(changed) => changed,
             Err(error) => {
                 return response_failure(None, "review_update_session", &error.reason(), None)
@@ -232,17 +277,168 @@ impl Worker {
         )
     }
 
-    /// `review_audit_now`: re-audit the last completed agent turn. The daemon
-    /// pins that turn from the current compacted transcript; there is no
-    /// window, focus, or chunking argument. One hidden review child runs and its
-    /// valid `ledger.apply` proposal commits atomically.
+    /// `review_set_stance`: set one finding's user stance and comment.
+    /// `stance` is `none`, `not_issue`, or `won't_fix`; the comment replaces
+    /// the stored comment (empty clears it).
+    pub(crate) fn handle_review_set_stance(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("review_set_stance") {
+            return response;
+        }
+        let finding_id = payload
+            .get("findingId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if finding_id.is_empty() {
+            return response_failure(
+                None,
+                "review_set_stance",
+                "review_set_stance requires a findingId",
+                None,
+            );
+        }
+        let stance = match payload.get("stance") {
+            Some(value) => match serde_json::from_value::<DaemonReviewStance>(value.clone()) {
+                Ok(stance) => stance,
+                Err(_) => {
+                    return response_failure(
+                        None,
+                        "review_set_stance",
+                        "review_set_stance stance must be none, not_issue, or wont_fix",
+                        None,
+                    )
+                }
+            },
+            None => {
+                return response_failure(
+                    None,
+                    "review_set_stance",
+                    "review_set_stance requires a stance",
+                    None,
+                )
+            }
+        };
+        let comment = payload.get("comment").and_then(Value::as_str).unwrap_or("");
+        match self.ledger.set_stance(finding_id, stance, comment) {
+            Ok(LedgerStanceUpdate::Updated(mutation)) => {
+                emit_ledger_state_changed(
+                    &self.core,
+                    &self.events,
+                    &mutation.session_id,
+                    mutation.revision,
+                    mutation.generation,
+                );
+                response_success(
+                    None,
+                    "review_set_stance",
+                    Some(json!({ "status": "updated", "revision": mutation.revision })),
+                )
+            }
+            Ok(LedgerStanceUpdate::NotFound) => response_success(
+                None,
+                "review_set_stance",
+                Some(json!({ "status": "not_found" })),
+            ),
+            Err(error) => response_failure(None, "review_set_stance", &error.reason(), None),
+        }
+    }
+
+    /// `review_delete`: remove one finding immediately. No reason, tombstone,
+    /// archive, or undo is written.
+    pub(crate) fn handle_review_delete(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("review_delete") {
+            return response;
+        }
+        let finding_id = payload
+            .get("findingId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if finding_id.is_empty() {
+            return response_failure(
+                None,
+                "review_delete",
+                "review_delete requires a findingId",
+                None,
+            );
+        }
+        match self.ledger.delete_finding(finding_id) {
+            Ok(LedgerDelete::Deleted(mutation)) => {
+                emit_ledger_state_changed(
+                    &self.core,
+                    &self.events,
+                    &mutation.session_id,
+                    mutation.revision,
+                    mutation.generation,
+                );
+                response_success(
+                    None,
+                    "review_delete",
+                    Some(json!({ "status": "deleted", "revision": mutation.revision })),
+                )
+            }
+            Ok(LedgerDelete::NotFound) => response_success(
+                None,
+                "review_delete",
+                Some(json!({ "status": "not_found" })),
+            ),
+            Err(error) => response_failure(None, "review_delete", &error.reason(), None),
+        }
+    }
+
+    /// `review_cleanup_sessions`: remove inactive reviewer subagent sessions
+    /// older than the connection setting. Running reviewers are skipped.
+    pub(crate) async fn handle_review_cleanup_sessions(&self) -> DaemonResponse {
+        if let Err(response) = self.require_created("review_cleanup_sessions") {
+            return response;
+        }
+        let Some(children) = self
+            .agent_engine
+            .as_ref()
+            .and_then(|engine| engine.children.clone())
+        else {
+            return response_failure(
+                None,
+                "review_cleanup_sessions",
+                "the subagent registry is unavailable",
+                None,
+            );
+        };
+        let settings = match read_connection_settings(&self.config.agent_dir) {
+            Ok(settings) => settings,
+            Err(error) => {
+                return response_failure(
+                    None,
+                    "review_cleanup_sessions",
+                    &format!("review settings are unavailable: {error}"),
+                    None,
+                )
+            }
+        };
+        let report = cleanup_review_sessions(&children, &settings, false).await;
+        response_success(
+            None,
+            "review_cleanup_sessions",
+            Some(json!({
+                "removed": report.removed,
+                "skippedRunning": report.skipped_running,
+                "skippedRecent": report.skipped_recent,
+                "hours": report.hours,
+            })),
+        )
+    }
+
+    /// `review_audit_now`: re-audit the whole ledger and the last completed
+    /// agent turn. The daemon pins that turn from the current compacted
+    /// transcript; there is no window, focus, or chunking argument. One
+    /// ordinary reviewer subagent runs and its valid `ledger.apply` proposal
+    /// commits atomically.
     pub(crate) async fn handle_review_audit_now(&self, _payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("review_audit_now") {
             return response;
         }
         // Manual Audit has priority: cancel an in-flight automatic last-turn
-        // child and let its slot close before this run claims it. The
-        // automatic result is transient and never blocks an explicit audit.
+        // child and let its slot close before this run claims it.
         if self.ledger.cancel_automatic() {
             let _ = self
                 .ledger
@@ -321,10 +517,15 @@ impl Worker {
             return response_failure(
                 None,
                 "review_audit_now",
-                "the hidden review-child runner is unavailable",
+                "the reviewer-child runner is unavailable",
                 None,
             );
         };
+        // Best-effort cleanup before the new reviewer starts. It never
+        // removes a running child, a normal subagent, or ledger data.
+        if let Ok(settings) = read_connection_settings(&self.config.agent_dir) {
+            let _ = cleanup_review_sessions(&children, &settings, true).await;
+        }
         let fingerprint = current_workspace_fingerprint(Path::new(&cwd)).await;
         let start = match self.ledger.begin(fingerprint) {
             Ok(start) => start,
@@ -358,7 +559,7 @@ impl Worker {
                 LedgerAuditTrigger::Manual,
                 &turn,
             );
-            let mut request = ReviewChildRequest::new(MANUAL_AUDIT_PROMPT, context);
+            let mut request = ReviewChildRequest::new(REVIEW_PROMPT, context);
             request.model = start.model_selector();
             request.thinking = start.thinking();
             request.cwd = Some(cwd);
@@ -377,26 +578,27 @@ impl Worker {
                     result.error = Some(format!("the review child could not run: {error}"));
                 }
                 Ok(outcome) => match outcome.status {
+                    ReviewChildStatus::Completed if start.cancel.is_cancelled() => {
+                        result.status = LedgerAuditStatus::Cancelled;
+                        result.error = Some("the review child was cancelled".to_string());
+                    }
                     ReviewChildStatus::Completed => {
                         if let Some(answer) = outcome.answer {
                             match parse_proposal(&answer) {
-                                Ok(proposal) => match start.store.apply(
-                                    &proposal,
-                                    LedgerApplyPolicy::ManualAudit,
-                                    None,
-                                    &start.fingerprint,
-                                ) {
-                                    Ok(applied) => {
-                                        revision = applied.revision;
-                                        result.operations = applied.operations;
-                                        result.summary = bounded_audit_summary(applied.summary);
-                                        result.status = LedgerAuditStatus::Done;
+                                Ok(proposal) => {
+                                    match start.store.apply(&proposal, &start.fingerprint) {
+                                        Ok(applied) => {
+                                            revision = applied.revision;
+                                            result.operations = applied.operations;
+                                            result.summary = bounded_audit_summary(applied.summary);
+                                            result.status = LedgerAuditStatus::Done;
+                                        }
+                                        Err(error) => {
+                                            result.status = LedgerAuditStatus::InvalidProposal;
+                                            result.error = Some(error.reason());
+                                        }
                                     }
-                                    Err(error) => {
-                                        result.status = LedgerAuditStatus::InvalidProposal;
-                                        result.error = Some(error.reason());
-                                    }
-                                },
+                                }
                                 Err(error) => {
                                     result.status = LedgerAuditStatus::InvalidProposal;
                                     result.error = Some(error);
@@ -445,192 +647,6 @@ impl Worker {
             })),
         )
     }
-
-    /// `review_fix_in_new_turn { findingIds }`: one batch Fix host turn for
-    /// the selected open findings. The turn is a normal host turn; the
-    /// daemon records its settle and creates no continuation record.
-    pub(crate) async fn handle_review_fix_in_new_turn(&self, payload: &Value) -> DaemonResponse {
-        if let Err(response) = self.require_created("review_fix_in_new_turn") {
-            return response;
-        }
-        let finding_ids = match payload.get("findingIds") {
-            Some(Value::Array(values)) => {
-                let mut ids = Vec::with_capacity(values.len());
-                for value in values {
-                    let Some(finding_id) = value.as_str() else {
-                        return response_failure(
-                            None,
-                            "review_fix_in_new_turn",
-                            "review_fix_in_new_turn findingIds must be strings",
-                            None,
-                        );
-                    };
-                    ids.push(finding_id.to_string());
-                }
-                ids
-            }
-            None | Some(Value::Null) => {
-                return response_failure(
-                    None,
-                    "review_fix_in_new_turn",
-                    "review_fix_in_new_turn requires findingIds",
-                    None,
-                )
-            }
-            Some(_) => {
-                return response_failure(
-                    None,
-                    "review_fix_in_new_turn",
-                    "review_fix_in_new_turn findingIds must be an array",
-                    None,
-                )
-            }
-        };
-        if finding_ids.is_empty() {
-            return response_failure(
-                None,
-                "review_fix_in_new_turn",
-                "review_fix_in_new_turn requires at least one finding id",
-                None,
-            );
-        }
-        let observation = self.review_observation().await;
-        let mut busy = Vec::new();
-        if observation.active_turn {
-            busy.push("a turn is running");
-        }
-        if observation.queued_user_input {
-            busy.push("queued input is waiting");
-        }
-        if observation.running_children > 0 {
-            busy.push("a subagent is running");
-        }
-        if observation.background_shells > 0 {
-            busy.push("a shell is running");
-        }
-        if observation.goal_continuation_armed {
-            busy.push("a goal continuation is armed");
-        }
-        if self.ledger.is_active() {
-            busy.push("a review is running");
-        }
-        if !busy.is_empty() {
-            return response_success(
-                None,
-                "review_fix_in_new_turn",
-                Some(json!({
-                    "outcome": "busy",
-                    "skipped": [],
-                    "detail": format!("wait for the session to become idle: {}", busy.join(", ")),
-                })),
-            );
-        }
-        match self.ledger.begin_fix(&finding_ids) {
-            Ok(start) if start.findings.is_empty() => response_success(
-                None,
-                "review_fix_in_new_turn",
-                Some(json!({
-                    "outcome": "no_eligible_findings",
-                    "skipped": start.skipped,
-                })),
-            ),
-            Ok(start) => {
-                let Some(mutation) = start.mutation else {
-                    return response_success(
-                        None,
-                        "review_fix_in_new_turn",
-                        Some(json!({
-                            "outcome": "no_eligible_findings",
-                            "skipped": start.skipped,
-                        })),
-                    );
-                };
-                admit_fix_turn(
-                    &self.core,
-                    &self.recovery,
-                    &self.work_notify,
-                    &fix_turn_message(&start.findings),
-                    &start.findings,
-                );
-                emit_ledger_state_changed(
-                    &self.core,
-                    &self.events,
-                    &mutation.session_id,
-                    mutation.revision,
-                    mutation.generation,
-                );
-                response_success(
-                    None,
-                    "review_fix_in_new_turn",
-                    Some(json!({
-                        "outcome": "started",
-                        "skipped": start.skipped,
-                    })),
-                )
-            }
-            Err(error) => response_failure(None, "review_fix_in_new_turn", &error.reason(), None),
-        }
-    }
-
-    /// `review_decide { findingId, kind }`: `Mark fixed` and `Won't fix`
-    /// both delete the finding immediately. No decision, tombstone, archive,
-    /// or undo is written.
-    pub(crate) fn handle_review_decide(&self, payload: &Value) -> DaemonResponse {
-        if let Err(response) = self.require_created("review_decide") {
-            return response;
-        }
-        let finding_id = payload
-            .get("findingId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .trim();
-        if finding_id.is_empty() {
-            return response_failure(
-                None,
-                "review_decide",
-                "review_decide requires a findingId",
-                None,
-            );
-        }
-        let Some(kind) = payload.get("kind") else {
-            return response_failure(
-                None,
-                "review_decide",
-                "review_decide kind must be mark_fixed or wont_fix",
-                None,
-            );
-        };
-        if serde_json::from_value::<DaemonReviewDecision>(kind.clone()).is_err() {
-            return response_failure(
-                None,
-                "review_decide",
-                "review_decide kind must be mark_fixed or wont_fix",
-                None,
-            );
-        }
-        match self.ledger.delete_finding(finding_id) {
-            Ok(LedgerDelete::Deleted(mutation)) => {
-                emit_ledger_state_changed(
-                    &self.core,
-                    &self.events,
-                    &mutation.session_id,
-                    mutation.revision,
-                    mutation.generation,
-                );
-                response_success(
-                    None,
-                    "review_decide",
-                    Some(json!({ "status": "deleted", "revision": mutation.revision })),
-                )
-            }
-            Ok(LedgerDelete::NotFound) => response_success(
-                None,
-                "review_decide",
-                Some(json!({ "status": "not_found" })),
-            ),
-            Err(error) => response_failure(None, "review_decide", &error.reason(), None),
-        }
-    }
 }
 
 /// Publish one ledger revision so clients refetch instead of polling.
@@ -654,67 +670,22 @@ fn emit_ledger_state_changed(
 }
 
 impl TurnRunner {
-    /// The finding ids of one queued batch-Fix host turn, or `None`.
-    ///
-    /// The marker row carries `details.findingIds`; a turn without them is
-    /// an ordinary host turn.
-    #[must_use]
-    pub(crate) fn review_fix_targets(first: &QueuedItem) -> Option<Vec<String>> {
-        let row = first.custom_message.as_ref()?;
-        if row.get("customType").and_then(Value::as_str) != Some(REVIEW_FIX_CUSTOM_TYPE) {
-            return None;
-        }
-        let ids = row
-            .get("details")?
-            .get("findingIds")?
-            .as_array()?
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect::<Vec<_>>();
-        (!ids.is_empty()).then_some(ids)
-    }
-
-    /// Settle the batch-Fix targets after their turn: a normal completion
-    /// awaits verification, a failure or abort returns them to `open`.
-    pub(crate) fn settle_review_fix(&self, targets: &[String], completed: bool) {
-        match self.ledger.settle_fix(targets, completed) {
-            Ok(Some(mutation)) => emit_ledger_state_changed(
-                &self.core,
-                &self.events,
-                &mutation.session_id,
-                mutation.revision,
-                mutation.generation,
-            ),
-            Ok(None) => {}
-            Err(error) => eprintln!("pa-daemon: review fix settle failed: {}", error.reason()),
-        }
-    }
-
-    /// Start the best-effort automatic review of the turn that just settled
-    /// (#74). The settle path only spawns: the switch, the transcript, and
-    /// the child all run off it. A queued next turn or a shutdown skips the
-    /// run; there is no pending queue. `fix_targets` are the batch-Fix target
-    /// ids when the settled turn is a Fix turn; with the separate verification
-    /// switch on, that review verifies those targets instead of reviewing the
-    /// turn for new findings (#75).
-    pub(crate) fn start_automatic_review(
-        &self,
-        completed: bool,
-        more_queued: bool,
-        turn_id: &str,
-        fix_targets: Option<Vec<String>>,
-    ) {
+    /// Start the best-effort automatic review of the turn that just settled.
+    /// The settle path only spawns: the switch, the transcript, the cleanup,
+    /// and the child all run off it. A queued next turn or a shutdown skips
+    /// the run; there is no pending queue.
+    pub(crate) fn start_automatic_review(&self, completed: bool, more_queued: bool, turn_id: &str) {
         if !completed || more_queued {
             return;
         }
-        if self
-            .core
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .shutdown_requested
         {
-            return;
+            let core = self
+                .core
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if core.shutdown_requested || core.review_child {
+                return;
+            }
         }
         let Some(agent_engine) = self
             .inbox_engine
@@ -733,34 +704,29 @@ impl TurnRunner {
             Arc::clone(&self.user_bash),
             agent_engine,
             children,
+            self.passivation.agent_dir.clone(),
             turn_id.to_string(),
-            fix_targets,
         ));
     }
 }
 
 /// The automatic last-turn review body: read the switch, pin the completed
-/// turn by id, claim the one slot, run one hidden child, and commit its
-/// proposal. A normal review may only create/update findings; a Fix turn with
-/// the verification switch on may only delete or reopen that turn's targets.
-/// Every skip is silent: automatic review is best-effort and never queues or
-/// retries.
+/// turn by id, claim the one slot, run one reviewer child, and commit its
+/// proposal. Every skip is silent: automatic review is best-effort and never
+/// queues or retries.
 async fn run_automatic_review(
     ledger: Arc<crate::review::ledger::LedgerRuntime>,
     core: Arc<Mutex<SessionCore>>,
     events: Arc<crate::worker::EventPump>,
     user_bash: Arc<crate::user_bash::UserBash>,
     agent_engine: Arc<crate::agent_engine::AgentSessionEngine>,
-    children: Arc<crate::rlm_children::SupervisorChildSessions>,
+    children: Arc<SupervisorChildSessions>,
+    agent_dir: PathBuf,
     turn_id: String,
-    fix_targets: Option<Vec<String>>,
 ) {
     if !ledger.automatic_review_ready() {
         return;
     }
-    let verification_targets = fix_targets
-        .filter(|targets| !targets.is_empty())
-        .filter(|_| ledger.fix_verification_ready());
     let (cwd, messages) = {
         let core = core
             .lock()
@@ -785,6 +751,9 @@ async fn run_automatic_review(
     if !observation.auto_quiescent() {
         return;
     }
+    if let Ok(settings) = read_connection_settings(&agent_dir) {
+        let _ = cleanup_review_sessions(&children, &settings, true).await;
+    }
     let fingerprint = current_workspace_fingerprint(Path::new(&cwd)).await;
     let start = match ledger.begin_automatic(fingerprint) {
         Ok(start) => start,
@@ -794,34 +763,16 @@ async fn run_automatic_review(
     let generation = start.ledger.generation;
     let mut revision = start.ledger.revision;
     // The automatic review starts from the turn-settled path, not a client
-    // command, so it must publish the claimed slot itself. The roster summary
-    // is already `reviewing`; this event keeps the in-session chip and scan
-    // in step instead of waiting for the child's first commit.
+    // command, so it must publish the claimed slot itself.
     emit_ledger_state_changed(&core, &events, &session_id, revision, generation);
-    let verification = verification_targets.as_deref();
-    let (prompt, context) = match verification {
-        Some(targets) => (
-            FIX_VERIFICATION_PROMPT,
-            build_fix_verification_context(
-                &start.ledger,
-                Path::new(&cwd),
-                &start.fingerprint,
-                &turn,
-                targets,
-            ),
-        ),
-        None => (
-            AUTOMATIC_REVIEW_PROMPT,
-            build_context(
-                &start.ledger,
-                Path::new(&cwd),
-                &start.fingerprint,
-                LedgerAuditTrigger::Automatic,
-                &turn,
-            ),
-        ),
-    };
-    let mut request = ReviewChildRequest::new(prompt, context);
+    let context = build_context(
+        &start.ledger,
+        Path::new(&cwd),
+        &start.fingerprint,
+        LedgerAuditTrigger::Automatic,
+        &turn,
+    );
+    let mut request = ReviewChildRequest::new(REVIEW_PROMPT, context);
     request.model = start.model_selector();
     request.thinking = start.thinking();
     request.cwd = Some(cwd);
@@ -859,46 +810,29 @@ async fn run_automatic_review(
                 if start.cancel.is_cancelled() {
                     result.status = LedgerAuditStatus::Cancelled;
                     result.error = Some("review child cancelled".to_string());
-                } else if verification.is_some() && !ledger.fix_verification_ready() {
-                    // A switch turned off while the child ran must not delete
-                    // or reopen anything; the targets stay awaiting.
-                    result.status = LedgerAuditStatus::Cancelled;
-                    result.error = Some("automatic fix verification was disabled".to_string());
                 } else {
                     match parse_proposal(&answer) {
-                        Ok(proposal) => {
-                            let policy = if verification.is_some() {
-                                LedgerApplyPolicy::FixVerification
-                            } else {
-                                LedgerApplyPolicy::AutomaticReview
-                            };
-                            match start.store.apply(
-                                &proposal,
-                                policy,
-                                verification,
-                                &start.fingerprint,
-                            ) {
-                                Ok(applied) => {
-                                    revision = applied.revision;
-                                    result.status = LedgerAuditStatus::Done;
-                                    result.operations = applied.operations;
-                                    result.summary = bounded_audit_summary(applied.summary);
-                                    if applied.applied {
-                                        emit_ledger_state_changed(
-                                            &core,
-                                            &events,
-                                            &session_id,
-                                            revision,
-                                            generation,
-                                        );
-                                    }
-                                }
-                                Err(error) => {
-                                    result.status = LedgerAuditStatus::InvalidProposal;
-                                    result.error = Some(error.reason());
+                        Ok(proposal) => match start.store.apply(&proposal, &start.fingerprint) {
+                            Ok(applied) => {
+                                revision = applied.revision;
+                                result.status = LedgerAuditStatus::Done;
+                                result.operations = applied.operations;
+                                result.summary = bounded_audit_summary(applied.summary);
+                                if applied.applied {
+                                    emit_ledger_state_changed(
+                                        &core,
+                                        &events,
+                                        &session_id,
+                                        revision,
+                                        generation,
+                                    );
                                 }
                             }
-                        }
+                            Err(error) => {
+                                result.status = LedgerAuditStatus::InvalidProposal;
+                                result.error = Some(error.reason());
+                            }
+                        },
                         Err(error) => {
                             result.status = LedgerAuditStatus::InvalidProposal;
                             result.error = Some(error);
@@ -943,66 +877,6 @@ fn finish_automatic_review(
     result.finished_at = crate::review::now_ms();
     ledger.finish(seq, result);
     emit_ledger_state_changed(core, events, session_id, revision, generation);
-}
-
-/// Queue the one batch-Fix host turn: an injected custom row that lists the
-/// target findings. No synthetic user message and no continuation record.
-fn admit_fix_turn(
-    core: &Arc<Mutex<SessionCore>>,
-    recovery: &Arc<Mutex<Option<crate::journal::WorkerRecoveryJournal>>>,
-    work_notify: &Arc<WorkNotify>,
-    message: &str,
-    findings: &[LedgerFinding],
-) {
-    let row = json!({
-        "role": "custom",
-        "customType": REVIEW_FIX_CUSTOM_TYPE,
-        "content": message,
-        "display": false,
-        "details": {
-            "kind": "fix",
-            "findingIds": findings
-                .iter()
-                .map(|finding| finding.finding_id.clone())
-                .collect::<Vec<_>>(),
-            "findings": findings
-                .iter()
-                .map(|finding| json!({
-                    "findingId": finding.finding_id,
-                    "severity": finding.severity,
-                    "summary": finding.summary,
-                }))
-                .collect::<Vec<_>>(),
-        },
-        "timestamp": crate::review::now_ms(),
-    });
-    {
-        let mut core = core
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        core.follow_up.push_back(QueuedItem {
-            priority: QueuePriority::Background,
-            preview: None,
-            message: message.to_string(),
-            custom_message: Some(row),
-            agent_message: None,
-            queue_key: Some(REVIEW_FIX_QUEUE_KEY.to_string()),
-            admission_id: None,
-            images: Vec::new(),
-            done: None,
-            queue_visible: false,
-            policy: TurnPolicy::Injected,
-            forced_batch: false,
-        });
-    }
-    checkpoint_queue_recovery(
-        recovery,
-        core,
-        QueueCheckpoint::Admitted {
-            operation: "review_fix",
-        },
-    );
-    work_notify.notify_waiters();
 }
 
 /// The observation probe over the live core: the turn and queue flags come

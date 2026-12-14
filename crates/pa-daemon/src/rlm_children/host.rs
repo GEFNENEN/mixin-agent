@@ -284,18 +284,20 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 let child_dir = this.child_session_dir(&child_id, &identity)?;
                 // The subagent runtime identity: a decision child keeps
                 // it too (its flag rides the create command's
-                // `decisionChild` key, projected onto the ledger edge), a
-                // refine child only changes the metadata kind, and a
-                // review child's kind keeps it out of the ledger.
+                // `decisionChild` key, projected onto the ledger edge); a
+                // refine child only changes the metadata kind; a review
+                // child is an ordinary subagent with a `reviewChild`
+                // marker.
                 let runtime_metadata_kind = match request.kind {
                     // The refine child: its engine refuses harness writes and
                     // spawns, and its settle hands the proposal to the parent.
                     RlmSpawnKind::Refine => "refine",
-                    // The review child: the supervisor records no spawn
-                    // ledger edge for it (the admission skips unknown
-                    // kinds), and the worker keeps no durable session file.
-                    RlmSpawnKind::Review => "review",
-                    RlmSpawnKind::Subagent | RlmSpawnKind::Decision => "subagent",
+                    // The review child is an ordinary visible subagent. Its
+                    // `reviewChild` marker rides the create config and child
+                    // record, not a separate runtime kind.
+                    RlmSpawnKind::Review | RlmSpawnKind::Subagent | RlmSpawnKind::Decision => {
+                        "subagent"
+                    }
                 };
                 let mut runtime_metadata = json!({
                     "kind": runtime_metadata_kind,
@@ -304,6 +306,9 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     "rlmDepth": identity.rlm_depth + 1,
                     "createdAt": now_ms(),
                 });
+                if request.kind == RlmSpawnKind::Review {
+                    runtime_metadata["reviewChild"] = json!(true);
+                }
                 // The admission's ledger spawn record reads the run tag back.
                 if let Some(factory) = &request.factory {
                     runtime_metadata["factory"] = json!(factory);
@@ -347,7 +352,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     started_at_ms: now_ms(),
                     run: RunState::held(),
                     decision_child: request.kind == RlmSpawnKind::Decision,
-                    hidden: request.kind == RlmSpawnKind::Review,
+                    hidden: false,
                     answer_preview: None,
                     answer_text: None,
                     answer_captured: false,
@@ -359,10 +364,13 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     cost_usd: None,
                     live_observation: None,
                     direct_observation: Arc::new(Mutex::new(())),
-                    notice_delivered: false,
+                    // A review child's outcome returns to its runner through
+                    // collect, never as a parent conversation row.
+                    notice_delivered: request.kind == RlmSpawnKind::Review,
                     factory: request.factory.is_some(),
                     factory_task_busy: None,
                     refine_child: request.kind == RlmSpawnKind::Refine,
+                    review_child: request.kind == RlmSpawnKind::Review,
                     retirement: Retirement::live(),
                     session_file: created.session_file.clone(),
                     last_emitted_status: None,

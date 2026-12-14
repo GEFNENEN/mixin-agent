@@ -247,16 +247,20 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
         r#"{"type": "review_get_state", "activeSessionId": "sess"}"#,
     ),
     (
-        "review_decide",
-        r#"{"type": "review_decide", "activeSessionId": "sess", "findingId": "f1", "kind": "mark_fixed"}"#,
+        "review_set_stance",
+        r#"{"type": "review_set_stance", "activeSessionId": "sess", "findingId": "f1", "stance": "not_issue", "comment": "expected"}"#,
     ),
     (
-        "review_fix_in_new_turn",
-        r#"{"type": "review_fix_in_new_turn", "activeSessionId": "sess", "findingIds": ["f1"]}"#,
+        "review_delete",
+        r#"{"type": "review_delete", "activeSessionId": "sess", "findingId": "f1"}"#,
+    ),
+    (
+        "review_cleanup_sessions",
+        r#"{"type": "review_cleanup_sessions", "activeSessionId": "sess"}"#,
     ),
     (
         "review_update_session",
-        r#"{"type": "review_update_session", "activeSessionId": "sess", "enableOverride": "inherit", "verifyOverride": "off"}"#,
+        r#"{"type": "review_update_session", "activeSessionId": "sess", "enableOverride": "inherit"}"#,
     ),
     ("review_get_settings", r#"{"type": "review_get_settings"}"#),
     (

@@ -1,16 +1,16 @@
-//! The hidden review-child runner: one ephemeral subagent per review run.
+//! The reviewer-child runner: one ordinary review subagent per review run.
 //!
 //! A review run needs repository access — shell, git, HTTP, MCP, skills —
 //! without putting the review itself into the parent conversation. This
 //! runner spawns an [`RlmSpawnKind::Review`] child through the normal
-//! subagent host, waits for its final answer, and tears it down. The child
-//! gets the same worker, tool surface, permissions, model allowlist, and
-//! recursion depth as an ordinary subagent, but the parent record is
-//! hidden: it never appears in the parent's transcript, subagent roster,
-//! semantic edges, or spawn ledger.
+//! subagent host, waits for its final answer, and leaves the child in the
+//! roster and its durable session file intact. The child gets the same
+//! worker, tool surface, permissions, model allowlist, and recursion depth
+//! as every other subagent; only its prompt and `reviewChild` marker are
+//! special.
 //!
-//! The runner is the prefactor every later review slice builds on. It does
-//! not read or write the review ledger, and it does not apply findings.
+//! The runner does not read or write the review ledger. Applying the final
+//! proposal belongs to the worker.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -80,8 +80,8 @@ impl ReviewChildRequest {
     }
 }
 
-/// The per-run human-language instruction. Protocol tokens, finding keys,
-/// paths, code, and quoted evidence never follow this setting.
+/// The per-run human-language instruction. Protocol tokens, paths, code,
+/// and quoted evidence never follow this setting.
 fn output_language_notice(language: ReviewOutputLanguage) -> String {
     let target = match language {
         ReviewOutputLanguage::Auto => {
@@ -95,9 +95,8 @@ fn output_language_notice(language: ReviewOutputLanguage) -> String {
     format!(
         "Write the human-readable values of the top-level summary, each finding's \
          summary and details, and missingEvidence in {target}. Keep JSON keys, \
-         action/verdict/severity values, finding key slugs, paths, line numbers, \
-         and quoted evidence unchanged; do not translate code or quoted text. \
-         Keep finding keys stable ASCII kebab-case across languages."
+         operation names, severity values, canonical keys, paths, line numbers, \
+         and quoted evidence unchanged; do not translate code or quoted text."
     )
 }
 
@@ -125,8 +124,7 @@ pub struct ReviewChildOutcome {
     pub duration_ms: u64,
 }
 
-/// Runs hidden review children over the parent's supervisor-backed child
-/// host.
+/// Runs review children over the parent's supervisor-backed child host.
 #[derive(Clone)]
 pub struct ReviewChildRunner {
     children: Arc<SupervisorChildSessions>,
@@ -139,12 +137,13 @@ impl ReviewChildRunner {
         Self { children }
     }
 
-    /// Spawn one review child, wait for its final answer, and retire it.
+    /// Spawn one review child and wait for its final answer. The child stays
+    /// visible in the subagent roster with its durable session file; normal
+    /// cleanup owns removal.
     ///
-    /// Cancellation is cooperative: dropping a spawned `review` future
-    /// leaves the child running, so the caller passes a token and the runner
-    /// aborts and kills the child on it. The hidden child's worker is killed,
-    /// which closes its kernel and the tool process tree with it.
+    /// Cancellation is cooperative: dropping a spawned future leaves the
+    /// child running, so the caller passes a token and the runner cancels the
+    /// child's current run. Cancelling a run is not deleting the child.
     ///
     /// # Errors
     ///
@@ -182,7 +181,7 @@ impl ReviewChildRunner {
             .await?;
         let child_id = handle.rlm_child_id;
         if cancel.is_cancelled() {
-            self.stop(&child_id).await;
+            self.cancel(&child_id).await;
             return Ok(outcome(
                 ReviewChildStatus::Cancelled,
                 None,
@@ -198,7 +197,7 @@ impl ReviewChildRunner {
         };
 
         let Some(collected) = collected else {
-            self.stop(&child_id).await;
+            self.cancel(&child_id).await;
             return Ok(outcome(
                 ReviewChildStatus::Cancelled,
                 None,
@@ -209,16 +208,14 @@ impl ReviewChildRunner {
         let results = match collected {
             Ok(results) => results,
             Err(error) => {
-                self.stop(&child_id).await;
-                return Err(error.context("wait for the hidden review child"));
+                self.cancel(&child_id).await;
+                return Err(error.context("wait for the review child"));
             }
         };
         let Some(result) = results.into_iter().next() else {
-            self.stop(&child_id).await;
-            anyhow::bail!("the hidden review child was not reported by collect");
+            anyhow::bail!("the review child was not reported by collect");
         };
         if !result.settled {
-            self.stop(&child_id).await;
             return Ok(outcome(
                 ReviewChildStatus::Failed,
                 None,
@@ -251,21 +248,13 @@ impl ReviewChildRunner {
             }
             _ => error,
         };
-        // Capture precedes retirement: the full answer may live only in the
-        // live in-memory child.
-        self.stop(&child_id).await;
         Ok(outcome(status, answer, error, started))
     }
 
-    /// Cancel and kill one child, then retire its parent record. The kill
-    /// closes the child worker (and its kernel, so its tool process tree
-    /// dies with it). It is a plain stop, not the delete/tombstone lane:
-    /// the hidden child has no spawn-ledger edge or durable session file.
-    async fn stop(&self, child_id: &str) {
-        let _ = self.children.cancel_child_run(child_id).await;
-        if let Err(error) = self.children.kill_hidden_child(child_id).await {
-            eprintln!("pa-daemon: hidden review child {child_id} was not retired: {error:#}");
-        }
+    /// Cancel the child's current run without deleting it. The durable child
+    /// session and roster entry stay.
+    async fn cancel(&self, child_id: &str) {
+        self.children.cancel_child_run(child_id).await;
     }
 }
 

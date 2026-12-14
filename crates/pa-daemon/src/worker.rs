@@ -340,6 +340,7 @@ impl Worker {
             runtime_kind: "top-level".to_string(),
             decision_child: false,
             rlm_child_id: None,
+            review_child: false,
             parent_active_session_id: None,
             parent_session_id: None,
             child_script: None,

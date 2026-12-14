@@ -56,96 +56,6 @@ impl SupervisorChildSessionsInner {
             .insert(deleted.rlm_child_id.clone(), deleted);
     }
 
-    /// Kill one hidden review child's worker with a plain stop.
-    ///
-    /// The review child has no spawn-ledger edge, no durable session file,
-    /// and no tombstone: the delete lane (which tombstones a session file)
-    /// does not apply. The registry row is finished here, and a worker that
-    /// is already gone counts as killed.
-    pub(super) async fn kill_hidden_child(&self, child_id: &str) -> Result<()> {
-        let children = self.children.lock().await.clone();
-        for record in &children {
-            if record.lock().await.rlm_child_id != child_id {
-                continue;
-            }
-            let rename_lock = record.lock().await.rename_lock.clone();
-            let _guard = rename_lock.lock().await;
-            if !record.lock().await.hidden {
-                bail!("RLM child \"{child_id}\" is not a hidden review child");
-            }
-            if !self
-                .children
-                .lock()
-                .await
-                .iter()
-                .any(|held| Arc::ptr_eq(held, record))
-            {
-                return Ok(());
-            }
-            let already_terminated = record.lock().await.retirement.intent().is_some();
-            let (active_session_id, was_running) = {
-                let mut row = record.lock().await;
-                let was_running = row.run.is_running();
-                if was_running && row.retirement.apply(RetirementEvent::BeginDelete) {
-                    row.run.notifier().notify_waiters();
-                }
-                (row.active_session_id.clone(), was_running)
-            };
-            if !already_terminated {
-                let command = DaemonCommand::Kill {
-                    id: None,
-                    active_session_id,
-                    rest: Map::default(),
-                };
-                match self.command(&command, KILL_TIMEOUT_MS).await {
-                    Ok(_) => {
-                        record
-                            .lock()
-                            .await
-                            .retirement
-                            .apply(RetirementEvent::KillConfirmed(RetirementIntent::Delete {
-                                was_running,
-                            }));
-                    }
-                    Err(error) if unknown_session(&error).is_some() => {
-                        record
-                            .lock()
-                            .await
-                            .retirement
-                            .apply(RetirementEvent::KillConfirmed(RetirementIntent::Delete {
-                                was_running,
-                            }));
-                    }
-                    Err(error) => {
-                        record
-                            .lock()
-                            .await
-                            .retirement
-                            .apply(RetirementEvent::KillRefused);
-                        return Err(error)
-                            .with_context(|| format!("kill hidden review child \"{child_id}\""));
-                    }
-                }
-            }
-            self.finish_retirement(record).await;
-            return Ok(());
-        }
-        // Already retired: a second stop is a no-op.
-        Ok(())
-    }
-
-    /// Abort one child's live run (see
-    /// [`SupervisorChildSessions::cancel_child_run`]): claim the notice,
-    /// settle the row as `cancelled` (so a parked watcher cannot append a
-    /// clean `child_returned` beside the cancel line), then abort the
-    /// worker's in-flight turn (best-effort; the registry is the
-    /// user-visible state). A refused abort is undone wholesale: the child
-    /// never got the command, so the row stays live and un-settled, the
-    /// terminal notice claim restores its pre-cancel value, a later
-    /// confirmed cancel can still record the edge — and the answer is
-    /// `false` (the `cancel_rlm_child` wire contract reports the
-    /// confirmed effect, so a user whose cancel never reached the child
-    /// can retry).
     pub(super) async fn cancel_child_run(&self, child_id: &str) -> bool {
         let children = self.children.lock().await.clone();
         for record in &children {
@@ -403,6 +313,7 @@ impl SupervisorChildSessionsInner {
     }
 
     /// Complete a confirmed retirement once, including an interrupted caller's bookkeeping.
+    /// Complete a confirmed retirement once, including an interrupted caller's bookkeeping.
     pub(super) async fn finish_retirement(&self, record: &Arc<Mutex<ChildRecord>>) {
         let (intent, hidden) = {
             let row = record.lock().await;
@@ -633,6 +544,13 @@ fn ledger_child_records(
             .parent()
             .and_then(crate::rlm_ledger::read_rlm_subagent_display)
             .filter(|display| display.child_id == edge.child_id);
+        // A reseeded row has no in-memory end time; the durable session
+        // file's modification time is the best last-activity proxy.
+        let last_activity_at = std::fs::metadata(&child)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as u64);
         records.push(ChildRecord {
             rlm_child_id: edge.child_id,
             session_name: edge.name,
@@ -676,7 +594,7 @@ fn ledger_child_records(
             // running display after a restart is the healthy serving
             // state, not a crashed run. An ordinary child's running
             // display still reads as the crash it is.
-            run: RunState::reseeded(
+            run: RunState::reseeded_at(
                 if display
                     .as_ref()
                     .is_some_and(|display| display.status == "running" && !edge.decision_child)
@@ -685,6 +603,7 @@ fn ledger_child_records(
                 } else {
                     RunVerdict::Done
                 },
+                last_activity_at,
             ),
             answer_preview: None,
             answer_text: None,
@@ -705,6 +624,7 @@ fn ledger_child_records(
             // never runs for it — the flag is inert here either way.
             refine_child: false,
             hidden: false,
+            review_child: display.as_ref().is_some_and(|display| display.review_child),
             retirement: Retirement::live(),
             session_file: Some(edge.child),
             last_emitted_status: None,

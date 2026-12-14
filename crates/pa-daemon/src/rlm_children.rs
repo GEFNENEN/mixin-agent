@@ -113,6 +113,17 @@ impl ParentIdentity {
     }
 }
 
+/// One reviewer session as the cleanup pass sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewChildSession {
+    pub rlm_child_id: String,
+    /// Whether the child has an unsettled run (never cleaned while true).
+    pub running: bool,
+    /// The run's end time, or now while running; a reseeded row falls back
+    /// to its display creation time.
+    pub last_activity_at: u64,
+}
+
 /// One child's family-addressing identity, snapshotted without a worker
 /// refresh; only the agent-message family view reads children through this shape.
 #[derive(Debug, Clone)]
@@ -208,11 +219,13 @@ struct ChildRecord {
     /// goes to the engine's refine terminal hook, never the parent
     /// conversation.
     refine_child: bool,
-    /// The hidden review child (`RlmSpawnKind::Review`): its record
-    /// answers `collect` and drives the parent's quiescence, but it is
-    /// absent from the parent's subagent roster, its updates, its
-    /// semantic edges, and its terminal notices.
+    /// The hidden child flag. Reviewers are ordinary visible children now;
+    /// the flag remains for other internal one-shot lanes.
     hidden: bool,
+    /// The reviewer child (`RlmSpawnKind::Review`): an ordinary visible
+    /// subagent whose terminal notice is suppressed and whose session is
+    /// eligible for reviewer cleanup.
+    review_child: bool,
     /// The delete or close of this child, kept apart from `run` so a live run
     /// is never faked settled during a delete's kill.
     retirement: Retirement,
@@ -1166,6 +1179,7 @@ impl SupervisorChildSessions {
                 factory_task_busy: None,
                 refine_child: false,
                 hidden: false,
+                review_child: false,
                 retirement: Retirement::live(),
                 session_file: None,
                 last_emitted_status: None,
@@ -1205,6 +1219,30 @@ impl SupervisorChildSessions {
         self.inner.cancel_child_run(child_id).await
     }
 
+    /// Every reviewer child this parent tracks, with its last activity.
+    pub async fn review_child_sessions(&self) -> Vec<ReviewChildSession> {
+        let records = self.inner.children.lock().await.clone();
+        let now = now_ms();
+        let mut sessions = Vec::new();
+        for record in records {
+            let record = record.lock().await;
+            if !record.review_child {
+                continue;
+            }
+            let running = record.run.is_running();
+            sessions.push(ReviewChildSession {
+                rlm_child_id: record.rlm_child_id.clone(),
+                running,
+                last_activity_at: record.run.ended_at_ms().unwrap_or(if running {
+                    now
+                } else {
+                    record.started_at_ms
+                }),
+            });
+        }
+        sessions
+    }
+
     /// Delete one inactive child by id: `"running"` while work is in flight,
     /// `"deleted"` once torn down, `"not_found"` for an unknown id.
     ///
@@ -1213,18 +1251,6 @@ impl SupervisorChildSessions {
     /// Returns an error when the child teardown fails (the kill times out or errors).
     pub async fn delete_inactive_subagent(&self, child_id: &str) -> Result<&'static str> {
         self.inner.delete_inactive_subagent(child_id).await
-    }
-
-    /// Kill one hidden review child's worker with a plain stop. The review
-    /// child carries no spawn-ledger edge and no durable session file, so
-    /// the delete/tombstone lane does not apply; the record is still retired
-    /// from this parent's registry.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the child is not hidden or its kill fails.
-    pub(crate) async fn kill_hidden_child(&self, child_id: &str) -> anyhow::Result<()> {
-        self.inner.kill_hidden_child(child_id).await
     }
 
     fn entry(record: &ChildRecord) -> RlmSubagentEntry {
@@ -1248,7 +1274,13 @@ impl SupervisorChildSessions {
             replied_since_task: Some(record.replied_since_task),
             progress_note: record.progress_note.clone(),
             label: (!record.label.is_empty()).then(|| record.label.clone()),
-            last_activity_at: Some(record.started_at_ms),
+            last_activity_at: Some(record.run.ended_at_ms().unwrap_or_else(|| {
+                if running {
+                    now_ms()
+                } else {
+                    record.started_at_ms
+                }
+            })),
             activity_stale_ms: None,
         }
     }

@@ -1,15 +1,16 @@
 //! Native review settings: the connection-level reviewer model, reasoning,
-//! format retries, output language, and the two automatic switches. Review
-//! runs inherit the model's own output budget and have no parent-imposed
-//! wall-clock timeout.
+//! format retries, output language, automatic review, and reviewer-session
+//! cleanup. Review runs inherit the model's own output budget and have no
+//! parent-imposed wall-clock timeout.
 //!
 //! Settings live daemon-side at `<agent-dir>/review-settings.json` and apply
-//! to every session on that connection. The two automatic switches are the
-//! defaults for sessions that inherit: each session can persist `inherit`,
-//! `on`, or `off` in its own ledger (#79). There is no auto-continue opt-in.
-//! The file is an owner-only atomic write under a directory lock, and a
-//! corrupt or out-of-range file fails closed: review becomes unavailable,
-//! never a silent default that could run a reviewer the user did not choose.
+//! to every session on that connection. Automatic review is the default for
+//! sessions that inherit; each session can persist `inherit`, `on`, or `off`
+//! in its own ledger (#79). Reviewer cleanup bounds the visible review
+//! subagent sessions a session accumulates. The file is an owner-only atomic
+//! write under a directory lock, and a corrupt or out-of-range file fails
+//! closed: review becomes unavailable, never a silent default that could run
+//! a reviewer the user did not choose.
 
 use std::path::{Path, PathBuf};
 
@@ -19,7 +20,10 @@ use pa_types::ai::ModelThinkingLevel;
 use pa_types::daemon::{DaemonReviewModel, ReviewOutputLanguage};
 use serde::{Deserialize, Serialize};
 
-use super::limits::{REVIEW_DEFAULT_FORMAT_RETRIES, REVIEW_MAX_FORMAT_RETRIES};
+use super::limits::{
+    REVIEW_CLEANUP_DEFAULT_HOURS, REVIEW_CLEANUP_MAX_HOURS, REVIEW_CLEANUP_MIN_HOURS,
+    REVIEW_DEFAULT_FORMAT_RETRIES, REVIEW_MAX_FORMAT_RETRIES,
+};
 use super::schema::now_ms;
 
 /// The only connection-settings schema version this build reads.
@@ -30,6 +34,14 @@ pub const REVIEW_SETTINGS_FILE_NAME: &str = "review-settings.json";
 
 fn default_format_retries() -> u64 {
     REVIEW_DEFAULT_FORMAT_RETRIES
+}
+
+const fn default_cleanup_enabled() -> bool {
+    true
+}
+
+const fn default_cleanup_hours() -> u64 {
+    REVIEW_CLEANUP_DEFAULT_HOURS
 }
 
 const LOCK_STALE_MS: u64 = 10_000;
@@ -73,16 +85,16 @@ pub struct ConnectionReviewSettings {
     #[serde(default)]
     pub output_language: ReviewOutputLanguage,
     /// The default for whether every completed agent turn starts one
-    /// automatic last-turn review child. Inherit sessions follow it live;
-    /// fixed sessions ignore it. Off by default; manual Audit does not
-    /// depend on it.
+    /// automatic last-turn review. Inherit sessions follow it live; fixed
+    /// sessions ignore it. Off by default; manual Audit does not depend on
+    /// it.
     pub default_enabled: bool,
-    /// The default for whether that automatic review may verify a Fix turn's
-    /// targets: delete a target it proves fixed, or reopen one that is still
-    /// present. Inherit sessions follow it live, and it is inert while
-    /// session-effective automatic review is off.
-    #[serde(default)]
-    pub verify_fixes_enabled: bool,
+    /// Whether reviewer subagent sessions are cleaned before a review starts.
+    #[serde(default = "default_cleanup_enabled")]
+    pub cleanup_enabled: bool,
+    /// Reviewer-session cleanup age in hours (1-168).
+    #[serde(default = "default_cleanup_hours")]
+    pub cleanup_hours: u64,
     #[serde(default)]
     pub updated_at: i64,
 }
@@ -95,7 +107,8 @@ impl Default for ConnectionReviewSettings {
             format_retries: REVIEW_DEFAULT_FORMAT_RETRIES,
             output_language: ReviewOutputLanguage::Auto,
             default_enabled: false,
-            verify_fixes_enabled: false,
+            cleanup_enabled: default_cleanup_enabled(),
+            cleanup_hours: default_cleanup_hours(),
             updated_at: 0,
         }
     }
@@ -112,7 +125,8 @@ impl ConnectionReviewSettings {
             format_retries: self.format_retries,
             output_language: self.output_language,
             default_enabled: self.default_enabled,
-            verify_fixes_enabled: self.verify_fixes_enabled,
+            cleanup_enabled: self.cleanup_enabled,
+            cleanup_hours: self.cleanup_hours,
             configured: self.model.is_some(),
             updated_at: self.updated_at,
         }
@@ -128,9 +142,10 @@ pub struct ReviewSettingsView {
     pub output_language: ReviewOutputLanguage,
     /// The connection default that inherit sessions follow live.
     pub default_enabled: bool,
-    /// The connection default for automatic Fix verification; inert while
-    /// session-effective automatic review is off.
-    pub verify_fixes_enabled: bool,
+    /// Whether reviewer sessions are cleaned before a review starts.
+    pub cleanup_enabled: bool,
+    /// Reviewer-session cleanup age in hours.
+    pub cleanup_hours: u64,
     pub configured: bool,
     pub updated_at: i64,
 }
@@ -144,7 +159,8 @@ pub struct ReviewSettingsUpdate {
     pub format_retries: Option<u64>,
     pub output_language: Option<ReviewOutputLanguage>,
     pub default_enabled: Option<bool>,
-    pub verify_fixes_enabled: Option<bool>,
+    pub cleanup_enabled: Option<bool>,
+    pub cleanup_hours: Option<u64>,
 }
 
 /// The connection-settings path (`<agent-dir>/review-settings.json`).
@@ -174,6 +190,7 @@ pub fn read_connection_settings(agent_dir: &Path) -> Result<ConnectionReviewSett
         ));
     }
     validate_format_retries(settings.format_retries)?;
+    validate_cleanup_hours(settings.cleanup_hours)?;
     if let Some(model) = &settings.model {
         validate_model(model)?;
     }
@@ -205,8 +222,11 @@ pub fn update_connection_settings(
     if let Some(default_enabled) = update.default_enabled {
         settings.default_enabled = default_enabled;
     }
-    if let Some(verify_fixes_enabled) = update.verify_fixes_enabled {
-        settings.verify_fixes_enabled = verify_fixes_enabled;
+    if let Some(cleanup_enabled) = update.cleanup_enabled {
+        settings.cleanup_enabled = cleanup_enabled;
+    }
+    if let Some(cleanup_hours) = update.cleanup_hours {
+        settings.cleanup_hours = validate_cleanup_hours(cleanup_hours)?;
     }
     settings.schema_version = REVIEW_SETTINGS_SCHEMA_VERSION;
     settings.updated_at = now_ms();
@@ -278,6 +298,20 @@ pub fn validate_format_retries(retries: u64) -> Result<u64, String> {
         ));
     }
     Ok(retries)
+}
+
+/// The allowed reviewer-session cleanup age (1–168 hours).
+///
+/// # Errors
+///
+/// Returns a human-readable reason when the value is outside the range.
+pub fn validate_cleanup_hours(hours: u64) -> Result<u64, String> {
+    if !(REVIEW_CLEANUP_MIN_HOURS..=REVIEW_CLEANUP_MAX_HOURS).contains(&hours) {
+        return Err(format!(
+            "review cleanup hours must be between {REVIEW_CLEANUP_MIN_HOURS} and {REVIEW_CLEANUP_MAX_HOURS}"
+        ));
+    }
+    Ok(hours)
 }
 
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {

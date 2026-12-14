@@ -25,3 +25,15 @@ pub const REVIEW_MAX_FINDING_DETAILS_CHARS: usize = 4_000;
 
 /// One evidence excerpt cap, in characters.
 pub const REVIEW_MAX_EVIDENCE_EXCERPT_CHARS: usize = 2_000;
+
+/// The user comment cap, in characters.
+pub const REVIEW_MAX_USER_COMMENT_CHARS: usize = 2_000;
+
+/// Automatic reviewer-session cleanup defaults.
+pub const REVIEW_CLEANUP_DEFAULT_HOURS: u64 = 6;
+
+/// The smallest accepted cleanup age.
+pub const REVIEW_CLEANUP_MIN_HOURS: u64 = 1;
+
+/// The largest accepted cleanup age.
+pub const REVIEW_CLEANUP_MAX_HOURS: u64 = 168;

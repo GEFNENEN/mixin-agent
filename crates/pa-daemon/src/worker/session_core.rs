@@ -70,6 +70,9 @@ pub(crate) struct SessionCore {
     /// The subagent runtime identity (create `runtimeMetadata`): the child id
     /// and the parent's ids, so the roster keys children `parentPath#childId`.
     pub(crate) rlm_child_id: Option<String>,
+    /// This session is a reviewer child: skip automatic review of its own
+    /// turns so the reviewer cannot recursively review itself.
+    pub(crate) review_child: bool,
     pub(crate) parent_active_session_id: Option<String>,
     pub(crate) parent_session_id: Option<String>,
     /// The create command's harness `childScript` (kept across the runtime swap
@@ -197,6 +200,7 @@ impl SessionCore {
             runtime_kind: "top-level".to_string(),
             decision_child: false,
             rlm_child_id: None,
+            review_child: false,
             parent_active_session_id: None,
             parent_session_id: None,
             child_script: None,

@@ -229,16 +229,19 @@ impl Worker {
             .and_then(|metadata| metadata.get("kind"))
             .and_then(Value::as_str)
             == Some("refine");
-        // The hidden review child runs the normal agent engine with no
-        // family binding: its summary keeps the subagent runtime kind (so
-        // agent_observe/agent_message never classify it as a sibling) and
-        // carries no parent edge. Its child id only labels the roster row
-        // so a stopped worker's row is swept.
+        // The reviewer is an ordinary visible subagent; this marker only
+        // disables automatic review of the reviewer's own turns.
         let review_child = payload
-            .get("runtimeMetadata")
-            .and_then(|metadata| metadata.get("kind"))
-            .and_then(Value::as_str)
-            == Some("review");
+            .get("config")
+            .and_then(|config| config.get("reviewChild"))
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| {
+                payload
+                    .get("runtimeMetadata")
+                    .and_then(|metadata| metadata.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("review")
+            });
         let thinking = payload
             .get("thinking")
             .and_then(Value::as_str)
@@ -598,6 +601,7 @@ impl Worker {
                 "top-level".to_string()
             };
             core.rlm_child_id = rlm_child_id;
+            core.review_child = review_child;
             core.parent_active_session_id = parent_active_session_id;
             core.parent_session_id = parent_session_id;
             core.child_script.clone_from(&child_script);

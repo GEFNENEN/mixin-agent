@@ -2,10 +2,11 @@
 //! shared by its migration, audit, and worker wiring.
 //!
 //! The ledger at `<artifact>/reviews/state.json` is the only review store.
-//! The old run/chain scheduler, reviewer-advice delivery, auto-continue, and
-//! standalone per-session settings file are gone; the ledger now carries the
-//! two per-session overrides (#79). A schema-1 file is read once and migrated
-//! one way; there is no dual read, dual write, backup, or rollback.
+//! The old run/chain scheduler, reviewer-advice delivery, auto-continue, Fix
+//! lifecycle, and standalone per-session settings file are gone; the ledger
+//! carries the one per-session automatic-review override. A schema-1 or
+//! schema-2 file is read once and migrated one way; there is no dual read,
+//! dual write, backup, or rollback.
 
 mod binding;
 mod child;

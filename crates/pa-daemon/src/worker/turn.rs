@@ -467,7 +467,6 @@ impl TurnRunner {
         let Some((first, batched)) = items.split_first() else {
             return;
         };
-        let review_fix_targets = Self::review_fix_targets(first);
         // One stable id per run. The transcript rows carry it, and the
         // automatic review pins the completed turn by it.
         let turn_id = format!("turn_{}", uuid::Uuid::new_v4());
@@ -1356,16 +1355,6 @@ impl TurnRunner {
             more_queued
         };
         self.push_roster_delta();
-        // A batch-Fix turn settles its own ledger targets: a normal
-        // completion awaits verification, a failure or abort returns them to
-        // `open`. This runs independently of the automatic review gate.
-        if let Some(targets) = review_fix_targets.as_deref() {
-            let completed = matches!(
-                turn_outcome.lock().unwrap().as_ref(),
-                Some(TurnSettle::Completed)
-            );
-            self.settle_review_fix(targets, completed);
-        }
         // The fallback `agent_end` closes the last `agent_start` on the wire
         // when no engine `agent_end` did: session commands, pre-model
         // failures, the admission consult's pre-run abort (no run
@@ -1437,15 +1426,9 @@ impl TurnRunner {
                 let _ = done.send(result.clone());
             }
         }
-        // An opt-in automatic review of this completed turn (#74), or the
-        // target-only verification of a completed Fix turn (#75). The settle
-        // only spawns; queued input skips it.
-        self.start_automatic_review(
-            review_turn_completed,
-            more_queued,
-            &review_turn_id,
-            review_fix_targets,
-        );
+        // An opt-in automatic review of this completed turn. The settle only
+        // spawns; queued input skips it.
+        self.start_automatic_review(review_turn_completed, more_queued, &review_turn_id);
         // The compact-trigger round services off the settle as a
         // background task: the queued next prompt's admission never waits
         // on it. The round is the refinement child's spawn — fire-and-wake;
