@@ -22,13 +22,12 @@ use super::{emit_worker_event_with, response_failure, response_success, SessionC
 use crate::protocol::DaemonResponse;
 use crate::review::ledger::{
     audit_last_turn_selection, audit_turn_selection, bounded_audit_summary, build_context,
-    parse_proposal, LedgerAuditResult, LedgerAuditStatus, LedgerAuditTrigger, LedgerDelete,
-    LedgerStanceUpdate, REVIEW_PROMPT,
+    parse_proposal, LedgerApplyProposal, LedgerAuditResult, LedgerAuditStatus, LedgerAuditTrigger,
+    LedgerDelete, LedgerStanceUpdate, LedgerStore, REVIEW_PROMPT,
 };
 use crate::review::{
     current_workspace_fingerprint, read_connection_settings, ConnectionReviewSettings,
-    ReviewChildOutcome, ReviewChildRequest, ReviewChildRunner, ReviewChildStatus,
-    ReviewObservation,
+    ReviewChildRequest, ReviewChildRunner, ReviewChildStatus, ReviewObservation,
 };
 use crate::rlm_children::{ReviewChildSession, SupervisorChildSessions};
 
@@ -65,35 +64,366 @@ fn parse_override_value(
     }
 }
 
-/// Run one review child, respawning it with a format-repair notice while a
-/// completed answer fails proposal parsing and retries remain.
+/// What one whole audit run produced after all allowed format repairs.
+#[derive(Debug)]
+enum ReviewRunOutcome {
+    Proposal {
+        proposal: LedgerApplyProposal,
+        attempts: u32,
+        child_id: Option<String>,
+    },
+    InvalidProposal {
+        error: String,
+        attempts: u32,
+        child_id: Option<String>,
+    },
+    Failed {
+        error: String,
+        last_rejection_reason: Option<String>,
+        attempts: u32,
+        child_id: Option<String>,
+    },
+    Cancelled {
+        reason: String,
+        last_rejection_reason: Option<String>,
+        attempts: u32,
+        child_id: Option<String>,
+    },
+}
+
+/// Aborts the automatic-audit switch watcher when the audit run returns.
+struct AutomaticSwitchWatch(tokio::task::JoinHandle<()>);
+
+impl Drop for AutomaticSwitchWatch {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct ReviewAuditProgress {
+    runtime: Arc<crate::review::ledger::LedgerRuntime>,
+    core: Arc<Mutex<SessionCore>>,
+    events: Arc<crate::worker::EventPump>,
+    seq: u64,
+    session_id: String,
+    generation: u64,
+    revision: u64,
+    trigger: LedgerAuditTrigger,
+}
+
+impl ReviewAuditProgress {
+    fn emit(&self) {
+        emit_ledger_state_changed(
+            &self.core,
+            &self.events,
+            &self.session_id,
+            self.revision,
+            self.generation,
+        );
+    }
+
+    fn cancel_reason(&self, fallback: &str) -> String {
+        self.runtime
+            .cancel_reason(self.seq)
+            .unwrap_or_else(|| fallback.to_string())
+    }
+
+    fn automatic_still_enabled(&self) -> bool {
+        self.trigger != LedgerAuditTrigger::Automatic
+            || self.runtime.automatic_review_effective_enabled()
+    }
+}
+
+/// The last final-assistant text that parses as a valid `ledger.apply`
+/// proposal wins. The error returned when none parses is the newest text's
+/// parser error.
+fn parse_last_valid_proposal(texts: &[String]) -> Result<LedgerApplyProposal, String> {
+    let mut last_error: Option<String> = None;
+    for text in texts.iter().rev() {
+        match parse_proposal(text) {
+            Ok(proposal) => return Ok(proposal),
+            Err(error) => {
+                if last_error.is_none() {
+                    last_error = Some(error);
+                }
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| "the review child returned no JSON proposal".to_string()))
+}
+
+fn format_repair_prompt(reason: &str) -> String {
+    format!(
+        "<format_repair>\nYour previous final answer was rejected: {reason}\n\
+         Use your existing context; do not redo the full audit unless a fact is missing.\n\
+         Reply with exactly one JSON object matching the output protocol; \
+         no prose and no markdown fence.\n</format_repair>"
+    )
+}
+
+/// Run one review child and continue the same child with `<format_repair>`
+/// attempts while a completed attempt has no valid proposal and repairs
+/// remain. A valid proposal wins over a racing cancellation.
 async fn run_review_child(
     runner: &ReviewChildRunner,
-    mut request: ReviewChildRequest,
+    request: ReviewChildRequest,
     cancel: &CancellationToken,
-) -> anyhow::Result<ReviewChildOutcome> {
-    let format_retries = request.format_retries;
-    let mut repairs = 0u64;
+    progress: &ReviewAuditProgress,
+) -> anyhow::Result<ReviewRunOutcome> {
+    let format_retries = u32::try_from(request.format_retries).unwrap_or(u32::MAX);
+    // The connection default can change while an automatic audit runs; the
+    // supervisor owns that update, so poll the session-effective switch here
+    // and cancel the automatic audit (never a manual one) when it turns off.
+    let _switch_watch = (progress.trigger == LedgerAuditTrigger::Automatic).then(|| {
+        let runtime = Arc::clone(&progress.runtime);
+        let seq = progress.seq;
+        AutomaticSwitchWatch(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                if !runtime.is_active_seq(seq) {
+                    return;
+                }
+                if !runtime.automatic_review_effective_enabled() {
+                    let _ = runtime.cancel_automatic_with_reason("automatic review is off");
+                    return;
+                }
+            }
+        }))
+    });
+    let on_child = |child_id: &str| progress.runtime.set_active_child(progress.seq, child_id);
+    let mut outcome = match runner.run(request, cancel.clone(), Some(&on_child)).await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            return Ok(ReviewRunOutcome::Failed {
+                error: format!("the review child could not run: {error:#}"),
+                last_rejection_reason: None,
+                attempts: 0,
+                child_id: None,
+            });
+        }
+    };
+    let child_id = outcome.child_id.clone();
+    let mut attempts = u32::from(child_id.is_some());
+    let mut last_rejection_reason: Option<String> = None;
+    let mut repair_requests = 0u32;
+
     loop {
-        let outcome = runner.run(request.clone(), cancel.clone()).await?;
-        if outcome.status != ReviewChildStatus::Completed {
-            return Ok(outcome);
+        match outcome.status {
+            ReviewChildStatus::Cancelled => {
+                if !outcome.final_texts.is_empty() {
+                    if attempts == 0 {
+                        attempts = 1;
+                    }
+                    if let Ok(proposal) = parse_last_valid_proposal(&outcome.final_texts) {
+                        return Ok(ReviewRunOutcome::Proposal {
+                            proposal,
+                            attempts,
+                            child_id,
+                        });
+                    }
+                }
+                let fallback = outcome
+                    .error
+                    .unwrap_or_else(|| "review child cancelled".to_string());
+                let reason = progress.cancel_reason(&fallback);
+                return Ok(ReviewRunOutcome::Cancelled {
+                    reason,
+                    last_rejection_reason,
+                    attempts,
+                    child_id,
+                });
+            }
+            ReviewChildStatus::Failed => {
+                if !outcome.final_texts.is_empty() {
+                    if attempts == 0 {
+                        attempts = 1;
+                    }
+                    if let Ok(proposal) = parse_last_valid_proposal(&outcome.final_texts) {
+                        return Ok(ReviewRunOutcome::Proposal {
+                            proposal,
+                            attempts,
+                            child_id,
+                        });
+                    }
+                }
+                return Ok(ReviewRunOutcome::Failed {
+                    error: outcome
+                        .error
+                        .unwrap_or_else(|| "the review child failed".to_string()),
+                    last_rejection_reason,
+                    attempts,
+                    child_id,
+                });
+            }
+            ReviewChildStatus::Completed => {
+                if outcome.final_texts.is_empty() {
+                    return Ok(ReviewRunOutcome::Failed {
+                        error: "the review child ended without a final answer".to_string(),
+                        last_rejection_reason,
+                        attempts,
+                        child_id,
+                    });
+                }
+                match parse_last_valid_proposal(&outcome.final_texts) {
+                    Ok(proposal) => {
+                        return Ok(ReviewRunOutcome::Proposal {
+                            proposal,
+                            attempts,
+                            child_id,
+                        });
+                    }
+                    Err(reason) => {
+                        last_rejection_reason = Some(reason.clone());
+                        if cancel.is_cancelled() {
+                            let fallback = "review child cancelled";
+                            return Ok(ReviewRunOutcome::Cancelled {
+                                reason: progress.cancel_reason(fallback),
+                                last_rejection_reason,
+                                attempts,
+                                child_id,
+                            });
+                        }
+                        if !progress.automatic_still_enabled() {
+                            return Ok(ReviewRunOutcome::Cancelled {
+                                reason: "automatic review is off".to_string(),
+                                last_rejection_reason,
+                                attempts,
+                                child_id,
+                            });
+                        }
+                        if repair_requests >= format_retries {
+                            return Ok(ReviewRunOutcome::InvalidProposal {
+                                error: reason,
+                                attempts,
+                                child_id,
+                            });
+                        }
+                        let Some(repair_child_id) = child_id.clone() else {
+                            return Ok(ReviewRunOutcome::Failed {
+                                error: "the review child id is unavailable for format repair"
+                                    .to_string(),
+                                last_rejection_reason,
+                                attempts,
+                                child_id,
+                            });
+                        };
+                        repair_requests = repair_requests.saturating_add(1);
+                        attempts = attempts.saturating_add(1);
+                        progress.runtime.set_active_retrying(
+                            progress.seq,
+                            repair_requests,
+                            format_retries,
+                            attempts,
+                            &reason,
+                        );
+                        progress.emit();
+                        let prompt = format_repair_prompt(&reason);
+                        outcome = match runner
+                            .repair(&repair_child_id, prompt, cancel.clone())
+                            .await
+                        {
+                            Ok(outcome) => outcome,
+                            Err(error) => {
+                                return Ok(ReviewRunOutcome::Failed {
+                                    error: format!(
+                                        "the review child could not run during format repair: {error:#}"
+                                    ),
+                                    last_rejection_reason,
+                                    attempts,
+                                    child_id,
+                                });
+                            }
+                        };
+                    }
+                }
+            }
         }
-        let Some(answer) = outcome.answer.as_deref() else {
-            return Ok(outcome);
-        };
-        let Err(reason) = parse_proposal(answer) else {
-            return Ok(outcome);
-        };
-        if repairs >= format_retries {
-            return Ok(outcome);
+    }
+}
+
+/// Map the runner outcome to the terminal audit result and apply a valid
+/// proposal atomically. Returns whether the finding ledger changed.
+fn complete_audit_from_outcome(
+    outcome: ReviewRunOutcome,
+    trigger: LedgerAuditTrigger,
+    store: &LedgerStore,
+    fingerprint: &str,
+    revision: &mut u64,
+) -> (LedgerAuditResult, bool) {
+    let mut result = LedgerAuditResult {
+        trigger,
+        status: LedgerAuditStatus::Failed,
+        finished_at: 0,
+        summary: None,
+        error: None,
+        operations: 0,
+        attempts: None,
+        child_id: None,
+        last_rejection_reason: None,
+    };
+    match outcome {
+        ReviewRunOutcome::Proposal {
+            proposal,
+            attempts,
+            child_id,
+        } => {
+            result.attempts = Some(attempts);
+            result.child_id = child_id;
+            match store.apply(&proposal, fingerprint) {
+                Ok(applied) => {
+                    *revision = applied.revision;
+                    result.status = LedgerAuditStatus::Done;
+                    result.operations = applied.operations;
+                    result.summary = bounded_audit_summary(applied.summary);
+                    (result, applied.applied)
+                }
+                Err(error) => {
+                    let reason = error.reason();
+                    result.status = LedgerAuditStatus::InvalidProposal;
+                    result.error = Some(reason.clone());
+                    result.last_rejection_reason = Some(reason);
+                    (result, false)
+                }
+            }
         }
-        repairs += 1;
-        request.context.push_str(&format!(
-            "\n\n<format_repair>\nYour previous final answer was rejected: {reason}\n\
-             Reply with exactly one JSON object matching the output protocol; \
-             no prose and no markdown fence.\n</format_repair>"
-        ));
+        ReviewRunOutcome::InvalidProposal {
+            error,
+            attempts,
+            child_id,
+        } => {
+            result.status = LedgerAuditStatus::InvalidProposal;
+            result.error = Some(error.clone());
+            result.last_rejection_reason = Some(error);
+            result.attempts = Some(attempts);
+            result.child_id = child_id;
+            (result, false)
+        }
+        ReviewRunOutcome::Failed {
+            error,
+            last_rejection_reason,
+            attempts,
+            child_id,
+        } => {
+            result.status = LedgerAuditStatus::Failed;
+            result.error = Some(error);
+            result.last_rejection_reason = last_rejection_reason;
+            result.attempts = (attempts > 0).then_some(attempts);
+            result.child_id = child_id;
+            (result, false)
+        }
+        ReviewRunOutcome::Cancelled {
+            reason,
+            last_rejection_reason,
+            attempts,
+            child_id,
+        } => {
+            result.status = LedgerAuditStatus::Cancelled;
+            result.error = Some(reason);
+            result.last_rejection_reason = last_rejection_reason;
+            result.attempts = (attempts > 0).then_some(attempts);
+            result.child_id = child_id;
+            (result, false)
+        }
     }
 }
 
@@ -249,6 +579,11 @@ impl Worker {
                 return response_failure(None, "review_update_session", &error.reason(), None)
             }
         };
+        if !self.ledger.automatic_review_effective_enabled() {
+            let _ = self
+                .ledger
+                .cancel_automatic_with_reason("automatic review is off");
+        }
         let cwd = self
             .core
             .lock()
@@ -439,7 +774,10 @@ impl Worker {
         }
         // Manual Audit has priority: cancel an in-flight automatic last-turn
         // child and let its slot close before this run claims it.
-        if self.ledger.cancel_automatic() {
+        if self
+            .ledger
+            .cancel_automatic_with_reason("automatic review cancelled by manual audit")
+        {
             let _ = self
                 .ledger
                 .wait_idle(std::time::Duration::from_secs(10))
@@ -565,63 +903,49 @@ impl Worker {
             request.cwd = Some(cwd);
             request.format_retries = start.settings.format_retries;
             request.output_language = start.settings.output_language;
-            let mut result = LedgerAuditResult {
+            let progress = ReviewAuditProgress {
+                runtime: Arc::clone(&runtime),
+                core: Arc::clone(&core),
+                events: Arc::clone(&events),
+                seq: start.seq,
+                session_id: session_id.clone(),
+                generation,
+                revision,
                 trigger: LedgerAuditTrigger::Manual,
-                status: LedgerAuditStatus::Failed,
-                finished_at: 0,
-                summary: None,
-                error: None,
-                operations: 0,
             };
-            match run_review_child(&runner, request, &start.cancel).await {
-                Err(error) => {
-                    result.error = Some(format!("the review child could not run: {error}"));
+            let result = match run_review_child(&runner, request, &start.cancel, &progress).await {
+                Ok(outcome) => {
+                    let (result, applied) = complete_audit_from_outcome(
+                        outcome,
+                        LedgerAuditTrigger::Manual,
+                        &start.store,
+                        &start.fingerprint,
+                        &mut revision,
+                    );
+                    if applied {
+                        emit_ledger_state_changed(
+                            &core,
+                            &events,
+                            &session_id,
+                            revision,
+                            generation,
+                        );
+                    }
+                    result
                 }
-                Ok(outcome) => match outcome.status {
-                    ReviewChildStatus::Completed if start.cancel.is_cancelled() => {
-                        result.status = LedgerAuditStatus::Cancelled;
-                        result.error = Some("the review child was cancelled".to_string());
-                    }
-                    ReviewChildStatus::Completed => {
-                        if let Some(answer) = outcome.answer {
-                            match parse_proposal(&answer) {
-                                Ok(proposal) => {
-                                    match start.store.apply(&proposal, &start.fingerprint) {
-                                        Ok(applied) => {
-                                            revision = applied.revision;
-                                            result.operations = applied.operations;
-                                            result.summary = bounded_audit_summary(applied.summary);
-                                            result.status = LedgerAuditStatus::Done;
-                                        }
-                                        Err(error) => {
-                                            result.status = LedgerAuditStatus::InvalidProposal;
-                                            result.error = Some(error.reason());
-                                        }
-                                    }
-                                }
-                                Err(error) => {
-                                    result.status = LedgerAuditStatus::InvalidProposal;
-                                    result.error = Some(error);
-                                }
-                            }
-                        } else {
-                            result.error =
-                                Some("the review child ended without a final answer".to_string());
-                        }
-                    }
-                    ReviewChildStatus::Cancelled => {
-                        result.status = LedgerAuditStatus::Cancelled;
-                        result.error = outcome
-                            .error
-                            .or_else(|| Some("the review child was cancelled".to_string()));
-                    }
-                    ReviewChildStatus::Failed => {
-                        result.error = outcome
-                            .error
-                            .or_else(|| Some("the review child failed".to_string()));
-                    }
+                Err(error) => LedgerAuditResult {
+                    trigger: LedgerAuditTrigger::Manual,
+                    status: LedgerAuditStatus::Failed,
+                    finished_at: 0,
+                    summary: None,
+                    error: Some(format!("the review child could not run: {error:#}")),
+                    operations: 0,
+                    attempts: None,
+                    child_id: None,
+                    last_rejection_reason: None,
                 },
-            }
+            };
+            let mut result = result;
             result.finished_at = crate::review::now_ms();
             runtime.finish(start.seq, result);
             emit_ledger_state_changed(&core, &events, &session_id, revision, generation);
@@ -638,7 +962,7 @@ impl Worker {
         if let Err(response) = self.require_created("review_cancel") {
             return response;
         }
-        let cancelled = self.ledger.cancel();
+        let cancelled = self.ledger.cancel_with_reason("Cancelled by user");
         response_success(
             None,
             "review_cancel",
@@ -779,77 +1103,44 @@ async fn run_automatic_review(
     request.format_retries = start.settings.format_retries;
     request.output_language = start.settings.output_language;
     let runner = ReviewChildRunner::new(children);
-    let mut result = LedgerAuditResult {
+    let progress = ReviewAuditProgress {
+        runtime: Arc::clone(&ledger),
+        core: Arc::clone(&core),
+        events: Arc::clone(&events),
+        seq: start.seq,
+        session_id: session_id.clone(),
+        generation,
+        revision,
         trigger: LedgerAuditTrigger::Automatic,
-        status: LedgerAuditStatus::Failed,
-        finished_at: 0,
-        summary: None,
-        error: None,
-        operations: 0,
     };
-    match run_review_child(&runner, request, &start.cancel).await {
-        Err(error) => {
-            result.error = Some(format!("the automatic review child could not run: {error}"));
+    let result = match run_review_child(&runner, request, &start.cancel, &progress).await {
+        Ok(outcome) => {
+            let (result, applied) = complete_audit_from_outcome(
+                outcome,
+                LedgerAuditTrigger::Automatic,
+                &start.store,
+                &start.fingerprint,
+                &mut revision,
+            );
+            if applied {
+                emit_ledger_state_changed(&core, &events, &session_id, revision, generation);
+            }
+            result
         }
-        Ok(outcome) => match outcome.status {
-            ReviewChildStatus::Completed => {
-                let Some(answer) = outcome.answer else {
-                    result.error =
-                        Some("the automatic review child ended without a final answer".to_string());
-                    return finish_automatic_review(
-                        &ledger,
-                        &core,
-                        &events,
-                        start.seq,
-                        &session_id,
-                        revision,
-                        generation,
-                        result,
-                    );
-                };
-                if start.cancel.is_cancelled() {
-                    result.status = LedgerAuditStatus::Cancelled;
-                    result.error = Some("review child cancelled".to_string());
-                } else {
-                    match parse_proposal(&answer) {
-                        Ok(proposal) => match start.store.apply(&proposal, &start.fingerprint) {
-                            Ok(applied) => {
-                                revision = applied.revision;
-                                result.status = LedgerAuditStatus::Done;
-                                result.operations = applied.operations;
-                                result.summary = bounded_audit_summary(applied.summary);
-                                if applied.applied {
-                                    emit_ledger_state_changed(
-                                        &core,
-                                        &events,
-                                        &session_id,
-                                        revision,
-                                        generation,
-                                    );
-                                }
-                            }
-                            Err(error) => {
-                                result.status = LedgerAuditStatus::InvalidProposal;
-                                result.error = Some(error.reason());
-                            }
-                        },
-                        Err(error) => {
-                            result.status = LedgerAuditStatus::InvalidProposal;
-                            result.error = Some(error);
-                        }
-                    }
-                }
-            }
-            ReviewChildStatus::Cancelled => {
-                result.status = LedgerAuditStatus::Cancelled;
-                result.error = outcome.error;
-            }
-            ReviewChildStatus::Failed => {
-                result.status = LedgerAuditStatus::Failed;
-                result.error = outcome.error;
-            }
+        Err(error) => LedgerAuditResult {
+            trigger: LedgerAuditTrigger::Automatic,
+            status: LedgerAuditStatus::Failed,
+            finished_at: 0,
+            summary: None,
+            error: Some(format!(
+                "the automatic review child could not run: {error:#}"
+            )),
+            operations: 0,
+            attempts: None,
+            child_id: None,
+            last_rejection_reason: None,
         },
-    }
+    };
     finish_automatic_review(
         &ledger,
         &core,

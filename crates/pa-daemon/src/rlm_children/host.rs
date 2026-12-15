@@ -371,6 +371,8 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     factory_task_busy: None,
                     refine_child: request.kind == RlmSpawnKind::Refine,
                     review_child: request.kind == RlmSpawnKind::Review,
+                    review_attempt_snapshots: Vec::new(),
+                    review_repair_active: false,
                     retirement: Retirement::live(),
                     session_file: created.session_file.clone(),
                     current_status: None,

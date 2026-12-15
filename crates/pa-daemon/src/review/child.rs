@@ -115,12 +115,13 @@ pub enum ReviewChildStatus {
 #[derive(Debug, Clone)]
 pub struct ReviewChildOutcome {
     pub status: ReviewChildStatus,
-    /// The child's full final-assistant text (uncapped), when it produced
-    /// one.
-    pub answer: Option<String>,
+    /// The reviewer child id, once spawned.
+    pub child_id: Option<String>,
+    /// The frozen, complete, ordered final-assistant texts of this attempt.
+    pub final_texts: Vec<String>,
     /// Why the run failed or was cancelled.
     pub error: Option<String>,
-    /// Wall-clock duration from spawn to termination.
+    /// Wall-clock duration from spawn (or repair request) to termination.
     pub duration_ms: u64,
 }
 
@@ -154,12 +155,14 @@ impl ReviewChildRunner {
         &self,
         request: ReviewChildRequest,
         cancel: CancellationToken,
+        on_child: Option<&(dyn Fn(&str) + Send + Sync)>,
     ) -> anyhow::Result<ReviewChildOutcome> {
         let started = Instant::now();
         if cancel.is_cancelled() {
             return Ok(outcome(
                 ReviewChildStatus::Cancelled,
                 None,
+                Vec::new(),
                 Some("review child cancelled".to_string()),
                 started,
             ));
@@ -180,11 +183,15 @@ impl ReviewChildRunner {
             })
             .await?;
         let child_id = handle.rlm_child_id;
+        if let Some(on_child) = on_child {
+            on_child(&child_id);
+        }
         if cancel.is_cancelled() {
             self.cancel(&child_id).await;
             return Ok(outcome(
                 ReviewChildStatus::Cancelled,
-                None,
+                Some(child_id),
+                Vec::new(),
                 Some("review child cancelled".to_string()),
                 started,
             ));
@@ -198,9 +205,19 @@ impl ReviewChildRunner {
 
         let Some(collected) = collected else {
             self.cancel(&child_id).await;
+            // The child may have settled with a valid proposal just before
+            // the cancellation won the biased select. Capture that frozen
+            // snapshot (or its durable-file fallback) so upstream can apply
+            // it instead of silently discarding it.
+            let final_texts = self
+                .children
+                .review_child_attempt_texts(&child_id, 0)
+                .await
+                .unwrap_or_default();
             return Ok(outcome(
                 ReviewChildStatus::Cancelled,
-                None,
+                Some(child_id),
+                final_texts,
                 Some("review child cancelled".to_string()),
                 started,
             ));
@@ -218,23 +235,28 @@ impl ReviewChildRunner {
         if !result.settled {
             return Ok(outcome(
                 ReviewChildStatus::Failed,
-                None,
+                Some(child_id),
+                Vec::new(),
                 Some("review child ended without settling".to_string()),
                 started,
             ));
         }
 
-        let answer = self
+        let mut final_texts = self
             .children
-            .full_child_answer(&child_id)
+            .review_child_attempt_texts(&child_id, 0)
             .await
-            .or(result.answer_text)
-            .filter(|text| !text.trim().is_empty());
+            .unwrap_or_default();
+        if final_texts.is_empty() {
+            if let Some(text) = result.answer_text.filter(|text| !text.trim().is_empty()) {
+                final_texts.push(text);
+            }
+        }
         let error = result.error.clone();
         let status = match result.status {
             "cancelled" => ReviewChildStatus::Cancelled,
             "error" => ReviewChildStatus::Failed,
-            "done" if answer.is_some() => ReviewChildStatus::Completed,
+            "done" if !final_texts.is_empty() => ReviewChildStatus::Completed,
             "done" => ReviewChildStatus::Failed,
             _ => ReviewChildStatus::Failed,
         };
@@ -248,7 +270,55 @@ impl ReviewChildRunner {
             }
             _ => error,
         };
-        Ok(outcome(status, answer, error, started))
+        Ok(outcome(status, Some(child_id), final_texts, error, started))
+    }
+
+    /// Send one explicit `<format_repair>` message to the same reviewer child
+    /// and wait for that attempt to settle. The attempt's own snapshot is
+    /// frozen on the child record.
+    pub async fn repair(
+        &self,
+        child_id: &str,
+        prompt: String,
+        cancel: CancellationToken,
+    ) -> anyhow::Result<ReviewChildOutcome> {
+        let started = Instant::now();
+        let run = self
+            .children
+            .review_repair_attempt(child_id, &prompt, &cancel)
+            .await?;
+        let status = if run.cancelled {
+            ReviewChildStatus::Cancelled
+        } else if let Some(error) = run.error {
+            return Ok(outcome(
+                ReviewChildStatus::Failed,
+                Some(child_id.to_string()),
+                run.final_texts,
+                Some(error),
+                started,
+            ));
+        } else if run.final_texts.is_empty() {
+            return Ok(outcome(
+                ReviewChildStatus::Failed,
+                Some(child_id.to_string()),
+                run.final_texts,
+                Some("the review child ended without a final answer".to_string()),
+                started,
+            ));
+        } else {
+            ReviewChildStatus::Completed
+        };
+        let error = match status {
+            ReviewChildStatus::Cancelled => Some("review child cancelled".to_string()),
+            _ => None,
+        };
+        Ok(outcome(
+            status,
+            Some(child_id.to_string()),
+            run.final_texts,
+            error,
+            started,
+        ))
     }
 
     /// Cancel the child's current run without deleting it. The durable child
@@ -260,13 +330,15 @@ impl ReviewChildRunner {
 
 fn outcome(
     status: ReviewChildStatus,
-    answer: Option<String>,
+    child_id: Option<String>,
+    final_texts: Vec<String>,
     error: Option<String>,
     started: Instant,
 ) -> ReviewChildOutcome {
     ReviewChildOutcome {
         status,
-        answer,
+        child_id,
+        final_texts,
         error,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     }

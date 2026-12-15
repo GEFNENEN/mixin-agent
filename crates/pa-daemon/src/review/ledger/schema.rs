@@ -140,17 +140,32 @@ pub struct LedgerFindingView {
     pub stale: bool,
 }
 
-/// The manual/automatic review in flight. Child identity is internal.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// The manual/automatic review in flight. `state` is `running` or `retrying`;
+/// `retrying` carries the repair attempt `n/m` and the last rejection reason.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LedgerActiveAudit {
     pub trigger: String,
     pub state: String,
     pub started_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_attempt: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_retries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rejection_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_id: Option<String>,
+    /// Cancellation reason recorded when a cancel wins; persisted so a
+    /// restart can finalize the interrupted active audit as `cancelled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_reason: Option<String>,
 }
 
-/// The transient result of the last audit. Not persisted and never history.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// The last audit's persisted terminal result. Never a run history.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LedgerLastAudit {
     pub trigger: String,
@@ -160,7 +175,14 @@ pub struct LedgerLastAudit {
     pub summary: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default)]
     pub operations: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rejection_reason: Option<String>,
 }
 
 /// The client projection of one session's ledger plus its live audit state.

@@ -211,7 +211,7 @@ impl Worker {
     /// abort and settle, then the runtime retires and the RLM children close.
     /// Tree moves never run this (the kernel stays warm).
     pub(crate) async fn teardown_for_replacement(&self) -> anyhow::Result<()> {
-        self.ledger.cancel();
+        self.ledger.cancel_with_reason("session closing");
         // Mark the session closed before the children close: the marker keeps
         // settle retries from minting continuations into the retiring session.
         if let Some(agent_engine) = &self.agent_engine {

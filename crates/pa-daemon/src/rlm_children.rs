@@ -113,6 +113,17 @@ impl ParentIdentity {
     }
 }
 
+/// The outcome of one explicit format-repair attempt on a reviewer child.
+#[derive(Debug, Clone)]
+pub(crate) struct ReviewRepairRun {
+    /// Final assistant texts frozen for this attempt (in order, uncapped).
+    pub final_texts: Vec<String>,
+    /// The attempt was aborted by cancellation before a clean settle.
+    pub cancelled: bool,
+    /// The attempt's child-side failure text, when it ended in error.
+    pub error: Option<String>,
+}
+
 /// One reviewer session as the cleanup pass sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewChildSession {
@@ -226,6 +237,14 @@ struct ChildRecord {
     /// subagent whose terminal notice is suppressed and whose session is
     /// eligible for reviewer cleanup.
     review_child: bool,
+    /// Frozen final-assistant-text snapshots for this reviewer child's
+    /// explicit attempts: index 0 is the spawn run, later entries are
+    /// format-repair attempts. Only `RlmSpawnKind::Review` children fill it.
+    review_attempt_snapshots: Vec<Vec<String>>,
+    /// Whether an explicit reviewer format-repair turn is currently in
+    /// flight. The spawn verdict stays settled; cleanup and review-child
+    /// liveness treat this as running.
+    review_repair_active: bool,
     /// The delete or close of this child, kept apart from `run` so a live run
     /// is never faked settled during a delete's kill.
     retirement: Retirement,
@@ -1046,22 +1065,61 @@ impl SupervisorChildSessions {
         snapshots
     }
 
-    /// One tracked child's full final-assistant text, uncapped: the live
-    /// worker's answer, else its durable session file's last assistant
-    /// row. The hidden review runner reads its child's output through this
-    /// lane (the roster/collect lane caps the text, which a ledger
-    /// proposal can exceed).
-    pub(crate) async fn full_child_answer(&self, child_id: &str) -> Option<String> {
+    /// Frozen final-assistant-text snapshot for one explicit reviewer-child
+    /// attempt (`0` = spawn run, `1..` = format repairs). A missing spawn
+    /// snapshot (for example a raced read) is filled once from the durable
+    /// session file; the record keeps it one-shot afterward.
+    pub(crate) async fn review_child_attempt_texts(
+        &self,
+        child_id: &str,
+        attempt_index: usize,
+    ) -> Option<Vec<String>> {
         let record = self.inner.resolve_record(child_id, "child").await.ok()?;
-        let (active_session_id, session_file) = {
+        {
             let record = record.lock().await;
-            (
-                record.active_session_id.clone(),
-                record.session_file.clone(),
-            )
+            if let Some(texts) = record.review_attempt_snapshots.get(attempt_index) {
+                return Some(texts.clone());
+            }
+            if attempt_index != 0 {
+                return None;
+            }
+        }
+        let session_file = {
+            let record = record.lock().await;
+            record
+                .session_file
+                .clone()
+                .filter(|path| !path.is_empty())?
         };
+        let texts = tokio::task::spawn_blocking(move || {
+            lifecycle::final_assistant_texts_from_file(&session_file)
+        })
+        .await
+        .ok()?;
+        let mut record = record.lock().await;
+        if record.review_attempt_snapshots.is_empty() {
+            record.review_attempt_snapshots.push(texts.clone());
+        }
+        Some(
+            record
+                .review_attempt_snapshots
+                .first()
+                .cloned()
+                .unwrap_or(texts),
+        )
+    }
+
+    /// Continue the same reviewer child with one explicit `<format_repair>`
+    /// attempt. Returns the attempt's frozen snapshot and whether a cancel
+    /// aborted it.
+    pub(crate) async fn review_repair_attempt(
+        &self,
+        child_id: &str,
+        prompt: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<ReviewRepairRun> {
         self.inner
-            .last_assistant_text(&active_session_id, session_file)
+            .review_repair_attempt(child_id, prompt, cancel)
             .await
     }
 
@@ -1282,6 +1340,8 @@ impl SupervisorChildSessions {
                 refine_child: false,
                 hidden: false,
                 review_child: false,
+                review_attempt_snapshots: Vec::new(),
+                review_repair_active: false,
                 retirement: Retirement::live(),
                 session_file: None,
                 current_status: None,
@@ -1335,7 +1395,7 @@ impl SupervisorChildSessions {
             if !record.review_child {
                 continue;
             }
-            let running = record.run.is_running();
+            let running = record.run.is_running() || record.review_repair_active;
             sessions.push(ReviewChildSession {
                 rlm_child_id: record.rlm_child_id.clone(),
                 running,

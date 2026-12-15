@@ -3,16 +3,17 @@
 //! spawn-admission outbox types (`CreatedSessionIds`, `CreatedChild`).
 use pa_core::session_engine::rlm_host::RlmSpawnKind;
 use pa_core::session_engine::semantic_edges::ChildCancelledReason;
+use tokio_util::sync::CancellationToken;
 
 use super::run_state::{RunEvent, RunVerdict};
 use super::{
     anyhow, cap_text, compact_rlm_text, create_rlm_child_failure_message,
     create_rlm_child_terminal_notice, json, now_ms, Arc, ChildCloseReason, ChildObservationSource,
     ChildRecord, Context, CustomMessage, DaemonCommand, DaemonSessionLifecycle, Duration, Map,
-    Mutex, ParentIdentity, Path, PromptInput, RefineChildOutcome, Result, RlmChildTerminalNotice,
-    SupervisorChildSessionsInner, Value, ANSWER_TEXT_MAX_CHARS, CREATE_TIMEOUT_MS,
-    IDLE_WAIT_GRACE_MS, KILL_TIMEOUT_MS, NOTICE_DELIVERY_TIMEOUT_MS, PROMPT_TIMEOUT_MS,
-    RUNTIME_METADATA_PROMPT_MAX, STATE_TIMEOUT_MS, WATCH_MAX_UNREACHABLE_POLLS,
+    Mutex, ParentIdentity, Path, PromptInput, RefineChildOutcome, Result, ReviewRepairRun,
+    RlmChildTerminalNotice, SupervisorChildSessionsInner, Value, ANSWER_TEXT_MAX_CHARS,
+    CREATE_TIMEOUT_MS, IDLE_WAIT_GRACE_MS, KILL_TIMEOUT_MS, NOTICE_DELIVERY_TIMEOUT_MS,
+    PROMPT_TIMEOUT_MS, RUNTIME_METADATA_PROMPT_MAX, STATE_TIMEOUT_MS, WATCH_MAX_UNREACHABLE_POLLS,
     WATCH_POLL_INTERVAL_MS, WATCH_SETTLE_GRACE_MS, WATCH_WAIT_SLICE_MS,
 };
 
@@ -464,6 +465,369 @@ impl SupervisorChildSessionsInner {
             .await;
     }
 
+    /// Capture one repair attempt's final-assistant-text snapshot from the
+    /// durable session file and freeze it on the reviewer child record.
+    async fn capture_review_repair_snapshot(
+        &self,
+        record: &Arc<Mutex<ChildRecord>>,
+        session_file: Option<String>,
+        boundary_lines: usize,
+        marker: &str,
+    ) -> Vec<String> {
+        let texts = match session_file.filter(|path| !path.is_empty()) {
+            Some(path) => {
+                let marker = marker.to_string();
+                tokio::task::spawn_blocking(move || {
+                    review_attempt_texts_from_file(&path, boundary_lines, Some(&marker))
+                })
+                .await
+                .unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
+        let mut record = record.lock().await;
+        record.review_attempt_snapshots.push(texts.clone());
+        texts
+    }
+
+    async fn abort_review_child_turn(
+        &self,
+        record: &Arc<Mutex<ChildRecord>>,
+        active_session_id: &str,
+    ) {
+        let abort = DaemonCommand::Abort {
+            id: None,
+            active_session_id: active_session_id.to_string(),
+            scope: None,
+            rest: Map::default(),
+        };
+        let _ = self.command(&abort, KILL_TIMEOUT_MS).await;
+        {
+            let mut record = record.lock().await;
+            if record.review_child {
+                record.set_current_status("cancelled", None);
+            }
+        }
+        // Give the worker a bound to flush the aborted turn's final rows before
+        // the cancellation race snapshot reads the durable file.
+        let _ = self
+            .wait_for_child(active_session_id, Duration::from_millis(2_000))
+            .await;
+        tokio::time::sleep(Duration::from_millis(WATCH_SETTLE_GRACE_MS)).await;
+    }
+
+    async fn cancelled_review_repair_run(
+        &self,
+        record: &Arc<Mutex<ChildRecord>>,
+        active_session_id: &str,
+        session_file: Option<String>,
+        boundary_lines: usize,
+    ) -> ReviewRepairRun {
+        self.abort_review_child_turn(record, active_session_id)
+            .await;
+        let final_texts = self
+            .capture_review_repair_snapshot(record, session_file, boundary_lines, "<format_repair>")
+            .await;
+        ReviewRepairRun {
+            final_texts,
+            cancelled: true,
+            error: None,
+        }
+    }
+
+    async fn repair_prompt_landed(session_file: &Option<String>, boundary_lines: usize) -> bool {
+        let Some(path) = session_file.clone().filter(|path| !path.is_empty()) else {
+            return false;
+        };
+        tokio::task::spawn_blocking(move || {
+            session_file_has_marker_after(&path, boundary_lines, "<format_repair>")
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Send one `<format_repair>` message to the same reviewer child and wait
+    /// for that explicit repair attempt to settle, freezing its own final
+    /// assistant texts on the child record. Cancellation aborts the child
+    /// turn and still captures whatever it wrote before stopping, so a
+    /// proposal produced in the cancellation race can win upstream.
+    pub(super) async fn review_repair_attempt(
+        &self,
+        child_id: &str,
+        prompt: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ReviewRepairRun> {
+        let record = self.resolve_record(child_id, "child").await?;
+        {
+            let mut record = record.lock().await;
+            record.review_repair_active = true;
+        }
+        let result = self
+            .review_repair_attempt_inner(&record, prompt, cancel)
+            .await;
+        {
+            let mut record = record.lock().await;
+            record.review_repair_active = false;
+        }
+        result
+    }
+
+    async fn review_repair_attempt_inner(
+        &self,
+        record: &Arc<Mutex<ChildRecord>>,
+        prompt: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ReviewRepairRun> {
+        let (active_session_id, session_file) = {
+            let record = record.lock().await;
+            (
+                record.active_session_id.clone(),
+                record.session_file.clone().filter(|path| !path.is_empty()),
+            )
+        };
+
+        // Open the attempt boundary only once the previous turn has settled.
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(ReviewRepairRun {
+                    final_texts: Vec::new(),
+                    cancelled: true,
+                    error: None,
+                });
+            }
+            let wait = self.wait_for_child(
+                &active_session_id,
+                Duration::from_millis(WATCH_WAIT_SLICE_MS),
+            );
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Ok(ReviewRepairRun {
+                        final_texts: Vec::new(),
+                        cancelled: true,
+                        error: None,
+                    });
+                }
+                () = wait => {}
+            }
+            match self.child_busy(&active_session_id).await {
+                Ok(true) => continue,
+                Ok(false) => {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            return Ok(ReviewRepairRun {
+                                final_texts: Vec::new(),
+                                cancelled: true,
+                                error: None,
+                            });
+                        }
+                        () = tokio::time::sleep(Duration::from_millis(WATCH_SETTLE_GRACE_MS)) => {}
+                    }
+                    match self.child_busy(&active_session_id).await {
+                        Ok(false) | Err(_) => break,
+                        Ok(true) => continue,
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        let boundary_lines = match session_file.clone() {
+            Some(path) => tokio::task::spawn_blocking(move || session_file_line_count(&path))
+                .await
+                .unwrap_or(0),
+            None => 0,
+        };
+        if cancel.is_cancelled() {
+            return Ok(ReviewRepairRun {
+                final_texts: Vec::new(),
+                cancelled: true,
+                error: None,
+            });
+        }
+        self.prompt_child(&active_session_id, prompt, None)
+            .await
+            .context("prompt reviewer child for format repair")?;
+
+        let mut seen_busy = false;
+        let mut prestart_polls: u32 = 0;
+        let mut unreachable_polls: u32 = 0;
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(self
+                    .cancelled_review_repair_run(
+                        record,
+                        &active_session_id,
+                        session_file.clone(),
+                        boundary_lines,
+                    )
+                    .await);
+            }
+            let wait = self.wait_for_child(
+                &active_session_id,
+                Duration::from_millis(WATCH_WAIT_SLICE_MS),
+            );
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Ok(self
+                        .cancelled_review_repair_run(
+                            record,
+                            &active_session_id,
+                            session_file.clone(),
+                            boundary_lines,
+                        )
+                        .await);
+                }
+                () = wait => {}
+            }
+            match self.child_state(&active_session_id, false).await {
+                Ok(state) => {
+                    if child_busy_flags(&state) {
+                        seen_busy = true;
+                        prestart_polls = 0;
+                        unreachable_polls = 0;
+                        continue;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            return Ok(self
+                                .cancelled_review_repair_run(
+                                    record,
+                                    &active_session_id,
+                                    session_file.clone(),
+                                    boundary_lines,
+                                )
+                                .await);
+                        }
+                        () = tokio::time::sleep(Duration::from_millis(WATCH_SETTLE_GRACE_MS)) => {}
+                    }
+                    match self.child_busy(&active_session_id).await {
+                        Ok(true) => {
+                            seen_busy = true;
+                            continue;
+                        }
+                        Ok(false) => {
+                            let landed =
+                                Self::repair_prompt_landed(&session_file, boundary_lines).await;
+                            if seen_busy || landed {
+                                break;
+                            }
+                            if prestart_polls >= 50 {
+                                break;
+                            }
+                            prestart_polls += 1;
+                            tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => {
+                                    return Ok(self
+                                        .cancelled_review_repair_run(
+                                            record,
+                                            &active_session_id,
+                                            session_file.clone(),
+                                            boundary_lines,
+                                        )
+                                        .await);
+                                }
+                                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                            }
+                        }
+                        Err(_) => {
+                            let landed =
+                                Self::repair_prompt_landed(&session_file, boundary_lines).await;
+                            if landed {
+                                break;
+                            }
+                            unreachable_polls += 1;
+                            if unreachable_polls > WATCH_MAX_UNREACHABLE_POLLS {
+                                anyhow::bail!(
+                                    "reviewer child became unreachable during format repair"
+                                );
+                            }
+                            tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => {
+                                    return Ok(self
+                                        .cancelled_review_repair_run(
+                                            record,
+                                            &active_session_id,
+                                            session_file.clone(),
+                                            boundary_lines,
+                                        )
+                                        .await);
+                                }
+                                () = tokio::time::sleep(Duration::from_millis(
+                                    WATCH_POLL_INTERVAL_MS,
+                                )) => {}
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    let landed = Self::repair_prompt_landed(&session_file, boundary_lines).await;
+                    if landed {
+                        break;
+                    }
+                    unreachable_polls += 1;
+                    if unreachable_polls > WATCH_MAX_UNREACHABLE_POLLS {
+                        anyhow::bail!("reviewer child became unreachable during format repair");
+                    }
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            return Ok(self
+                                .cancelled_review_repair_run(
+                                    record,
+                                    &active_session_id,
+                                    session_file.clone(),
+                                    boundary_lines,
+                                )
+                                .await);
+                        }
+                        () = tokio::time::sleep(Duration::from_millis(WATCH_POLL_INTERVAL_MS)) => {}
+                    }
+                }
+            }
+        }
+
+        let final_texts = self
+            .capture_review_repair_snapshot(
+                record,
+                session_file.clone(),
+                boundary_lines,
+                "<format_repair>",
+            )
+            .await;
+        let display = match session_file.clone() {
+            Some(path) => {
+                tokio::task::spawn_blocking(move || last_assistant_display_status_from_file(&path))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            None => None,
+        };
+        match display {
+            Some(("error", error)) => Ok(ReviewRepairRun {
+                final_texts,
+                cancelled: false,
+                error: Some(error.unwrap_or_else(|| "the review child failed".to_string())),
+            }),
+            Some(("cancelled", _)) => Ok(ReviewRepairRun {
+                final_texts,
+                cancelled: true,
+                error: None,
+            }),
+            _ => Ok(ReviewRepairRun {
+                final_texts,
+                cancelled: false,
+                error: None,
+            }),
+        }
+    }
+
     /// Refresh one record against its worker: settle a child whose worker ran out of work and
     /// capture its answer once; an unreachable child keeps its last known state. The same
     /// round trip observes the child's live note and tool count onto the record. Returns
@@ -546,6 +910,30 @@ impl SupervisorChildSessionsInner {
         let raw_answer = self
             .last_assistant_text(&active_session_id, session_file.clone())
             .await;
+        // The reviewer child freezes every final assistant text of its spawn
+        // run at settle (one-shot, uncapped). Later rows never change it.
+        let review_snapshot_needed = {
+            let record = record.lock().await;
+            record.review_child && record.review_attempt_snapshots.is_empty()
+        };
+        let review_final_texts = if review_snapshot_needed {
+            let mut texts = match session_file.clone().filter(|path| !path.is_empty()) {
+                Some(path) => {
+                    tokio::task::spawn_blocking(move || final_assistant_texts_from_file(&path))
+                        .await
+                        .unwrap_or_default()
+                }
+                None => Vec::new(),
+            };
+            if texts.is_empty() {
+                if let Some(text) = raw_answer.clone().filter(|text| !text.is_empty()) {
+                    texts.push(text);
+                }
+            }
+            Some(texts)
+        } else {
+            None
+        };
         // How the run's final turn ended (#3366): a run whose last model
         // call failed (a provider error, after its retries if it had any)
         // settles `error` with that text instead of a `done` with no
@@ -587,6 +975,11 @@ impl SupervisorChildSessionsInner {
             record.answer_preview = answer;
             record.answer_text = answer_text;
             record.answer_captured = true;
+        }
+        if record.review_child && record.review_attempt_snapshots.is_empty() {
+            record
+                .review_attempt_snapshots
+                .push(review_final_texts.unwrap_or_default());
         }
         false
     }
@@ -889,6 +1282,34 @@ impl SupervisorChildSessionsInner {
             }
             None => None,
         };
+        let review_snapshot_file = {
+            let record = record.lock().await;
+            (record.review_child && record.review_attempt_snapshots.is_empty())
+                .then(|| record.session_file.clone().filter(|path| !path.is_empty()))
+                .flatten()
+        };
+        let has_review_snapshot_gap = {
+            let record = record.lock().await;
+            record.review_child && record.review_attempt_snapshots.is_empty()
+        };
+        let exit_review_texts = if has_review_snapshot_gap {
+            let mut texts = match review_snapshot_file {
+                Some(path) => {
+                    tokio::task::spawn_blocking(move || final_assistant_texts_from_file(&path))
+                        .await
+                        .unwrap_or_default()
+                }
+                None => Vec::new(),
+            };
+            if texts.is_empty() {
+                if let Some(text) = exit_text.clone().filter(|text| !text.is_empty()) {
+                    texts.push(text);
+                }
+            }
+            Some(texts)
+        } else {
+            None
+        };
         let message = {
             let mut record = record.lock().await;
             if !should_mark_error(&record) {
@@ -901,6 +1322,11 @@ impl SupervisorChildSessionsInner {
                     record.answer_text = Some(cap_text(&text, ANSWER_TEXT_MAX_CHARS));
                     record.answer_captured = true;
                 }
+            }
+            if record.review_child && record.review_attempt_snapshots.is_empty() {
+                record
+                    .review_attempt_snapshots
+                    .push(exit_review_texts.unwrap_or_default());
             }
             let message = create_rlm_child_failure_message(
                 &record.rlm_child_id,
@@ -1067,6 +1493,112 @@ pub(super) fn last_assistant_text_from_file(session_file: &str) -> Option<String
         (crate::types::message_role(message) == Some("assistant"))
             .then(|| crate::types::message_text(message))
             .filter(|text| !text.is_empty())
+    })
+}
+
+/// Whether an assistant message row carries a tool call (such a reply is an
+/// intermediate turn, never a final assistant text).
+fn message_has_tool_call(message: &Value) -> bool {
+    message
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|block| block.get("type").and_then(Value::as_str) == Some("toolCall"))
+        })
+}
+
+/// One session row's final assistant text: assistant role, no tool-call block,
+/// non-empty text. Kept exact and uncapped for review proposal parsing.
+fn final_assistant_text_from_message(message: &Value) -> Option<String> {
+    if crate::types::message_role(message) != Some("assistant") || message_has_tool_call(message) {
+        return None;
+    }
+    let text = crate::types::message_text(message);
+    (!text.is_empty()).then_some(text)
+}
+
+fn final_assistant_texts_in_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut texts = Vec::new();
+    for line in lines {
+        let Ok(row) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        let Some(message) = row.get("message").filter(|_| row["type"] == "message") else {
+            continue;
+        };
+        if let Some(text) = final_assistant_text_from_message(message) {
+            texts.push(text);
+        }
+    }
+    texts
+}
+
+/// The complete, ordered final-assistant-text list from a child session file.
+pub(super) fn final_assistant_texts_from_file(session_file: &str) -> Vec<String> {
+    let Ok(content) = std::fs::read_to_string(session_file) else {
+        return Vec::new();
+    };
+    final_assistant_texts_in_lines(content.lines())
+}
+
+/// Count the session-file lines; a missing file is an empty prefix.
+fn session_file_line_count(session_file: &str) -> usize {
+    std::fs::read_to_string(session_file)
+        .map(|content| content.lines().count())
+        .unwrap_or(0)
+}
+
+/// Final assistant texts appended after a repair prompt. When `marker` is
+/// provided, the scan starts after the first user row containing it so an
+/// overlapping notice turn is not folded into the repair attempt.
+pub(super) fn review_attempt_texts_from_file(
+    session_file: &str,
+    boundary_lines: usize,
+    marker: Option<&str>,
+) -> Vec<String> {
+    let Ok(content) = std::fs::read_to_string(session_file) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    let mut start = boundary_lines.min(lines.len());
+    if let Some(marker) = marker {
+        if let Some(position) = lines
+            .iter()
+            .enumerate()
+            .skip(start)
+            .find_map(|(index, line)| {
+                let row: Value = serde_json::from_str(line.trim()).ok()?;
+                let message = row.get("message").filter(|_| row["type"] == "message")?;
+                (crate::types::message_role(message) == Some("user")
+                    && crate::types::message_text(message).contains(marker))
+                .then_some(index)
+            })
+        {
+            start = position + 1;
+        }
+    }
+    final_assistant_texts_in_lines(lines.iter().skip(start).copied())
+}
+
+fn session_file_has_marker_after(session_file: &str, boundary_lines: usize, marker: &str) -> bool {
+    let Ok(content) = std::fs::read_to_string(session_file) else {
+        return false;
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.len() <= boundary_lines {
+        return false;
+    }
+    lines.iter().skip(boundary_lines).any(|line| {
+        let Ok(row) = serde_json::from_str::<Value>(line.trim()) else {
+            return false;
+        };
+        let Some(message) = row.get("message").filter(|_| row["type"] == "message") else {
+            return false;
+        };
+        crate::types::message_role(message) == Some("user")
+            && crate::types::message_text(message).contains(marker)
     })
 }
 

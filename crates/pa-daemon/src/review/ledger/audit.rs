@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use pa_types::daemon::{DaemonReviewOverride, DaemonReviewStance};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
@@ -131,6 +132,9 @@ pub struct LedgerAuditResult {
     pub summary: Option<String>,
     pub error: Option<String>,
     pub operations: usize,
+    pub attempts: Option<u32>,
+    pub child_id: Option<String>,
+    pub last_rejection_reason: Option<String>,
 }
 
 impl LedgerAuditResult {
@@ -142,7 +146,96 @@ impl LedgerAuditResult {
             summary: self.summary.clone(),
             error: self.error.clone(),
             operations: self.operations,
+            attempts: self.attempts,
+            child_id: self.child_id.clone(),
+            last_rejection_reason: self.last_rejection_reason.clone(),
         }
+    }
+}
+
+/// The persisted audit-state file name inside `reviews/`.
+const REVIEW_AUDIT_STATE_FILE_NAME: &str = "audit-state.json";
+const REVIEW_AUDIT_STATE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedAuditState {
+    schema_version: u32,
+    session_id: String,
+    updated_at: i64,
+    #[serde(default)]
+    active: Option<LedgerActiveAudit>,
+    #[serde(default)]
+    last: Option<LedgerLastAudit>,
+}
+
+fn audit_state_path(artifact_dir: &Path) -> PathBuf {
+    artifact_dir
+        .join(super::super::schema::REVIEWS_DIR_NAME)
+        .join(REVIEW_AUDIT_STATE_FILE_NAME)
+}
+
+fn load_persisted_audit_state(binding: &ReviewBinding) -> Option<PersistedAuditState> {
+    let path = audit_state_path(&binding.artifact_dir);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!(
+                "pa-daemon: review audit state {} cannot be read: {error}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    let state: PersistedAuditState = match serde_json::from_slice(&bytes) {
+        Ok(state) => state,
+        Err(error) => {
+            eprintln!(
+                "pa-daemon: review audit state {} is invalid: {error}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    if state.schema_version != REVIEW_AUDIT_STATE_SCHEMA_VERSION {
+        eprintln!(
+            "pa-daemon: review audit state {} uses unsupported schema version {}",
+            path.display(),
+            state.schema_version
+        );
+        return None;
+    }
+    if state.session_id != binding.session_id {
+        return None;
+    }
+    Some(state)
+}
+
+fn save_persisted_audit_state(binding: &ReviewBinding, state: &PersistedAuditState) {
+    let path = audit_state_path(&binding.artifact_dir);
+    if let Some(parent) = path.parent() {
+        if let Err(error) = pa_core::platform::perms::create_dir_all_private(parent) {
+            eprintln!(
+                "pa-daemon: review audit state directory {} cannot be created: {error}",
+                parent.display()
+            );
+            return;
+        }
+    }
+    let mut content = match serde_json::to_string_pretty(state) {
+        Ok(content) => content,
+        Err(error) => {
+            eprintln!("pa-daemon: review audit state cannot be serialized: {error}");
+            return;
+        }
+    };
+    content.push('\n');
+    if let Err(error) = super::super::fs::atomic_write_private(&path, &content) {
+        eprintln!(
+            "pa-daemon: review audit state {} cannot be written: {error}",
+            path.display()
+        );
     }
 }
 
@@ -159,6 +252,7 @@ pub fn bounded_audit_summary(summary: Option<String>) -> Option<String> {
 #[derive(Debug, Clone)]
 pub struct LedgerAuditStart {
     pub seq: u64,
+    pub trigger: LedgerAuditTrigger,
     pub ledger: ReviewLedger,
     pub settings: ConnectionReviewSettings,
     pub store: LedgerStore,
@@ -216,19 +310,127 @@ impl LedgerAuditError {
 struct ActiveAudit {
     seq: u64,
     trigger: LedgerAuditTrigger,
+    binding: ReviewBinding,
     started_at: i64,
     cancel: CancellationToken,
+    state: &'static str,
+    attempts: u32,
+    repair_attempt: Option<u32>,
+    format_retries: Option<u32>,
+    last_rejection_reason: Option<String>,
+    child_id: Option<String>,
+    cancel_reason: Option<String>,
+}
+
+impl ActiveAudit {
+    fn to_wire(&self) -> LedgerActiveAudit {
+        LedgerActiveAudit {
+            trigger: self.trigger.wire_name().to_string(),
+            state: self.state.to_string(),
+            started_at: self.started_at,
+            attempts: (self.attempts > 0).then_some(self.attempts),
+            repair_attempt: self.repair_attempt,
+            format_retries: self.format_retries,
+            last_rejection_reason: self.last_rejection_reason.clone(),
+            child_id: self.child_id.clone(),
+            cancel_reason: None,
+        }
+    }
+
+    fn to_persisted(&self) -> LedgerActiveAudit {
+        LedgerActiveAudit {
+            cancel_reason: self.cancel_reason.clone(),
+            ..self.to_wire()
+        }
+    }
 }
 
 #[derive(Default)]
 struct LedgerRuntimeState {
     binding: Option<ReviewBinding>,
     active: Option<ActiveAudit>,
-    last: Option<LedgerAuditResult>,
+    last: Option<LedgerLastAudit>,
     /// Sequence of the newest claim or recorded result. A cancelled child
     /// that finishes late can never overwrite a newer audit's result.
     last_seq: u64,
     next_seq: u64,
+}
+
+/// Persist the audit state for one binding. Audit state is auxiliary to the
+/// schema-3 ledger: a write failure logs and never changes the finding ledger.
+fn persist_audit_state(
+    binding: &ReviewBinding,
+    active: Option<&LedgerActiveAudit>,
+    last: Option<&LedgerLastAudit>,
+) {
+    let persisted = PersistedAuditState {
+        schema_version: REVIEW_AUDIT_STATE_SCHEMA_VERSION,
+        session_id: binding.session_id.clone(),
+        updated_at: now_ms(),
+        active: active.cloned(),
+        last: last.cloned(),
+    };
+    save_persisted_audit_state(binding, &persisted);
+}
+
+fn cancelled_terminal(active: &ActiveAudit, reason: &str) -> LedgerLastAudit {
+    LedgerLastAudit {
+        trigger: active.trigger.wire_name().to_string(),
+        status: "cancelled".to_string(),
+        finished_at: now_ms(),
+        summary: None,
+        error: Some(reason.to_string()),
+        operations: 0,
+        attempts: (active.attempts > 0).then_some(active.attempts),
+        child_id: active.child_id.clone(),
+        last_rejection_reason: active.last_rejection_reason.clone(),
+    }
+}
+
+fn interrupted_active_terminal(active: &LedgerActiveAudit) -> LedgerLastAudit {
+    let finished_at = now_ms();
+    if let Some(cancel_reason) = active.cancel_reason.clone() {
+        return LedgerLastAudit {
+            trigger: active.trigger.clone(),
+            status: "cancelled".to_string(),
+            finished_at,
+            summary: None,
+            error: Some(cancel_reason),
+            operations: 0,
+            attempts: active.attempts,
+            child_id: active.child_id.clone(),
+            last_rejection_reason: active.last_rejection_reason.clone(),
+        };
+    }
+    if active.state == "retrying" && active.last_rejection_reason.is_some() {
+        let reason = active.last_rejection_reason.clone().unwrap_or_default();
+        return LedgerLastAudit {
+            trigger: active.trigger.clone(),
+            status: "invalid_proposal".to_string(),
+            finished_at,
+            summary: None,
+            error: Some(reason.clone()),
+            operations: 0,
+            attempts: active.attempts,
+            child_id: active.child_id.clone(),
+            last_rejection_reason: Some(reason),
+        };
+    }
+    LedgerLastAudit {
+        trigger: active.trigger.clone(),
+        status: "failed".to_string(),
+        finished_at,
+        summary: None,
+        error: Some(if active.state == "retrying" {
+            "review interrupted while retrying".to_string()
+        } else {
+            "review interrupted before it finished".to_string()
+        }),
+        operations: 0,
+        attempts: active.attempts,
+        child_id: active.child_id.clone(),
+        last_rejection_reason: active.last_rejection_reason.clone(),
+    }
 }
 
 /// One worker's live ledger runtime.
@@ -255,15 +457,28 @@ impl LedgerRuntime {
         }
     }
 
-    /// Bind (or rebind) to one session. A rebind cancels the old audit.
+    /// Bind (or rebind) to one session. A rebind cancels the old audit and
+    /// loads the session's persisted audit state; an active entry left by a
+    /// dead worker becomes a terminal result instead of a ghost `running`.
     pub fn bind(&self, binding: &ReviewBinding) {
         let mut state = lock(&self.state);
         if let Some(active) = state.active.take() {
             active.cancel.cancel();
+            let terminal = cancelled_terminal(&active, "session changed");
+            persist_audit_state(&active.binding, None, Some(&terminal));
         }
         state.binding = Some(binding.clone());
         state.last = None;
         state.last_seq = state.next_seq;
+        if let Some(file) = load_persisted_audit_state(binding) {
+            if let Some(active) = file.active {
+                let terminal = interrupted_active_terminal(&active);
+                persist_audit_state(binding, None, Some(&terminal));
+                state.last = Some(terminal);
+            } else {
+                state.last = file.last;
+            }
+        }
     }
 
     /// Drop the current binding and cancel any active audit.
@@ -271,6 +486,8 @@ impl LedgerRuntime {
         let mut state = lock(&self.state);
         if let Some(active) = state.active.take() {
             active.cancel.cancel();
+            let terminal = cancelled_terminal(&active, "session unbound");
+            persist_audit_state(&active.binding, None, Some(&terminal));
         }
         state.binding = None;
         state.last = None;
@@ -292,14 +509,33 @@ impl LedgerRuntime {
         lock(&self.state).active.is_some()
     }
 
+    /// Whether the active slot still belongs to `seq`.
+    #[must_use]
+    pub fn is_active_seq(&self, seq: u64) -> bool {
+        lock(&self.state)
+            .active
+            .as_ref()
+            .is_some_and(|active| active.seq == seq)
+    }
+
     /// Cancel the active audit. The child and its tool process tree die in
     /// the runner; already-performed tool side effects are not rolled back.
     pub fn cancel(&self) -> bool {
-        let state = lock(&self.state);
-        let Some(active) = state.active.as_ref() else {
+        self.cancel_with_reason("review cancelled")
+    }
+
+    /// Cancel the active audit with a persisted cancellation reason.
+    pub fn cancel_with_reason(&self, reason: &str) -> bool {
+        let mut state = lock(&self.state);
+        let Some(active) = state.active.as_mut() else {
             return false;
         };
+        active.cancel_reason = Some(reason.to_string());
         active.cancel.cancel();
+        let persisted_active = active.to_persisted();
+        let binding = active.binding.clone();
+        let last = state.last.clone();
+        persist_audit_state(&binding, Some(&persisted_active), last.as_ref());
         true
     }
 
@@ -315,15 +551,79 @@ impl LedgerRuntime {
     /// Cancel the active audit only when it is the automatic last-turn review.
     /// A manual audit is never cancelled by an automatic trigger.
     pub fn cancel_automatic(&self) -> bool {
-        let state = lock(&self.state);
-        let Some(active) = state.active.as_ref() else {
+        self.cancel_automatic_with_reason("automatic review cancelled")
+    }
+
+    /// Cancel the automatic active audit with a specific persisted reason.
+    pub fn cancel_automatic_with_reason(&self, reason: &str) -> bool {
+        let mut state = lock(&self.state);
+        let Some(active) = state.active.as_mut() else {
             return false;
         };
         if active.trigger != LedgerAuditTrigger::Automatic {
             return false;
         }
+        active.cancel_reason = Some(reason.to_string());
         active.cancel.cancel();
+        let persisted_active = active.to_persisted();
+        let binding = active.binding.clone();
+        let last = state.last.clone();
+        persist_audit_state(&binding, Some(&persisted_active), last.as_ref());
         true
+    }
+
+    /// The cancellation reason recorded for an active audit, if any.
+    #[must_use]
+    pub fn cancel_reason(&self, seq: u64) -> Option<String> {
+        lock(&self.state)
+            .active
+            .as_ref()
+            .filter(|active| active.seq == seq)
+            .and_then(|active| active.cancel_reason.clone())
+    }
+
+    /// Record the spawned reviewer child id on the active audit.
+    pub fn set_active_child(&self, seq: u64, child_id: &str) {
+        let mut state = lock(&self.state);
+        let Some(active) = state.active.as_mut() else {
+            return;
+        };
+        if active.seq != seq || active.child_id.as_deref() == Some(child_id) {
+            return;
+        }
+        active.child_id = Some(child_id.to_string());
+        let persisted_active = active.to_persisted();
+        let binding = active.binding.clone();
+        let last = state.last.clone();
+        persist_audit_state(&binding, Some(&persisted_active), last.as_ref());
+    }
+
+    /// Move the active audit into the `retrying` phase with the repair
+    /// attempt `current` of `max` and the last rejection reason.
+    pub fn set_active_retrying(
+        &self,
+        seq: u64,
+        repair_attempt: u32,
+        format_retries: u32,
+        attempts: u32,
+        reason: &str,
+    ) {
+        let mut state = lock(&self.state);
+        let Some(active) = state.active.as_mut() else {
+            return;
+        };
+        if active.seq != seq {
+            return;
+        }
+        active.state = "retrying";
+        active.attempts = attempts;
+        active.repair_attempt = Some(repair_attempt);
+        active.format_retries = Some(format_retries);
+        active.last_rejection_reason = Some(reason.to_string());
+        let persisted_active = active.to_persisted();
+        let binding = active.binding.clone();
+        let last = state.last.clone();
+        persist_audit_state(&binding, Some(&persisted_active), last.as_ref());
     }
 
     /// Wait for the active slot to close, up to `budget`. A manual audit uses
@@ -354,6 +654,17 @@ impl LedgerRuntime {
         if settings.model.is_none() {
             return false;
         }
+        self.automatic_review_effective_enabled()
+    }
+
+    /// Whether the session-effective automatic-review switch is currently
+    /// on (ignoring model availability). A running automatic audit checks
+    /// this between attempts and cancels when the switch turns off.
+    #[must_use]
+    pub fn automatic_review_effective_enabled(&self) -> bool {
+        let Ok(settings) = read_connection_settings(&self.agent_dir) else {
+            return false;
+        };
         let Ok(binding) = self.binding() else {
             return false;
         };
@@ -513,11 +824,23 @@ impl LedgerRuntime {
         state.active = Some(ActiveAudit {
             seq,
             trigger,
+            binding: binding.clone(),
             started_at: now_ms(),
             cancel: cancel.clone(),
+            state: "running",
+            attempts: 0,
+            repair_attempt: None,
+            format_retries: None,
+            last_rejection_reason: None,
+            child_id: None,
+            cancel_reason: None,
         });
+        let persisted_active = state.active.as_ref().map(ActiveAudit::to_persisted);
+        let last = state.last.clone();
+        persist_audit_state(&binding, persisted_active.as_ref(), last.as_ref());
         Ok(LedgerAuditStart {
             seq,
+            trigger,
             ledger,
             settings,
             store,
@@ -533,16 +856,30 @@ impl LedgerRuntime {
     pub fn finish(&self, seq: u64, result: LedgerAuditResult) {
         {
             let mut state = lock(&self.state);
+            let mut changed = false;
             if state
                 .active
                 .as_ref()
                 .is_some_and(|active| active.seq == seq)
             {
                 state.active = None;
+                changed = true;
             }
             if state.active.is_none() && seq >= state.last_seq {
-                state.last = Some(result);
+                let view = result.to_view();
+                if state.last.as_ref() != Some(&view) {
+                    state.last = Some(view);
+                    changed = true;
+                }
                 state.last_seq = seq;
+            }
+            if changed {
+                let binding = state.binding.clone();
+                let active = state.active.as_ref().map(ActiveAudit::to_persisted);
+                let last = state.last.clone();
+                if let Some(binding) = binding.as_ref() {
+                    persist_audit_state(binding, active.as_ref(), last.as_ref());
+                }
             }
         }
         self.idle.notify_waiters();
@@ -554,14 +891,23 @@ impl LedgerRuntime {
         let seq = state.next_seq;
         state.next_seq = state.next_seq.saturating_add(1);
         state.last_seq = seq;
-        state.last = Some(LedgerAuditResult {
-            trigger,
-            status: LedgerAuditStatus::NothingToReview,
+        state.last = Some(LedgerLastAudit {
+            trigger: trigger.wire_name().to_string(),
+            status: LedgerAuditStatus::NothingToReview.wire_name().to_string(),
             finished_at: now_ms(),
             summary: Some("nothing to review".to_string()),
             error: None,
             operations: 0,
+            attempts: None,
+            child_id: None,
+            last_rejection_reason: None,
         });
+        let binding = state.binding.clone();
+        let active = state.active.as_ref().map(ActiveAudit::to_persisted);
+        let last = state.last.clone();
+        if let Some(binding) = binding.as_ref() {
+            persist_audit_state(binding, active.as_ref(), last.as_ref());
+        }
     }
 
     /// The client projection. `current_fingerprint` is captured by the
@@ -600,12 +946,8 @@ impl LedgerRuntime {
         };
         let effective_review_enabled = ledger.effective_review_enabled(&settings);
         let state = lock(&self.state);
-        let active = state.active.as_ref().map(|active| LedgerActiveAudit {
-            trigger: active.trigger.wire_name().to_string(),
-            state: "running".to_string(),
-            started_at: active.started_at,
-        });
-        let last_audit = state.last.as_ref().map(LedgerAuditResult::to_view);
+        let active = state.active.as_ref().map(ActiveAudit::to_wire);
+        let last_audit = state.last.clone();
         let configured = settings.model.is_some();
         let can_run_now = configured && active.is_none();
         let can_run_now_reason = if active.is_some() {

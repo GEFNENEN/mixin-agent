@@ -9,7 +9,7 @@
 pub const REVIEW_TOTAL_INPUT_CHAR_CAP: usize = 120_000;
 
 /// Automatic format-repair attempts after a malformed reviewer reply.
-pub const REVIEW_DEFAULT_FORMAT_RETRIES: u64 = 1;
+pub const REVIEW_DEFAULT_FORMAT_RETRIES: u64 = 3;
 
 /// The largest accepted automatic format-repair count.
 pub const REVIEW_MAX_FORMAT_RETRIES: u64 = 5;

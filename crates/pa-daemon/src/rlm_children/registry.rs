@@ -629,6 +629,8 @@ fn ledger_child_records(
             refine_child: false,
             hidden: false,
             review_child: display.as_ref().is_some_and(|display| display.review_child),
+            review_attempt_snapshots: Vec::new(),
+            review_repair_active: false,
             retirement: Retirement::live(),
             session_file: Some(edge.child),
             current_status: None,
