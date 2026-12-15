@@ -124,15 +124,24 @@ pub(crate) struct ReviewRepairRun {
     pub error: Option<String>,
 }
 
-/// One reviewer session as the cleanup pass sees it.
+/// One child session as a cleanup pass sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ReviewChildSession {
+pub struct ChildSessionActivity {
     pub rlm_child_id: String,
     /// Whether the child has an unsettled run (never cleaned while true).
     pub running: bool,
     /// The run's end time, or now while running; a reseeded row falls back
     /// to its display creation time.
     pub last_activity_at: u64,
+}
+
+/// The outcome of one inactive-child cleanup pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChildCleanupReport {
+    pub removed: u32,
+    pub skipped_running: u32,
+    pub skipped_recent: u32,
+    pub removed_child_ids: Vec<String>,
 }
 
 /// One child's family-addressing identity, snapshotted without a worker
@@ -1386,17 +1395,26 @@ impl SupervisorChildSessions {
     }
 
     /// Every reviewer child this parent tracks, with its last activity.
-    pub async fn review_child_sessions(&self) -> Vec<ReviewChildSession> {
+    pub async fn review_child_sessions(&self) -> Vec<ChildSessionActivity> {
+        self.child_sessions(true).await
+    }
+
+    /// Every visible child this parent tracks, with its last activity.
+    async fn child_sessions(&self, review_only: bool) -> Vec<ChildSessionActivity> {
         let records = self.inner.children.lock().await.clone();
         let now = now_ms();
         let mut sessions = Vec::new();
         for record in records {
             let record = record.lock().await;
-            if !record.review_child {
+            if review_only {
+                if !record.review_child {
+                    continue;
+                }
+            } else if record.hidden {
                 continue;
             }
             let running = record.run.is_running() || record.review_repair_active;
-            sessions.push(ReviewChildSession {
+            sessions.push(ChildSessionActivity {
                 rlm_child_id: record.rlm_child_id.clone(),
                 running,
                 last_activity_at: record.run.ended_at_ms().unwrap_or(if running {
@@ -1407,6 +1425,50 @@ impl SupervisorChildSessions {
             });
         }
         sessions
+    }
+
+    /// Remove inactive reviewer children older than `hours`.
+    pub async fn cleanup_inactive_review_children(&self, hours: u64) -> ChildCleanupReport {
+        self.cleanup_inactive_children_scoped(hours, true).await
+    }
+
+    /// Remove inactive visible children older than `hours`.
+    pub async fn cleanup_inactive_children(&self, hours: u64) -> ChildCleanupReport {
+        self.cleanup_inactive_children_scoped(hours, false).await
+    }
+
+    async fn cleanup_inactive_children_scoped(
+        &self,
+        hours: u64,
+        review_only: bool,
+    ) -> ChildCleanupReport {
+        let mut report = ChildCleanupReport::default();
+        let cutoff = now_ms().saturating_sub(hours.saturating_mul(3_600_000));
+        for session in self.child_sessions(review_only).await {
+            if session.running {
+                report.skipped_running += 1;
+                continue;
+            }
+            if session.last_activity_at > cutoff {
+                report.skipped_recent += 1;
+                continue;
+            }
+            match self.delete_inactive_subagent(&session.rlm_child_id).await {
+                Ok("deleted") => {
+                    report.removed += 1;
+                    report.removed_child_ids.push(session.rlm_child_id);
+                }
+                Ok("running") => report.skipped_running += 1,
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!(
+                        "pa-daemon: inactive child cleanup for {} failed: {error:#}",
+                        session.rlm_child_id
+                    );
+                }
+            }
+        }
+        report
     }
 
     /// Delete one inactive child by id: `"running"` while work is in flight,

@@ -42,6 +42,7 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "kill_kernel_bash"
         | "cancel_rlm_child"
         | "delete_rlm_subagent"
+        | "cleanup_rlm_subagents"
         | "wait_for_idle"
         | "wait_for_headless_completion"
         | "get_session_header"
@@ -221,6 +222,7 @@ mod tests {
             "review_delete",
             "review_cleanup_sessions",
             "review_update_session",
+            "cleanup_rlm_subagents",
         ] {
             assert!(is_session_plane_daemon_command(session), "{session}");
         }
@@ -281,6 +283,7 @@ mod tests {
             "review_delete",
             "review_cleanup_sessions",
             "review_update_settings",
+            "cleanup_rlm_subagents",
         ] {
             assert!(is_daemon_mutating_command(mutating), "{mutating}");
         }

@@ -29,7 +29,7 @@ use crate::review::{
     current_workspace_fingerprint, read_connection_settings, ConnectionReviewSettings,
     ReviewChildRequest, ReviewChildRunner, ReviewChildStatus, ReviewObservation,
 };
-use crate::rlm_children::{ReviewChildSession, SupervisorChildSessions};
+use crate::rlm_children::SupervisorChildSessions;
 
 /// The custom row kind of a legacy batch-Fix host turn. New turns are never
 /// created; the reserved kind is still refused from client-supplied rows.
@@ -437,47 +437,26 @@ struct CleanupReport {
 }
 
 /// Remove this session's inactive reviewer children older than the configured
-/// age. Running children and normal subagents are never touched; findings and
-/// the ledger are never touched.
+/// age (or the explicit manual override). Running children and normal
+/// subagents are never touched; findings and the ledger are never touched.
 async fn cleanup_review_sessions(
     children: &Arc<SupervisorChildSessions>,
     settings: &ConnectionReviewSettings,
     automatic: bool,
+    hours_override: Option<u64>,
 ) -> CleanupReport {
+    let hours = hours_override.unwrap_or(settings.cleanup_hours);
     let mut report = CleanupReport {
-        hours: settings.cleanup_hours,
+        hours,
         ..CleanupReport::default()
     };
     if automatic && !settings.cleanup_enabled {
         return report;
     }
-    let cutoff = crate::review::now_ms()
-        - i64::try_from(settings.cleanup_hours.saturating_mul(3_600_000)).unwrap_or(i64::MAX);
-    let sessions: Vec<ReviewChildSession> = children.review_child_sessions().await;
-    for session in sessions {
-        if session.running {
-            report.skipped_running += 1;
-            continue;
-        }
-        if i64::try_from(session.last_activity_at).unwrap_or(i64::MAX) > cutoff {
-            report.skipped_recent += 1;
-            continue;
-        }
-        match children
-            .delete_inactive_subagent(&session.rlm_child_id)
-            .await
-        {
-            Ok("deleted") => report.removed += 1,
-            Ok("running") => report.skipped_running += 1,
-            Ok(_) => {}
-            Err(error) => {
-                eprintln!(
-                    "pa-daemon: reviewer cleanup for {} failed: {error:#}",
-                    session.rlm_child_id
-                );
-            }
-        }
-    }
+    let result = children.cleanup_inactive_review_children(hours).await;
+    report.removed = result.removed;
+    report.skipped_running = result.skipped_running;
+    report.skipped_recent = result.skipped_recent;
     report
 }
 
@@ -722,11 +701,31 @@ impl Worker {
     }
 
     /// `review_cleanup_sessions`: remove inactive reviewer subagent sessions
-    /// older than the connection setting. Running reviewers are skipped.
-    pub(crate) async fn handle_review_cleanup_sessions(&self) -> DaemonResponse {
+    /// older than the connection setting or the explicit `cleanup_hours`
+    /// override. Running reviewers are skipped.
+    pub(crate) async fn handle_review_cleanup_sessions(&self, payload: &Value) -> DaemonResponse {
         if let Err(response) = self.require_created("review_cleanup_sessions") {
             return response;
         }
+        let cleanup_hours = match payload.get("cleanupHours") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let Some(hours) = value.as_u64() else {
+                    return response_failure(
+                        None,
+                        "review_cleanup_sessions",
+                        "review_cleanup_sessions cleanupHours must be an integer",
+                        None,
+                    );
+                };
+                match crate::review::validate_cleanup_hours(hours) {
+                    Ok(hours) => Some(hours),
+                    Err(error) => {
+                        return response_failure(None, "review_cleanup_sessions", &error, None)
+                    }
+                }
+            }
+        };
         let Some(children) = self
             .agent_engine
             .as_ref()
@@ -750,7 +749,7 @@ impl Worker {
                 )
             }
         };
-        let report = cleanup_review_sessions(&children, &settings, false).await;
+        let report = cleanup_review_sessions(&children, &settings, false, cleanup_hours).await;
         response_success(
             None,
             "review_cleanup_sessions",
@@ -862,7 +861,7 @@ impl Worker {
         // Best-effort cleanup before the new reviewer starts. It never
         // removes a running child, a normal subagent, or ledger data.
         if let Ok(settings) = read_connection_settings(&self.config.agent_dir) {
-            let _ = cleanup_review_sessions(&children, &settings, true).await;
+            let _ = cleanup_review_sessions(&children, &settings, true, None).await;
         }
         let fingerprint = current_workspace_fingerprint(Path::new(&cwd)).await;
         let start = match self.ledger.begin(fingerprint) {
@@ -1076,7 +1075,7 @@ async fn run_automatic_review(
         return;
     }
     if let Ok(settings) = read_connection_settings(&agent_dir) {
-        let _ = cleanup_review_sessions(&children, &settings, true).await;
+        let _ = cleanup_review_sessions(&children, &settings, true, None).await;
     }
     let fingerprint = current_workspace_fingerprint(Path::new(&cwd)).await;
     let start = match ledger.begin_automatic(fingerprint) {

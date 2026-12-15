@@ -66,6 +66,52 @@ impl Worker {
         }
     }
 
+    /// `cleanup_rlm_subagents`: remove inactive visible child sessions older
+    /// than `cleanupHours` (1-168). Running children are skipped.
+    pub(crate) async fn handle_cleanup_rlm_subagents(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("cleanup_rlm_subagents") {
+            return response;
+        }
+        let Some(hours) = payload.get("cleanupHours").and_then(Value::as_u64) else {
+            return response_failure(
+                None,
+                "cleanup_rlm_subagents",
+                "cleanup_rlm_subagents requires a cleanupHours integer",
+                None,
+            );
+        };
+        let hours = match crate::review::validate_cleanup_hours(hours) {
+            Ok(hours) => hours,
+            Err(error) => {
+                return response_failure(None, "cleanup_rlm_subagents", &error, None);
+            }
+        };
+        let Some(children) = self
+            .agent_engine
+            .as_ref()
+            .and_then(|engine| engine.children.clone())
+        else {
+            return response_failure(
+                None,
+                "cleanup_rlm_subagents",
+                "the subagent registry is unavailable",
+                None,
+            );
+        };
+        let report = children.cleanup_inactive_children(hours).await;
+        response_success(
+            None,
+            "cleanup_rlm_subagents",
+            Some(json!({
+                "removed": report.removed,
+                "skippedRunning": report.skipped_running,
+                "skippedRecent": report.skipped_recent,
+                "hours": hours,
+                "removedChildIds": report.removed_child_ids,
+            })),
+        )
+    }
+
     /// `set_rlm_max_depth`: set the session's recursion bound, optionally persisting it as the
     /// global settings default. The response is the TS `SetRlmMaxDepthResult` wire object.
     pub(crate) async fn handle_set_rlm_max_depth(&self, payload: &Value) -> DaemonResponse {

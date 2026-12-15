@@ -763,6 +763,16 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// Remove inactive subagent sessions older than `cleanup_hours` (1-168).
+    /// Running children are skipped.
+    CleanupRlmSubagents {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        cleanup_hours: u64,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     WaitForIdle {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -1061,12 +1071,15 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
-    /// Remove inactive reviewer subagent sessions for this session. The
-    /// daemon applies the stored cleanup age; running children are skipped.
+    /// Remove inactive reviewer subagent sessions for this session. An
+    /// explicit `cleanup_hours` overrides the stored cleanup age; absent keeps
+    /// the stored setting. Running children are skipped.
     ReviewCleanupSessions {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         active_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cleanup_hours: Option<u64>,
         #[serde(flatten)]
         rest: JsonMap,
     },

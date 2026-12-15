@@ -128,6 +128,10 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
         r#"{"type": "delete_rlm_subagent", "activeSessionId": "sess", "childId": "c1"}"#,
     ),
     (
+        "cleanup_rlm_subagents",
+        r#"{"type": "cleanup_rlm_subagents", "activeSessionId": "sess", "cleanupHours": 6}"#,
+    ),
+    (
         "wait_for_idle",
         r#"{"type": "wait_for_idle", "activeSessionId": "sess"}"#,
     ),

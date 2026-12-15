@@ -29,6 +29,7 @@ pub use schema::{
 };
 pub use settings::{
     connection_settings_path, model_from_wire, read_connection_settings,
-    update_connection_settings, ConnectionReviewSettings, ReviewModelSetting, ReviewSettingsUpdate,
-    ReviewSettingsView, REVIEW_SETTINGS_FILE_NAME, REVIEW_SETTINGS_SCHEMA_VERSION,
+    update_connection_settings, validate_cleanup_hours, ConnectionReviewSettings,
+    ReviewModelSetting, ReviewSettingsUpdate, ReviewSettingsView, REVIEW_SETTINGS_FILE_NAME,
+    REVIEW_SETTINGS_SCHEMA_VERSION,
 };
