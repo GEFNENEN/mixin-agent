@@ -488,10 +488,12 @@ impl Worker {
                 self.ledger.unbind();
                 return;
             };
+            let automatic_review_allowed = core.runtime_kind == "top-level";
             crate::review::ReviewBinding {
                 cwd: PathBuf::from(&cwd),
                 artifact_dir,
                 session_id: store.session_id().to_string(),
+                automatic_review_allowed,
             }
         };
         self.ledger.bind(&binding);
@@ -1006,7 +1008,11 @@ impl TurnRunner {
                 .core
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if core.shutdown_requested || core.review_child {
+            // Automatic review belongs to top-level sessions only. A subagent's
+            // last turn is usually its report to its parent; reviewing every
+            // child turn would add nested reviewer runs without a user-facing
+            // result. Manual Audit stays available on every session.
+            if core.shutdown_requested || core.runtime_kind == "subagent" || core.review_child {
                 return;
             }
         }

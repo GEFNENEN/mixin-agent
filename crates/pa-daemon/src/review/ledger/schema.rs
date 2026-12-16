@@ -101,9 +101,10 @@ impl ReviewLedger {
         }
     }
 
-    /// Whether automatic review is on for this session. An inherited switch
-    /// reads the connection default at call time, so a later global change
-    /// applies live; a fixed switch ignores it.
+    /// Whether this session's stored switch would enable automatic review.
+    /// An inherited switch reads the connection default at call time, so a
+    /// later global change applies live; a fixed switch ignores it. Callers
+    /// still gate automatic review on a top-level session binding.
     #[must_use]
     pub fn effective_review_enabled(&self, settings: &ConnectionReviewSettings) -> bool {
         match self.enable_override {

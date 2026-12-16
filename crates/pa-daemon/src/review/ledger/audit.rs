@@ -668,9 +668,10 @@ impl LedgerRuntime {
         let Ok(binding) = self.binding() else {
             return false;
         };
-        LedgerStore::new(&binding.artifact_dir, &binding.session_id)
-            .load()
-            .is_ok_and(|ledger| ledger.effective_review_enabled(&settings))
+        binding.automatic_review_allowed
+            && LedgerStore::new(&binding.artifact_dir, &binding.session_id)
+                .load()
+                .is_ok_and(|ledger| ledger.effective_review_enabled(&settings))
     }
 
     /// The first unavailable reason, if review cannot run.
@@ -738,6 +739,12 @@ impl LedgerRuntime {
         &self,
         enable: Option<DaemonReviewOverride>,
     ) -> Result<bool, LedgerAuditError> {
+        let binding = self.binding().map_err(|_| LedgerAuditError::NotBound)?;
+        if !binding.automatic_review_allowed {
+            return Err(LedgerAuditError::Unavailable(
+                "automatic review does not apply to subagent sessions".to_string(),
+            ));
+        }
         let store = self
             .ledger_store()
             .map_err(|_| LedgerAuditError::NotBound)?;
@@ -810,7 +817,9 @@ impl LedgerRuntime {
         let ledger = store
             .load()
             .map_err(|error| LedgerAuditError::Unavailable(error.reason()))?;
-        if trigger == LedgerAuditTrigger::Automatic && !ledger.effective_review_enabled(&settings) {
+        if trigger == LedgerAuditTrigger::Automatic
+            && (!binding.automatic_review_allowed || !ledger.effective_review_enabled(&settings))
+        {
             return Err(LedgerAuditError::Disabled);
         }
         let mut state = lock(&self.state);
@@ -944,7 +953,8 @@ impl LedgerRuntime {
                 )
             }
         };
-        let effective_review_enabled = ledger.effective_review_enabled(&settings);
+        let effective_review_enabled =
+            binding.automatic_review_allowed && ledger.effective_review_enabled(&settings);
         let state = lock(&self.state);
         let active = state.active.as_ref().map(ActiveAudit::to_wire);
         let last_audit = state.last.clone();
@@ -1302,4 +1312,75 @@ pub fn parse_proposal(answer: &str) -> Result<LedgerApplyProposal, String> {
     }
     validate_proposal_shape(&proposal)?;
     Ok(proposal)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::review::{
+        connection_settings_path, ConnectionReviewSettings, ReviewBinding, ReviewModelSetting,
+    };
+
+    fn write_review_settings(agent_dir: &Path) {
+        std::fs::create_dir_all(agent_dir).expect("agent dir");
+        let settings = ConnectionReviewSettings {
+            model: Some(ReviewModelSetting {
+                provider: "test".to_string(),
+                id: "reviewer".to_string(),
+                reasoning: None,
+            }),
+            default_enabled: true,
+            ..ConnectionReviewSettings::default()
+        };
+        std::fs::write(
+            connection_settings_path(agent_dir),
+            serde_json::to_vec(&settings).expect("settings json"),
+        )
+        .expect("write settings");
+    }
+
+    #[test]
+    fn automatic_review_skips_subagent_bindings_but_manual_audit_runs() {
+        for (automatic_review_allowed, expected_effective, automatic_starts) in
+            [(false, false, false), (true, true, true)]
+        {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let agent_dir = temp.path().join("agent");
+            let artifact_dir = temp.path().join("artifacts");
+            write_review_settings(&agent_dir);
+            let cwd = temp.path().join("workspace");
+            let binding = ReviewBinding {
+                cwd: cwd.clone(),
+                artifact_dir,
+                session_id: "sess-review".to_string(),
+                automatic_review_allowed,
+            };
+            let runtime = LedgerRuntime::new(agent_dir);
+            runtime.bind(&binding);
+            assert_eq!(
+                runtime.automatic_review_effective_enabled(),
+                expected_effective
+            );
+            let snapshot = runtime.snapshot(&cwd, "fingerprint");
+            assert_eq!(snapshot.effective_review_enabled, expected_effective);
+            assert!(snapshot.can_run_now);
+            if automatic_starts {
+                runtime
+                    .begin_automatic("fingerprint".to_string())
+                    .expect("top-level automatic review");
+            } else {
+                assert!(matches!(
+                    runtime.begin_automatic("fingerprint".to_string()),
+                    Err(LedgerAuditError::Disabled)
+                ));
+                assert!(matches!(
+                    runtime.update_session_overrides(Some(DaemonReviewOverride::On)),
+                    Err(LedgerAuditError::Unavailable(_))
+                ));
+                runtime
+                    .begin("fingerprint".to_string())
+                    .expect("manual audit remains available for subagents");
+            }
+        }
+    }
 }

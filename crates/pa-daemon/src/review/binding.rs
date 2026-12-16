@@ -11,4 +11,7 @@ pub struct ReviewBinding {
     pub artifact_dir: PathBuf,
     /// The durable session id the ledger enforces.
     pub session_id: String,
+    /// Whether this session can run automatic last-turn review. Only a
+    /// top-level session qualifies; subagent sessions keep manual Audit.
+    pub automatic_review_allowed: bool,
 }

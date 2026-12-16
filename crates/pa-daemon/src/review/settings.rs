@@ -4,13 +4,14 @@
 //! parent-imposed wall-clock timeout.
 //!
 //! Settings live daemon-side at `<agent-dir>/review-settings.json` and apply
-//! to every session on that connection. Automatic review is the default for
-//! sessions that inherit; each session can persist `inherit`, `on`, or `off`
-//! in its own ledger (#79). Reviewer cleanup bounds the visible review
-//! subagent sessions a session accumulates. The file is an owner-only atomic
-//! write under a directory lock, and a corrupt or out-of-range file fails
-//! closed: review becomes unavailable, never a silent default that could run
-//! a reviewer the user did not choose.
+//! to every top-level session on that connection. Automatic review is the
+//! default for top-level sessions that inherit; each top-level session can
+//! persist `inherit`, `on`, or `off` in its own ledger (#79). Subagent
+//! sessions never run automatic review and keep manual Audit. Reviewer
+//! cleanup bounds the visible review subagent sessions a session accumulates.
+//! The file is an owner-only atomic write under a directory lock, and a
+//! corrupt or out-of-range file fails closed: review becomes unavailable,
+//! never a silent default that could run a reviewer the user did not choose.
 
 use std::path::{Path, PathBuf};
 
@@ -84,10 +85,11 @@ pub struct ConnectionReviewSettings {
     /// evidence stay unchanged.
     #[serde(default)]
     pub output_language: ReviewOutputLanguage,
-    /// The default for whether every completed agent turn starts one
-    /// automatic last-turn review. Inherit sessions follow it live; fixed
-    /// sessions ignore it. Off by default; manual Audit does not depend on
-    /// it.
+    /// The default for whether every completed agent turn of a top-level
+    /// session starts one automatic last-turn review. Inherit top-level
+    /// sessions follow it live; fixed sessions ignore it; subagent sessions
+    /// never run automatic review. Off by default; manual Audit does not
+    /// depend on it.
     pub default_enabled: bool,
     /// Whether reviewer subagent sessions are cleaned before a review starts.
     #[serde(default = "default_cleanup_enabled")]
