@@ -47,8 +47,11 @@ Your job has two parts: recheck the findings in the ledger brief, and inspect th
 - Inspect only the last completed agent turn named in the context below. That turn may co-deliver several user rows, and all of them belong to it. Do not audit, summarize, or expand to earlier turns for new findings.
 - The turn bounds which new work you inspect; it does not bound what tools you may read.
 - The workspace is the session's working directory. Inspect it directly.
-- You may use every normal subagent tool: shell, git, file reads, HTTP, MCP, skills, and issue trackers. Read GitHub issues with the normal tools when the session references them.
+- You may use normal read-only repository inspection tools: shell, git, file reads, HTTP, MCP, skills, and issue trackers. Read GitHub issues with the normal tools when the session references them.
 - Do not modify code or files. This is behavioral guidance, not a technical sandbox. If you run a command, keep it read-only.
+
+## Communication
+- Do not call `agent_message.send`, do not contact the parent agent or any other agent, and do not send progress updates or questions. Your only output is the final JSON object below; put any uncertainty or blocker in its summary, missingEvidence, or error fields.
 - A turn that only greets, acknowledges, or reports status normally creates no finding. A short turn that changes a requirement, decision, file, or code is substantive; judge the change, not the length.
 
 ## Evidence discipline
@@ -143,6 +146,7 @@ impl LedgerAuditResult {
             trigger: self.trigger.wire_name().to_string(),
             status: self.status.wire_name().to_string(),
             finished_at: self.finished_at,
+            duration_ms: 0,
             summary: self.summary.clone(),
             error: self.error.clone(),
             operations: self.operations,
@@ -373,11 +377,17 @@ fn persist_audit_state(
     save_persisted_audit_state(binding, &persisted);
 }
 
+fn audit_duration_ms(started_at: i64, finished_at: i64) -> u64 {
+    u64::try_from(finished_at.saturating_sub(started_at).max(0)).unwrap_or(0)
+}
+
 fn cancelled_terminal(active: &ActiveAudit, reason: &str) -> LedgerLastAudit {
+    let finished_at = now_ms();
     LedgerLastAudit {
         trigger: active.trigger.wire_name().to_string(),
         status: "cancelled".to_string(),
-        finished_at: now_ms(),
+        finished_at,
+        duration_ms: audit_duration_ms(active.started_at, finished_at),
         summary: None,
         error: Some(reason.to_string()),
         operations: 0,
@@ -389,11 +399,13 @@ fn cancelled_terminal(active: &ActiveAudit, reason: &str) -> LedgerLastAudit {
 
 fn interrupted_active_terminal(active: &LedgerActiveAudit) -> LedgerLastAudit {
     let finished_at = now_ms();
+    let duration_ms = audit_duration_ms(active.started_at, finished_at);
     if let Some(cancel_reason) = active.cancel_reason.clone() {
         return LedgerLastAudit {
             trigger: active.trigger.clone(),
             status: "cancelled".to_string(),
             finished_at,
+            duration_ms,
             summary: None,
             error: Some(cancel_reason),
             operations: 0,
@@ -408,6 +420,7 @@ fn interrupted_active_terminal(active: &LedgerActiveAudit) -> LedgerLastAudit {
             trigger: active.trigger.clone(),
             status: "invalid_proposal".to_string(),
             finished_at,
+            duration_ms,
             summary: None,
             error: Some(reason.clone()),
             operations: 0,
@@ -420,6 +433,7 @@ fn interrupted_active_terminal(active: &LedgerActiveAudit) -> LedgerLastAudit {
         trigger: active.trigger.clone(),
         status: "failed".to_string(),
         finished_at,
+        duration_ms,
         summary: None,
         error: Some(if active.state == "retrying" {
             "review interrupted while retrying".to_string()
@@ -866,6 +880,11 @@ impl LedgerRuntime {
         {
             let mut state = lock(&self.state);
             let mut changed = false;
+            let active_started_at = state
+                .active
+                .as_ref()
+                .filter(|active| active.seq == seq)
+                .map(|active| active.started_at);
             if state
                 .active
                 .as_ref()
@@ -875,7 +894,10 @@ impl LedgerRuntime {
                 changed = true;
             }
             if state.active.is_none() && seq >= state.last_seq {
-                let view = result.to_view();
+                let mut view = result.to_view();
+                if let Some(started_at) = active_started_at {
+                    view.duration_ms = audit_duration_ms(started_at, view.finished_at);
+                }
                 if state.last.as_ref() != Some(&view) {
                     state.last = Some(view);
                     changed = true;
@@ -904,6 +926,7 @@ impl LedgerRuntime {
             trigger: trigger.wire_name().to_string(),
             status: LedgerAuditStatus::NothingToReview.wire_name().to_string(),
             finished_at: now_ms(),
+            duration_ms: 0,
             summary: Some("nothing to review".to_string()),
             error: None,
             operations: 0,

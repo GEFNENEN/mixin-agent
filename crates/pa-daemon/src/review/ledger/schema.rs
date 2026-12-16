@@ -172,6 +172,9 @@ pub struct LedgerLastAudit {
     pub trigger: String,
     pub status: String,
     pub finished_at: i64,
+    /// Wall-clock duration from audit claim to terminal result; 0 when unknown.
+    #[serde(default)]
+    pub duration_ms: u64,
     #[serde(default)]
     pub summary: Option<String>,
     #[serde(default)]
