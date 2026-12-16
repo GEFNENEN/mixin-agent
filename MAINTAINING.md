@@ -30,10 +30,14 @@
   （`crates/pa-cli/src/config.rs` 的 `packaged_manifest_version`），beta 基线
   构建会显示 beta 版本号。部署时应同步该文件（以及存在时的
   `.prime-agent-install`）。
-- custom 构建的版本号带 build metadata 后缀 `+custom.<N>`（如
-  `0.10.1+custom.18`）：`--version` 能区分 fork 构建，而 semver 比较忽略
-  build metadata，不会让更新器把 fork 判成比基线更旧。部署时
-  `package.json` 与 `.prime-agent-install` 必须写入完整字符串。
+- 版本号分两层：`Cargo.toml` 只保留上游基线版本（如 `0.10.8`），不再手工
+  递增 `+custom.<N>`；普通 `cargo build` 的编译期版本回退为 `<基线>+m.dev`。
+  正式部署由 `deploy-prime-agent.py` 注入 `PRIME_BUILD_VERSION`，格式为
+  `<基线>+m.g<短 SHA>.<YYYYMMDD>.<HHMMSS>`（UTC，如
+  `0.10.8+m.g850219d.20261216.041530`）。`--version`、daemon hello 的
+  `appVersion` 与 `build_id` 使用同一个完整字符串；semver 比较忽略 build
+  metadata，不会让更新器把 fork 判成比基线更旧。部署时 `package.json` 与
+  `.prime-agent-install` 必须写入完整字符串。
 - 上游 beta tag 常带一个 tag-only 提交（只改 `Cargo.toml`/`Cargo.lock`
   版本行，分支不包含），基线直接取该 tag 提交。
 - **不采用上游的 `.changes/` 变更片段**：那个目录的检查只在向
@@ -381,7 +385,8 @@ disabled: …`（`mod.rs:203-206`）然后照常返回。
 
 - 安装位置与启动器：由安装器决定；确保 PATH 上的 `prime-agent` 指向
   `<install-dir>`。
-- 回滚：用仓库历史重建上一个要保留的 `+custom.N` 版本，再按 §6 重新部署。
+- 回滚：切回上一个要保留的源码提交并重新构建部署；版本号中的 `g<短 SHA>`
+  指向该提交。
 - `updateGuard` 已写入 `settings.json` 时，`/update` 与 `prime-agent update`
   会被拦截；该 guard 挡不住上游安装器被直接运行，也不应被移除——否则
   `/update` 会下载官方包覆盖定制构建。

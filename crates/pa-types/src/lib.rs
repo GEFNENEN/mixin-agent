@@ -20,6 +20,16 @@ pub mod slash_commands;
 pub mod themes;
 pub mod usage;
 
+/// The version compiled into this build.
+///
+/// Deploy builds pass `PRIME_BUILD_VERSION` (base version plus build metadata
+/// carrying the git commit and UTC build time); local builds fall back to
+/// `<cargo version>+m.dev`.
+pub const BUILD_VERSION: &str = match option_env!("PRIME_BUILD_VERSION") {
+    Some(version) => version,
+    None => concat!(env!("CARGO_PKG_VERSION"), "+m.dev"),
+};
+
 use serde::{Deserialize, Serialize};
 
 /// JSON object map used for opaque payloads and unknown-field catch-alls.

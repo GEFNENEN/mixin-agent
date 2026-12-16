@@ -124,7 +124,7 @@ impl Supervisor {
             schema_revision: Some(DAEMON_SCHEMA_REVISION),
             app_version: Some(app_version().to_string()),
             runtime: Some(DaemonRuntimeIdentity {
-                build_id: concat!("pa-daemon-rs-", env!("CARGO_PKG_VERSION")).to_string(),
+                build_id: format!("pa-daemon-rs-{}", pa_types::BUILD_VERSION),
                 executable_path: std::env::current_exe()
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_default(),
