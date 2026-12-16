@@ -54,6 +54,8 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "roster_subscribe",
     "roster_unsubscribe",
     "list_saved_sessions",
+    "session_storage",
+    "cleanup_saved_sessions",
     "create",
     "attach",
     "reattach",
@@ -1011,6 +1013,8 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::PrepareUpdateRestart { .. }
         | DaemonCommand::CommitUpdateRestart { .. }
         | DaemonCommand::UpdateRestoreStatus { .. }
+        | DaemonCommand::SessionStorage { .. }
+        | DaemonCommand::CleanupSavedSessions { .. }
         | DaemonCommand::ListPersistentShells { .. }
         | DaemonCommand::SearchSessionContent { .. }
         | DaemonCommand::TailPersistentShell { .. }
@@ -1028,6 +1032,8 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
     match command {
         DaemonCommand::List { .. } => "list",
         DaemonCommand::ListSavedSessions { .. } => "list_saved_sessions",
+        DaemonCommand::SessionStorage { .. } => "session_storage",
+        DaemonCommand::CleanupSavedSessions { .. } => "cleanup_saved_sessions",
         DaemonCommand::ListAgentPeers { .. } => "list_agent_peers",
         DaemonCommand::GetDirectWorkerTransport { .. } => "get_direct_worker_transport",
         DaemonCommand::GetWorkerPeerTransport { .. } => "get_worker_peer_transport",

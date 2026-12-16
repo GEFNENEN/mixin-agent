@@ -128,6 +128,7 @@ const READ_ONLY_DAEMON_COMMANDS: &[&str] = &[
     "ack_result",
     "list",
     "list_saved_sessions",
+    "session_storage",
     "list_agent_peers",
     "get_direct_worker_transport",
     "attach",

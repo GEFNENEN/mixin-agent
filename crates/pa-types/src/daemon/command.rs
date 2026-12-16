@@ -226,6 +226,23 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// `session_storage`: selector-less disk-usage scan of top-level saved sessions.
+    SessionStorage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// `cleanup_saved_sessions`: selector-less age-based delete of inactive top-level sessions.
+    CleanupSavedSessions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        cleanup_hours: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exclude_session_path: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     ListAgentPeers {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,

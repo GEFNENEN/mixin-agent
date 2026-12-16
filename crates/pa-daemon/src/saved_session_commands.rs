@@ -514,6 +514,247 @@ impl Supervisor {
         }
     }
 
+    /// Live session files the supervisor currently knows about: resident
+    /// workers' files plus roster rows that still carry an active session id.
+    async fn live_session_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for resident in self.registry.list().await {
+            let descriptor = resident.descriptor.lock().await;
+            if let Some(file) = descriptor
+                .session_file
+                .as_deref()
+                .filter(|file| !file.is_empty())
+            {
+                paths.push(PathBuf::from(file));
+            } else if let Some(file) = descriptor
+                .create_command
+                .session_path
+                .as_deref()
+                .filter(|file| !file.is_empty())
+            {
+                paths.push(PathBuf::from(file));
+            }
+        }
+        {
+            let roster = self
+                .roster
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for entry in roster.entries() {
+                let active = entry
+                    .summary
+                    .get("activeSessionId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty());
+                if !active {
+                    continue;
+                }
+                if let Some(file) = entry.summary.get("sessionFile").and_then(Value::as_str) {
+                    if !file.is_empty() {
+                        paths.push(PathBuf::from(file));
+                    }
+                }
+            }
+        }
+        paths
+    }
+
+    /// `session_storage`: selector-less top-level session disk usage scan.
+    pub(crate) async fn handle_session_storage(
+        self: &Arc<Self>,
+        command_id: &str,
+        type_name: &str,
+    ) -> Vec<Value> {
+        let Some(sessions_dir) = self.sessions_dir_path() else {
+            return vec![response_line(&response_failure(
+                Some(command_id),
+                type_name,
+                "Session directory is unavailable",
+                None,
+            ))];
+        };
+        let live_paths = self.live_session_paths().await;
+        let scanned = tokio::task::spawn_blocking(move || {
+            crate::session_storage::scan_session_storage(&sessions_dir, &live_paths)
+        })
+        .await;
+        match scanned {
+            Ok(data) => vec![response_line(&response_success(
+                Some(command_id),
+                type_name,
+                Some(data),
+            ))],
+            Err(error) => vec![response_line(&response_failure(
+                Some(command_id),
+                type_name,
+                &format!("Session storage scan failed: {error}"),
+                None,
+            ))],
+        }
+    }
+
+    /// `cleanup_saved_sessions`: delete inactive top-level sessions whose last
+    /// activity is at least `cleanup_hours` old, leaving live and current
+    /// sessions alone and reusing the saved-session delete path per candidate.
+    pub(crate) async fn handle_cleanup_saved_sessions(
+        self: &Arc<Self>,
+        command: &DaemonCommand,
+        command_id: &str,
+        type_name: &str,
+    ) -> Vec<Value> {
+        let DaemonCommand::CleanupSavedSessions {
+            cleanup_hours,
+            exclude_session_path,
+            ..
+        } = command
+        else {
+            return vec![response_line(&response_failure(
+                Some(command_id),
+                type_name,
+                "invalid command",
+                None,
+            ))];
+        };
+        let hours = match crate::review::validate_cleanup_hours(*cleanup_hours) {
+            Ok(hours) => hours,
+            Err(error) => {
+                return vec![response_line(&response_failure(
+                    Some(command_id),
+                    type_name,
+                    &error,
+                    None,
+                ))]
+            }
+        };
+        let Some(sessions_dir) = self.sessions_dir_path() else {
+            return vec![response_line(&response_failure(
+                Some(command_id),
+                type_name,
+                "Session directory is unavailable",
+                None,
+            ))];
+        };
+        let cutoff_ms =
+            crate::session_storage::now_ms().saturating_sub(hours.saturating_mul(3_600_000));
+        let live_paths = self.live_session_paths().await;
+        let exclude = exclude_session_path.clone();
+        let dir = sessions_dir.clone();
+        let scan = tokio::task::spawn_blocking(move || {
+            crate::session_storage::scan_cleanup_candidates(
+                &dir,
+                &live_paths,
+                cutoff_ms,
+                exclude.as_deref(),
+            )
+        })
+        .await;
+        let scan = match scan {
+            Ok(scan) => scan,
+            Err(error) => {
+                return vec![response_line(&response_failure(
+                    Some(command_id),
+                    type_name,
+                    &format!("Session cleanup scan failed: {error}"),
+                    None,
+                ))]
+            }
+        };
+        let mut removed = 0u64;
+        let mut skipped_running = scan.skipped_active;
+        let skipped_recent = scan.skipped_recent;
+        let mut freed_bytes = 0u64;
+        let mut removed_session_paths = Vec::new();
+        let mut failed = 0u64;
+        let mut first_error: Option<String> = None;
+        for (index, candidate) in scan.candidates.into_iter().enumerate() {
+            let mut protected = self.live_session_paths().await;
+            if let Some(exclude) = exclude_session_path
+                .as_deref()
+                .filter(|path| !path.is_empty())
+            {
+                protected.push(PathBuf::from(exclude));
+            }
+            if crate::session_storage::session_path_is_protected(
+                Path::new(&candidate.session_path),
+                &protected,
+            ) {
+                skipped_running += 1;
+                continue;
+            }
+            let synthetic_id = format!("cleanup-{command_id}-{index}");
+            let delete_command = DaemonCommand::DeleteSavedSession {
+                id: Some(synthetic_id.clone()),
+                active_session_id: None,
+                session_path: candidate.session_path.clone(),
+                rest: Map::new(),
+            };
+            let lines = self
+                .handle_delete_saved_session(
+                    &delete_command,
+                    "session-cleanup",
+                    &synthetic_id,
+                    "delete_saved_session",
+                )
+                .await
+                .0;
+            let response = lines.iter().find_map(|line| {
+                let value = line
+                    .as_str()
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok())?;
+                value.get("success").is_some().then_some(value)
+            });
+            let success = response
+                .as_ref()
+                .and_then(|value| value.get("success"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            let ok = response
+                .as_ref()
+                .and_then(|value| value.get("data"))
+                .and_then(|data| data.get("ok"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            if success && ok {
+                removed += 1;
+                freed_bytes = freed_bytes.saturating_add(candidate.total_bytes);
+                removed_session_paths.push(candidate.session_path);
+                continue;
+            }
+            let error = response
+                .as_ref()
+                .and_then(|value| value.get("error"))
+                .and_then(Value::as_str)
+                .filter(|error| !error.is_empty());
+            if error.is_some_and(|error| {
+                error.contains("currently active")
+                    || error.contains("Unknown active session")
+                    || error.contains("worker is recovering")
+            }) {
+                skipped_running += 1;
+            } else {
+                failed += 1;
+                if first_error.is_none() {
+                    first_error = Some(error.unwrap_or("Failed to delete session").to_string());
+                }
+            }
+        }
+        let data = json!({
+            "removed": removed,
+            "skippedRunning": skipped_running,
+            "skippedRecent": skipped_recent,
+            "hours": hours,
+            "freedBytes": freed_bytes,
+            "removedSessionPaths": removed_session_paths,
+            "failed": failed,
+            "error": first_error,
+        });
+        vec![response_line(&response_success(
+            Some(command_id),
+            type_name,
+            Some(data),
+        ))]
+    }
+
     /// `delete_saved_session` selector-less: refuse the active session, let a live connected worker
     /// own the delete, tombstone the ledger, delete the file, drop the roster row.
     pub(crate) async fn handle_delete_saved_session(

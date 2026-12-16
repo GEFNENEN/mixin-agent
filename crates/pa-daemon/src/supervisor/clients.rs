@@ -758,6 +758,16 @@ impl Supervisor {
                     .await;
                 (lines, false)
             }
+            DaemonCommand::SessionStorage { .. } => {
+                let lines = self.handle_session_storage(&command_id, &type_name).await;
+                (lines, false)
+            }
+            DaemonCommand::CleanupSavedSessions { .. } => {
+                let lines = self
+                    .handle_cleanup_saved_sessions(command, &command_id, &type_name)
+                    .await;
+                (lines, false)
+            }
             DaemonCommand::RosterSubscribe { .. } => {
                 roster_subscribed.store(true, std::sync::atomic::Ordering::SeqCst);
                 let response = self.handle_roster_subscribe(&command_id, &type_name).await;
