@@ -93,22 +93,35 @@ impl Worker {
                 Some(get_global_harness_state_dir(&agent_dir)),
             ),
         ];
-        let (rows, entry_counts) = match tokio::task::spawn_blocking(move || {
+        let (rows, entries, entry_counts) = match tokio::task::spawn_blocking(move || {
             let mut rows: Vec<serde_json::Value> = Vec::new();
+            let mut entries: Vec<serde_json::Value> = Vec::new();
             let mut entry_counts: serde_json::Map<String, serde_json::Value> =
                 serde_json::Map::new();
             for (scope, dir) in dirs {
                 let Some(dir) = dir else { continue };
                 let state = load_harness_state(&dir, scope);
                 let mut counts = serde_json::Map::new();
-                for (kind, entries) in &state.entries {
-                    let Ok(kind) = serde_json::to_value(kind) else {
+                for (kind, records) in &state.entries {
+                    let Ok(kind_value) = serde_json::to_value(kind) else {
                         continue;
                     };
-                    let Some(kind) = kind.as_str() else {
+                    let Some(kind) = kind_value.as_str() else {
                         continue;
                     };
-                    counts.insert(kind.to_string(), json!(entries.len()));
+                    counts.insert(kind.to_string(), json!(records.len()));
+                    for entry in records.values() {
+                        entries.push(json!({
+                            "scope": scope.as_str(),
+                            "kind": kind,
+                            "id": &entry.id,
+                            "title": &entry.title,
+                            "path": &entry.path,
+                            "source": &entry.source,
+                            "version": entry.version,
+                            "updated_at": &entry.updated_at,
+                        }));
+                    }
                 }
                 entry_counts.insert(scope.as_str().to_string(), json!(counts));
                 for event in state.refinements {
@@ -132,7 +145,18 @@ impl Worker {
                     .unwrap_or_default();
                 right.cmp(left)
             });
-            (rows, entry_counts)
+            entries.sort_by(|left, right| {
+                let left = left
+                    .get("updated_at")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let right = right
+                    .get("updated_at")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                right.cmp(left)
+            });
+            (rows, entries, entry_counts)
         })
         .await
         {
@@ -149,7 +173,11 @@ impl Worker {
         response_success(
             None,
             COMMAND,
-            Some(json!({ "refinements": rows, "entry_counts": entry_counts })),
+            Some(json!({
+                "refinements": rows,
+                "entries": entries,
+                "entry_counts": entry_counts,
+            })),
         )
     }
 }
