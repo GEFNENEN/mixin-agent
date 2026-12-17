@@ -8,17 +8,12 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 
-use pa_ai::oauth::{
-    login_openai_chatgpt, CodexHttp, CodexLoginUi, LOGIN_CANCELLED, OPENAI_CHATGPT_AUTH_ISSUER,
-    OPENAI_CHATGPT_RESOURCE, OPENAI_CHATGPT_TOKEN_URL,
+use pa_ai::oauth::{login_openai_chatgpt, CodexHttp, CodexLoginUi, LOGIN_CANCELLED};
+use pa_core::auth::{
+    load_or_create_chatgpt_host_id, saved_chatgpt_client_id, store_openai_chatgpt_credential,
 };
-use pa_core::auth::{AuthCredential, AuthStorage, OPENAI_PROVIDER_ID};
 use pa_tui::auth_panel::{AuthPanelHandle, PastePromptTone, PasteStyle};
 use pa_tui::provider_auth::ProviderAuthOutcome;
-
-/// The file that carries the `urn:uuid:` host id the sign-in registration
-/// binds to, shared by every `ChatGPT` sign-in on this install.
-const CHATGPT_HOST_ID_FILE: &str = "chatgpt-agent-host-id";
 
 pub(crate) struct PanelChatGptLoginUi {
     panel: AuthPanelHandle,
@@ -72,7 +67,7 @@ pub(crate) async fn run_openai_chatgpt_login(
     http: &dyn CodexHttp,
     ui: &dyn CodexLoginUi,
 ) -> ProviderAuthOutcome {
-    let host_id = match load_or_create_host_id(agent_dir) {
+    let host_id = match load_or_create_chatgpt_host_id(agent_dir) {
         Ok(host_id) => host_id,
         Err(message) => {
             return ProviderAuthOutcome::Error(format!(
@@ -80,7 +75,7 @@ pub(crate) async fn run_openai_chatgpt_login(
             ));
         }
     };
-    let saved_client_id = saved_client_id(agent_dir);
+    let saved_client_id = saved_chatgpt_client_id(agent_dir);
     let credentials =
         match login_openai_chatgpt(http, ui, &host_id, saved_client_id.as_deref()).await {
             Ok(credentials) => credentials,
@@ -97,24 +92,13 @@ pub(crate) async fn run_openai_chatgpt_login(
     if ui.is_cancelled() {
         return ProviderAuthOutcome::Cancelled;
     }
-    let mut auth = AuthStorage::create(agent_dir);
-    auth.set(
-        OPENAI_PROVIDER_ID,
-        AuthCredential::Oauth {
-            access: credentials.access,
-            refresh: Some(credentials.refresh),
-            expires: credentials.expires,
-            account_id: None,
-            enterprise_url: None,
-            endpoint: None,
-            token_endpoint: Some(OPENAI_CHATGPT_TOKEN_URL.to_string()),
-            client_id: Some(credentials.client_id),
-            resource: Some(OPENAI_CHATGPT_RESOURCE.to_string()),
-            issuer: Some(OPENAI_CHATGPT_AUTH_ISSUER.to_string()),
-            audience_mode: None,
-        },
-    );
-    if let Some(error) = auth.drain_errors().pop() {
+    if let Err(error) = store_openai_chatgpt_credential(
+        agent_dir,
+        &credentials.access,
+        &credentials.refresh,
+        credentials.expires,
+        &credentials.client_id,
+    ) {
         return ProviderAuthOutcome::Error(format!(
             "Failed to login to {provider_name}: could not save the login: {error}"
         ));
@@ -125,45 +109,14 @@ pub(crate) async fn run_openai_chatgpt_login(
     ))
 }
 
-/// The persisted `urn:uuid:` host id; the first sign-in on an install mints
-/// and writes one so later sign-ins reuse the same registration host.
-fn load_or_create_host_id(agent_dir: &Path) -> Result<String, String> {
-    let path = agent_dir.join(CHATGPT_HOST_ID_FILE);
-    if let Ok(existing) = std::fs::read_to_string(&path) {
-        let existing = existing.trim();
-        if !existing.is_empty() {
-            return Ok(existing.to_string());
-        }
-    }
-    let host_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
-    std::fs::create_dir_all(agent_dir)
-        .map_err(|error| format!("could not create {}: {error}", agent_dir.display()))?;
-    std::fs::write(&path, &host_id)
-        .map_err(|error| format!("could not write {}: {error}", path.display()))?;
-    Ok(host_id)
-}
-
-/// The stored connection's registered client id: reconnects reuse it. Read
-/// straight from the file so a cancelled first login never creates `auth.json`.
-fn saved_client_id(agent_dir: &Path) -> Option<String> {
-    let content = std::fs::read_to_string(agent_dir.join("auth.json")).ok()?;
-    let data = pa_core::auth::parse_storage_data(Some(&content)).ok()?;
-    match data.credential(OPENAI_PROVIDER_ID) {
-        Some(AuthCredential::Oauth {
-            client_id: Some(client_id),
-            ..
-        }) if !client_id.is_empty() => Some(client_id),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use pa_ai::oauth::CodexHttpResponse;
+    use pa_ai::oauth::{CodexHttpResponse, OPENAI_CHATGPT_AUTH_ISSUER, OPENAI_CHATGPT_TOKEN_URL};
+    use pa_core::auth::{AuthStorage, CHATGPT_HOST_ID_FILE};
 
     const ISSUED_CLIENT: &str = "client_issued";
 
@@ -342,35 +295,5 @@ mod tests {
             "the cancelled flow never wrote a credential"
         );
         assert!(http.calls.lock().unwrap().is_empty());
-    }
-
-    #[test]
-    fn the_saved_client_id_and_host_id_are_reused() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let agent = dir.path().join("agent");
-        std::fs::create_dir_all(&agent).expect("agent dir");
-        std::fs::write(agent.join(CHATGPT_HOST_ID_FILE), "urn:uuid:existing\n")
-            .expect("host id write");
-        assert_eq!(load_or_create_host_id(&agent).unwrap(), "urn:uuid:existing");
-        assert_eq!(saved_client_id(&agent), None);
-        let mut auth = AuthStorage::create(&agent);
-        auth.set(
-            OPENAI_PROVIDER_ID,
-            AuthCredential::Oauth {
-                access: "stale".to_string(),
-                refresh: Some("r-old".to_string()),
-                expires: 1,
-                account_id: None,
-                enterprise_url: None,
-                endpoint: None,
-                token_endpoint: None,
-                client_id: Some("client_saved".to_string()),
-                resource: None,
-                issuer: None,
-                audience_mode: None,
-            },
-        );
-        assert!(auth.drain_errors().is_empty());
-        assert_eq!(saved_client_id(&agent).as_deref(), Some("client_saved"));
     }
 }
