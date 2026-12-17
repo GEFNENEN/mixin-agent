@@ -14,9 +14,10 @@ use pa_tui::provider_auth::{
 };
 
 /// The subscription login providers (every flow ported).
-const SUBSCRIPTION_PROVIDERS: [(&str, &str); 4] = [
+const SUBSCRIPTION_PROVIDERS: [(&str, &str); 5] = [
     ("anthropic", "Anthropic (Claude Pro/Max)"),
     ("github-copilot", "GitHub Copilot"),
+    ("openai", "ChatGPT (Sign in with ChatGPT)"),
     ("openai-codex", "ChatGPT Plus/Pro (Codex Subscription)"),
     ("xai", "xAI (Grok)"),
 ];
@@ -540,6 +541,29 @@ fn login_blocking_on_panel(
                             poll_interval_ms: None,
                         },
                         &crate::prime_inference_login::PanelPrimeLoginUi::new(panel),
+                    ))
+                },
+            );
+    }
+    // The ChatGPT (Sign in with ChatGPT) login: the SIWC token-sharing flow
+    // whose credential rides the `openai` OAuth slot.
+    if provider_row.id == pa_core::auth::OPENAI_PROVIDER_ID {
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_or_else(
+                |error: std::io::Error| {
+                    ProviderAuthOutcome::Error(format!(
+                        "Failed to login to {}: {error}",
+                        provider_row.name
+                    ))
+                },
+                |runtime| {
+                    runtime.block_on(crate::chatgpt_login::run_openai_chatgpt_login(
+                        &agent_dir,
+                        &provider_row.name,
+                        &pa_ai::oauth::ReqwestCodexHttp::new(),
+                        &crate::chatgpt_login::PanelChatGptLoginUi::new(panel),
                     ))
                 },
             );

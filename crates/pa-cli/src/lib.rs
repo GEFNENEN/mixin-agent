@@ -16,6 +16,7 @@
 // Internal ported modules are crate-private: the only public API is the
 // runtime boundary below (see crates/pa-cli/README.md).
 pub(crate) mod args;
+pub(crate) mod chatgpt_login;
 pub(crate) mod clean_kernel_state;
 pub(crate) mod client_settings;
 pub(crate) mod client_traces;

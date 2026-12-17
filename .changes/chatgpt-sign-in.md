@@ -1,0 +1,1 @@
+- Added a `ChatGPT (Sign in with ChatGPT)` subscription login that signs in with the ChatGPT plan token-sharing flow (the OpenCode v2 client) and calls the OpenAI Responses API, alongside the existing `ChatGPT Plus/Pro (Codex Subscription)` login.

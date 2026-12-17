@@ -1,12 +1,13 @@
-//! The subscription OAuth flows: Codex, Anthropic, GitHub Copilot, and
-//! xAI. Transport-agnostic: the Codex flow issues its token requests
-//! through [`CodexHttp`], the other three through [`ProviderHttp`];
-//! tests script the endpoints.
+//! The subscription OAuth flows: Codex, `ChatGPT` plan token sharing,
+//! Anthropic, GitHub Copilot, and xAI. Transport-agnostic: the Codex and
+//! `ChatGPT`-sign-in flows issue their token requests through [`CodexHttp`],
+//! the other three through [`ProviderHttp`]; tests script the endpoints.
 
 mod anthropic;
 mod anthropic_callback;
 mod callback;
 mod github_copilot;
+mod openai_chatgpt;
 mod openai_codex;
 mod pkce;
 mod provider_http;
@@ -21,6 +22,11 @@ pub use callback::CodexCallbackServer;
 pub use github_copilot::{
     get_github_copilot_base_url, login_github_copilot, refresh_github_copilot_token,
     CopilotCredentials, LOGIN_CANCELLED as COPILOT_LOGIN_CANCELLED,
+};
+pub use openai_chatgpt::{
+    login_openai_chatgpt, refresh_openai_chatgpt_token, ChatGptCredentials,
+    OPENAI_CHATGPT_AUTHORIZE_URL, OPENAI_CHATGPT_AUTH_ISSUER, OPENAI_CHATGPT_RESOURCE,
+    OPENAI_CHATGPT_TOKEN_SHARING_SCOPE, OPENAI_CHATGPT_TOKEN_URL,
 };
 pub use openai_codex::{
     login_openai_codex, refresh_openai_codex_token, CodexLoginUi, OAuthCredentials,

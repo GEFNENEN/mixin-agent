@@ -127,6 +127,10 @@ pub const PRIME_INFERENCE_DEFAULT_MODEL_ID: &str = "z-ai/glm-5.3";
 /// auth exports; carried here because the TUI does not link the session engine).
 pub const OPENAI_CODEX_PROVIDER_ID: &str = "openai-codex";
 
+/// The `Sign in with ChatGPT` (plan token sharing) provider's id; its login
+/// stores the OAuth credential in the `openai` slot.
+pub const OPENAI_PROVIDER_ID: &str = "openai";
+
 /// The other subscription providers' ids (the same wire identifiers, carried the same way).
 pub const ANTHROPIC_PROVIDER_ID: &str = "anthropic";
 pub const GITHUB_COPILOT_PROVIDER_ID: &str = "github-copilot";
@@ -134,9 +138,10 @@ pub const XAI_PROVIDER_ID: &str = "xai";
 
 /// The subscription rows whose logins run on the panel; every flow checks the cooperative cancel
 /// flag.
-pub const SUBSCRIPTION_PROVIDER_IDS: [&str; 4] = [
+pub const SUBSCRIPTION_PROVIDER_IDS: [&str; 5] = [
     ANTHROPIC_PROVIDER_ID,
     GITHUB_COPILOT_PROVIDER_ID,
+    OPENAI_PROVIDER_ID,
     OPENAI_CODEX_PROVIDER_ID,
     XAI_PROVIDER_ID,
 ];
