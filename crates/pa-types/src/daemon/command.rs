@@ -1235,6 +1235,46 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// Start a daemon-owned subscription sign-in attempt for `openai`
+    /// (`Sign in with ChatGPT`) or `openai-codex` (Codex Subscription).
+    /// Control-plane, advertised by the `provider_signin` capability. Waits a
+    /// bounded time for the authorization URL; a pre-auth failure leaves no
+    /// attempt behind.
+    StartProviderSignin {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        provider: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Read one sign-in attempt's status: `pending`, `complete`, `failed`,
+    /// `cancelled`, or `expired`. Read-only, control-plane.
+    GetProviderSigninStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        attempt_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Submit the pasted redirect URL or authorization code for one pending
+    /// sign-in attempt. Single paste per attempt, control-plane.
+    SubmitProviderSigninCode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        attempt_id: String,
+        code: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Cancel one sign-in attempt. Idempotent on a terminal attempt; unknown
+    /// attempts error. Control-plane.
+    CancelProviderSignin {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        attempt_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     /// Pin this session to one catalog account, or clear the pin with a null
     /// `accountId`. Session-scoped.
     SwitchOpencodeGoAccount {

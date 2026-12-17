@@ -651,6 +651,40 @@ impl Supervisor {
                 );
                 (vec![response_line(&response)], false)
             }
+            DaemonCommand::StartProviderSignin { provider, .. } => {
+                let response = match self.provider_signin.start(provider).await {
+                    Ok(payload) => response_success(Some(&command_id), &type_name, Some(payload)),
+                    Err(error) => response_failure(Some(&command_id), &type_name, &error, None),
+                };
+                (vec![response_line(&response)], false)
+            }
+            DaemonCommand::GetProviderSigninStatus { attempt_id, .. } => {
+                let response = match self.provider_signin.status(attempt_id) {
+                    Ok(payload) => response_success(Some(&command_id), &type_name, Some(payload)),
+                    Err(error) => response_failure(Some(&command_id), &type_name, &error, None),
+                };
+                (vec![response_line(&response)], false)
+            }
+            DaemonCommand::SubmitProviderSigninCode {
+                attempt_id, code, ..
+            } => {
+                let response = match self.provider_signin.submit_code(attempt_id, code) {
+                    Ok(()) => response_success(
+                        Some(&command_id),
+                        &type_name,
+                        Some(json!({ "accepted": true })),
+                    ),
+                    Err(error) => response_failure(Some(&command_id), &type_name, &error, None),
+                };
+                (vec![response_line(&response)], false)
+            }
+            DaemonCommand::CancelProviderSignin { attempt_id, .. } => {
+                let response = match self.provider_signin.cancel(attempt_id) {
+                    Ok(()) => response_success(Some(&command_id), &type_name, Some(json!({}))),
+                    Err(error) => response_failure(Some(&command_id), &type_name, &error, None),
+                };
+                (vec![response_line(&response)], false)
+            }
             DaemonCommand::ReviewGetSettings { .. } => {
                 let response =
                     match crate::review::read_connection_settings(&self.options.agent_dir) {

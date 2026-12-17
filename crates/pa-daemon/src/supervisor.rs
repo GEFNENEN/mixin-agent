@@ -215,6 +215,8 @@ pub struct Supervisor {
     /// The session input-pause leases: pause id -> lease, the bookkeeping
     /// behind `acquire`/`release_session_input_pause`.
     pub(crate) input_pauses: crate::input_pause_lease::SupervisorPauseTable,
+    /// The in-memory provider sign-in attempts owned by this daemon.
+    pub(crate) provider_signin: crate::provider_signin::ProviderSigninManager,
     /// The passive scheduled-jobs snapshot the catalog READ paths serve: the
     /// session-artifacts tree scans once per generation instead of once per request;
     /// daemon-owned mutations drop it through `invalidate_passive_catalog`.
@@ -291,6 +293,8 @@ impl Supervisor {
             &options.agent_dir,
             Arc::clone(&rlm_ledger),
         ));
+        let provider_signin =
+            crate::provider_signin::ProviderSigninManager::new(options.agent_dir.clone());
         Ok(Supervisor {
             options,
             descriptor_dir,
@@ -323,6 +327,7 @@ impl Supervisor {
             update_budget: UpdateTimeoutBudget::from_env(),
             restore: crate::update_restore::RestoreProgress::new(),
             input_pauses: crate::input_pause_lease::SupervisorPauseTable::default(),
+            provider_signin,
             passive_catalog: std::sync::Mutex::new(None),
             passive_scan_gate: tokio::sync::Mutex::new(()),
             passive_scan_pending: std::sync::atomic::AtomicBool::new(false),

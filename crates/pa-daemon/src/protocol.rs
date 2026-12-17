@@ -193,6 +193,10 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "kill_persistent_shell",
     "get_session_messages",
     "search_session_content",
+    "start_provider_signin",
+    "get_provider_signin_status",
+    "submit_provider_signin_code",
+    "cancel_provider_signin",
 ];
 
 /// Parsed client command envelope.
@@ -383,6 +387,7 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "direct_peer_transport",
                 "opencode_go_accounts",
                 "native_review_ledger",
+                "provider_signin",
             ]
             .iter()
             .map(std::string::ToString::to_string),
@@ -1020,6 +1025,10 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::TailPersistentShell { .. }
         | DaemonCommand::KillPersistentShell { .. }
         | DaemonCommand::SetOpencodeGoAccount { .. }
+        | DaemonCommand::StartProviderSignin { .. }
+        | DaemonCommand::GetProviderSigninStatus { .. }
+        | DaemonCommand::SubmitProviderSigninCode { .. }
+        | DaemonCommand::CancelProviderSignin { .. }
         | DaemonCommand::ReviewGetSettings { .. }
         | DaemonCommand::ReviewUpdateSettings { .. }
         | DaemonCommand::Restart { .. }
@@ -1131,6 +1140,10 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::GetOpencodeGoState { .. } => "get_opencode_go_state",
         DaemonCommand::SetOpencodeGoAccount { .. } => "set_opencode_go_account",
         DaemonCommand::SwitchOpencodeGoAccount { .. } => "switch_opencode_go_account",
+        DaemonCommand::StartProviderSignin { .. } => "start_provider_signin",
+        DaemonCommand::GetProviderSigninStatus { .. } => "get_provider_signin_status",
+        DaemonCommand::SubmitProviderSigninCode { .. } => "submit_provider_signin_code",
+        DaemonCommand::CancelProviderSignin { .. } => "cancel_provider_signin",
         DaemonCommand::SetModel { .. } => "set_model",
         DaemonCommand::CycleModel { .. } => "cycle_model",
         DaemonCommand::SetThinkingLevel { .. } => "set_thinking_level",
@@ -1285,6 +1298,50 @@ mod tests {
             }
         }
         assert!(default_server_capabilities().contains(&"factory_activity".to_string()));
+    }
+
+    #[test]
+    fn provider_signin_commands_are_control_plane_and_status_is_read_only() {
+        let commands = [
+            (
+                serde_json::json!({"type":"start_provider_signin","provider":"openai"}),
+                "start_provider_signin",
+            ),
+            (
+                serde_json::json!({"type":"get_provider_signin_status","attemptId":"a1"}),
+                "get_provider_signin_status",
+            ),
+            (
+                serde_json::json!({"type":"submit_provider_signin_code","attemptId":"a1","code":"pasted"}),
+                "submit_provider_signin_code",
+            ),
+            (
+                serde_json::json!({"type":"cancel_provider_signin","attemptId":"a1"}),
+                "cancel_provider_signin",
+            ),
+        ];
+        for (command, kind) in commands {
+            let line = serde_json::json!({
+                "type": "command",
+                "id": "c1",
+                "protocol": current_protocol_info(),
+                "command": command,
+            })
+            .to_string();
+            let parsed = parse_daemon_command_line(&line).unwrap();
+            assert_eq!(command_active_session_id(&parsed.command), None);
+            assert!(!pa_types::daemon::is_session_plane_daemon_command(kind));
+        }
+        assert!(!pa_types::daemon::is_daemon_mutating_command(
+            "get_provider_signin_status"
+        ));
+        for kind in [
+            "start_provider_signin",
+            "submit_provider_signin_code",
+            "cancel_provider_signin",
+        ] {
+            assert!(pa_types::daemon::is_daemon_mutating_command(kind));
+        }
     }
 
     #[test]
