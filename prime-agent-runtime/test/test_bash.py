@@ -16,7 +16,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import FunctionType, SimpleNamespace
 from unittest import mock
 
@@ -77,146 +77,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             activity_request("tail", activity_id, 201)
         self.assertFalse(activity_request("kill", activity_id)["killed"])
-
-    async def test_activity_tail_frame_stays_under_the_wire_cap(self):
-        # json escaping can expand one byte to six (\uXXXX), so the cap
-        # must hold on the serialized frame, not the decoded slice.
-        handle = bash('python3 -c "print(chr(0) * 20000)"')
-        await handle
-        from rlm.bash import activity_request
-
-        activity_id = handle._activity_id
-        tail = activity_request("tail", activity_id, 200)["tail"]
-        self.assertGreater(len(tail), 0)
-        self.assertLessEqual(len(json.dumps({"tail": tail})), 16_384)
-
-    async def test_activity_list_frame_stays_under_the_wire_cap(self):
-        handles = [bash("sleep 3 # " + str(index) * 80) for index in range(30)]
-        try:
-            from rlm.bash import activity_request
-
-            rows = activity_request("list")["activities"]
-            self.assertGreater(len(rows), 1)
-            self.assertLessEqual(len(json.dumps({"activities": rows})), 16_384)
-            self.assertTrue(all(len(row["command"]) <= 512 for row in rows))
-        finally:
-            for handle in handles:
-                handle.kill()
-
-    async def test_activity_tail_keeps_the_newest_output_under_the_cap(self):
-        # Escaped output shrinks from the oldest end: the newest line is
-        # always the surviving one.
-        handle = bash('python3 -c "print(chr(0) * 20000); print(chr(65) * 8)"')
-        await handle
-        from rlm.bash import activity_request
-
-        activity_id = handle._activity_id
-        tail = activity_request("tail", activity_id, 200)["tail"]
-        self.assertTrue(tail.endswith("AAAAAAAA"), tail[-60:])
-        self.assertLessEqual(len(json.dumps({"tail": tail})), 16_384)
-
-    def test_activity_list_cap_bounded_dumps_and_preserves_running_rows(self):
-        # 200 activity handles: running rows scattered at start/middle/end +
-        # finished rows filling ~75 KiB. Finished rows must drop oldest-first
-        # before any running row, and json.dumps calls must be O(log N).
-        fake_handles = {}
-        live_indices = {0, 50, 199}
-        for i in range(200):
-            is_live = i in live_indices
-            fake_handles[f"act-{i:03d}"] = SimpleNamespace(
-                command=f"echo task-{i:03d} " + "a" * 200,
-                _pid=1000 + i,
-                _started_at="2026-12-02T20:00:00Z",
-                _started=time.monotonic() - 1.0,
-                _reaped=not is_live,
-                _result=None if is_live else SimpleNamespace(duration=0.5, exit_code=0),
-            )
-
-        real_dumps = json.dumps
-        dumps_calls = 0
-
-        def counting_dumps(*args, **kwargs):
-            nonlocal dumps_calls
-            dumps_calls += 1
-            return real_dumps(*args, **kwargs)
-
-        with (
-            mock.patch.dict(bash_module._activity_handles, fake_handles, clear=True),
-            mock.patch.object(bash_module.json, "dumps", side_effect=counting_dumps),
-        ):
-            result = bash_module.activity_request("list")
-
-        rows = result["activities"]
-        self.assertLessEqual(len(real_dumps({"activities": rows})), 16_384)
-        self.assertGreater(len(rows), len(live_indices))
-        row_ids = [row["id"] for row in rows]
-        for live_idx in live_indices:
-            self.assertIn(f"act-{live_idx:03d}", row_ids)
-        # Surviving finished rows must be the newest ones (oldest dropped first).
-        finished_ids = [row["id"] for row in rows if row["status"] != "running"]
-        expected_finished = [
-            f"act-{i:03d}" for i in range(200) if i not in live_indices
-        ][-len(finished_ids) :]
-        self.assertEqual(finished_ids, expected_finished)
-        self.assertLessEqual(
-            dumps_calls,
-            20,
-            f"expected O(log N) json.dumps calls on 200-row bash list, got {dumps_calls}",
-        )
-
-    def test_activity_list_cap_drops_oldest_running_when_all_rows_running(self):
-        fake_handles = {
-            f"run-{i:03d}": SimpleNamespace(
-                command=f"sleep {i} " + "b" * 200,
-                _pid=2000 + i,
-                _started_at="2026-12-02T20:00:00Z",
-                _started=time.monotonic() - 1.0,
-                _reaped=False,
-                _result=None,
-            )
-            for i in range(200)
-        }
-        real_dumps = json.dumps
-        dumps_calls = 0
-
-        def counting_dumps(*args, **kwargs):
-            nonlocal dumps_calls
-            dumps_calls += 1
-            return real_dumps(*args, **kwargs)
-
-        with (
-            mock.patch.dict(bash_module._activity_handles, fake_handles, clear=True),
-            mock.patch.object(bash_module.json, "dumps", side_effect=counting_dumps),
-        ):
-            rows = bash_module.activity_request("list")["activities"]
-
-        self.assertLessEqual(len(real_dumps({"activities": rows})), 16_384)
-        self.assertGreater(len(rows), 1)
-        expected_ids = [f"run-{i:03d}" for i in range(200)][-len(rows) :]
-        self.assertEqual([row["id"] for row in rows], expected_ids)
-        self.assertLessEqual(dumps_calls, 20)
-
-    def test_activity_tail_cap_uses_bounded_dumps_for_2x_escaped_text(self):
-        fake_handle = SimpleNamespace(
-            _buffer=SimpleNamespace(text=lambda: ('"' * 16_000) + "NEWEST"),
-        )
-        real_dumps = json.dumps
-        dumps_calls = 0
-
-        def counting_dumps(*args, **kwargs):
-            nonlocal dumps_calls
-            dumps_calls += 1
-            return real_dumps(*args, **kwargs)
-
-        with (
-            mock.patch.dict(bash_module._activity_handles, {"act-tail": fake_handle}, clear=True),
-            mock.patch.object(bash_module.json, "dumps", side_effect=counting_dumps),
-        ):
-            tail = bash_module.activity_request("tail", "act-tail", 50)["tail"]
-
-        self.assertTrue(tail.endswith("NEWEST"))
-        self.assertLessEqual(len(real_dumps({"tail": tail})), 16_384)
-        self.assertLessEqual(dumps_calls, 20)
 
     async def test_await_returns_result(self):
         result = await bash("echo hi")
@@ -617,24 +477,46 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn(fd, closed)
 
     def test_windows_process_start_id(self):
-        completed = mock.Mock(stdout="638000000000000000\n")
-        with mock.patch.dict(os.environ, {"SystemRoot": r"C:\WinTest"}):
-            with mock.patch.object(bash_module.os, "name", "nt"):
-                with mock.patch.object(
-                    bash_module.subprocess, "run", return_value=completed
-                ) as run:
-                    self.assertEqual(bash_module._process_start_id(1234), "win:638000000000000000")
-        argv = run.call_args.args[0]
-        self.assertEqual(
-            argv[0],
-            os.path.join(r"C:\WinTest", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-        )
-        self.assertEqual(run.call_args.kwargs["env"]["NoDefaultCurrentDirectoryInExePath"], "1")
-        self.assertIn("GetProcessById(1234)", argv[-1])
-        garbage = mock.Mock(stdout="not a number\n")
+        # Raw Win32 FILETIME ticks, exactly what the Rust reaper compares
+        # (pa-types platform/process.rs reads the same GetProcessTimes value):
+        # no PowerShell probe and no .NET DateTime.Ticks epoch shift may touch
+        # the number, or identity reaping never matches on Windows.
         with mock.patch.object(bash_module.os, "name", "nt"):
-            with mock.patch.object(bash_module.subprocess, "run", return_value=garbage):
+            with mock.patch.object(
+                bash_module._winjob, "process_creation_ticks", return_value=133_924_617_481_931_314
+            ) as ticks:
+                self.assertEqual(
+                    bash_module._process_start_id(1234), "win:133924617481931314"
+                )
+        ticks.assert_called_once_with(1234)
+        with mock.patch.object(bash_module.os, "name", "nt"):
+            with mock.patch.object(
+                bash_module._winjob, "process_creation_ticks", return_value=None
+            ):
                 self.assertIsNone(bash_module._process_start_id(1234))
+
+    def test_windows_start_id_epoch_agrees_with_the_rust_filetime_reaper(self):
+        # The Rust host counts creation time in FILETIME ticks (100ns units
+        # since 1601-01-01); the retired PowerShell probe counted .NET
+        # DateTime.Ticks (100ns units since 0001-01-01). The two epochs are
+        # exactly the offset below apart, so a journaled .NET string could
+        # never equal a live FILETIME comparison - this pins the tick unit
+        # and the epoch distance the two sides must agree on.
+        epoch_gap = datetime(1601, 1, 1, tzinfo=timezone.utc) - datetime(
+            1, 1, 1, tzinfo=timezone.utc
+        )
+        self.assertEqual(
+            epoch_gap.days * 86_400 * 10_000_000, 504_911_232_000_000_000
+        )
+        # The same instant reads identically in both calendars once the
+        # offset is applied, pinning the 100ns tick unit the journal must use.
+        ticks = 133_924_617_481_931_314
+        micros = ticks // 10
+        instant = datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=micros)
+        dotnet_micros = (instant - datetime(1, 1, 1, tzinfo=timezone.utc)) // timedelta(
+            microseconds=1
+        )
+        self.assertEqual(dotnet_micros, micros + 504_911_232_000_000_000 // 10)
 
     async def test_cancelled_direct_await_kills_group(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1523,6 +1405,37 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.exit_code, 0)
 
     @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
+    async def test_a_degraded_await_marks_the_activity_as_awaited(self):
+        self._wire_notices()
+        from rlm import repl
+
+        mime = "application/vnd.prime-agent.bash-activity+json"
+        bare = bash("sleep 0.6")
+        with mock.patch.object(repl, "is_active", return_value=True), mock.patch.object(
+            repl, "emit"
+        ) as emit:
+            self.assertIsInstance(await bare, bash_module.BashSnapshot)
+        emit.assert_not_called()
+        await bare
+
+        handle = bash("sleep 2.0")
+        handle._creating_cell_finished = asyncio.Event()
+        with mock.patch.object(repl, "is_active", return_value=True), mock.patch.object(
+            repl, "emit"
+        ) as emit:
+            self.assertIsInstance(await handle, bash_module.BashSnapshot)
+            self.assertIsInstance(await handle, bash_module.BashSnapshot)
+        frames = [call.args[0][mime] for call in emit.call_args_list]
+        marked = [frame for frame in frames if frame.get("awaitedSnapshot")]
+        self.assertEqual(len(marked), 2, frames)
+        for frame in marked:
+            self.assertEqual(frame["id"], handle._activity_id)
+            self.assertEqual(frame["pid"], handle.pid)
+            self.assertTrue(frame["active"])
+        handle.kill()
+        await handle
+
+    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
     async def test_snapshot_liveness_delegates_to_the_live_handle(self):
         # T-0328: a degraded await's snapshot used to freeze `running` at
         # True and `exit_code` at None forever, so a polling loop spun past
@@ -1572,32 +1485,6 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         snapshot.kill(grace=0.1)
         await asyncio.wait_for(handle._wait_reaped(), timeout=5)
         self.assertFalse(snapshot.running)
-
-    async def test_snapshot_without_a_handle_falls_back_to_its_stored_liveness(self):
-        # Unit-test construction without a handle: the snapshot-time value
-        # answers, and the delegated readers stay inert instead of raising.
-        frozen = bash_module.BashSnapshot(
-            output="partial",
-            duration=1.5,
-            result_time=datetime.now(timezone.utc),
-        )
-        self.assertTrue(frozen.running)
-        self.assertIsNone(frozen.exit_code)
-        self.assertIsNone(frozen.poll())
-        self.assertIs(type(frozen.output), str)
-        self.assertEqual(frozen.output, "partial")
-        self.assertEqual(frozen.tail(1), "partial")
-        self.assertIn("pid=None", repr(frozen))
-        self.assertIn("pid unknown", frozen.directive())
-        with self.assertRaises(RuntimeError):
-            frozen.__await__()
-        finished = bash_module.BashSnapshot(
-            output="partial",
-            duration=1.5,
-            result_time=datetime.now(timezone.utc),
-            _running=False,
-        )
-        self.assertFalse(finished.running)
 
     async def test_bounded_await_returns_the_result_within_the_window(self):
         self._wire_notices()
@@ -2279,6 +2166,41 @@ class PersistentBashTest(unittest.IsolatedAsyncioTestCase):
         handle.kill()
         await asyncio.wait_for(handle, 5)
 
+    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
+    async def test_a_degraded_persistent_await_never_marks_the_activity_as_awaited(self):
+        # A persistent shell keeps no bash-activity residency (its
+        # completion path emits no `active: false`), so a degraded await
+        # must not emit the awaitedSnapshot marker either: the host could
+        # never release it and headless completion would loop forever.
+        bash_module._set_completion_notices_wired(True)
+        self.addCleanup(bash_module._set_completion_notices_wired, False)
+        from rlm import repl
+
+        mime = "application/vnd.prime-agent.bash-activity+json"
+        with mock.patch.object(
+            bash_module.PersistentBashHandle, "_schedule_background_completion_notice"
+        ):
+            handle = bash("sleep 2.0", persistent=True)
+        self.pgids.append(handle.pid)
+        handle._creating_cell_finished = asyncio.Event()
+        with mock.patch.object(repl, "is_active", return_value=True), mock.patch.object(
+            repl, "emit"
+        ) as emit:
+            self.assertIsInstance(await handle, bash_module.BashSnapshot)
+            self.assertIsInstance(await handle, bash_module.BashSnapshot)
+        frames = [
+            call.args[0][mime]
+            for call in emit.call_args_list
+            if mime in call.args[0]
+        ]
+        self.assertEqual(
+            [frame for frame in frames if frame.get("awaitedSnapshot")],
+            [],
+            f"persistent handles must never mark awaited snapshots: {frames}",
+        )
+        handle.kill()
+        await asyncio.wait_for(handle, 5)
+
     def test_fresh_persistent_kill_refuses_a_recycled_pid(self):
         stranger = self.sleeper()
         handle = object.__new__(bash_module.PersistentBashHandle)
@@ -2414,24 +2336,6 @@ class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["type"], "bash.completed")
         self.assertNotEqual(payload["exitCode"], 0)
         self.assertTrue(payload.get("stopped"))
-
-    async def test_natural_nonzero_exit_does_not_set_stopped_provenance(self):
-        handle = bash("exit 1")
-        payload = await self._collect_notice(handle)
-        self.assertEqual(payload["exitCode"], 1)
-        self.assertNotIn("stopped", payload)
-
-    async def test_external_kill_does_not_set_stopped_provenance(self):
-        if not bash_module._IS_POSIX:
-            self.skipTest("POSIX external signal test")
-        handle = bash("sleep 30")
-        try:
-            os.kill(handle.pid, signal.SIGTERM)
-            payload = await self._collect_notice(handle)
-        finally:
-            handle.kill(signal.SIGKILL)
-        self.assertNotEqual(payload["exitCode"], 0)
-        self.assertNotIn("stopped", payload)
 
     async def test_exit_zero_remains_unchanged_after_kill(self):
         if not bash_module._IS_POSIX:

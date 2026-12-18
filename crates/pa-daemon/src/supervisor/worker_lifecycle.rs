@@ -149,7 +149,7 @@ impl Supervisor {
         // process). The command surfaces the same failure as any refused
         // create.
         if self.shutting_down.load(Ordering::SeqCst) {
-            return Err(anyhow!("Supervisor is shutting down"));
+            return Err(anyhow!(pa_types::daemon::SUPERVISOR_SHUTTING_DOWN_MESSAGE));
         }
         let config_object = config.as_ref().and_then(Value::as_object);
         let explicit_cwd = config_object
@@ -276,6 +276,10 @@ impl Supervisor {
             "rlmDepth",
             "rlmMaxDepth",
             "parentSessionPath",
+            // The `--no-session` tree's shared ephemeral board path: a
+            // dropped key respawns daemon children onto their own fresh
+            // board instead of the tree's shared one.
+            "boardPath",
             "models",
             // The scripted-parent verification seam: a dropped key leaves
             // spawned children scriptless.
@@ -291,6 +295,9 @@ impl Supervisor {
             "systemPrompt",
             "prependSystemPrompt",
             "appendSystemPrompt",
+            // The session's explicit delegation effort: a dropped key
+            // respawns the child without its prompt layer.
+            "subagentEffort",
             "skills",
             "promptTemplates",
             "autonomous",

@@ -17,9 +17,10 @@ use std::time::Instant;
 use serde_json::{json, Map, Value};
 
 use crate::kernel::rlm_runtime::{
-    find_rlm_model_matches, kwargs_from_payload, normalize_requested_rlm_subagent_model,
-    normalize_requested_rlm_subagent_session_name, normalize_requested_rlm_subagent_thinking_level,
-    RlmModelInfo, DEFAULT_RLM_MODEL_SEARCH_LIMIT, MAX_RLM_MODEL_SEARCH_LIMIT,
+    find_rlm_model_matches, kwargs_from_payload, normalize_requested_rlm_subagent_effort,
+    normalize_requested_rlm_subagent_model, normalize_requested_rlm_subagent_session_name,
+    normalize_requested_rlm_subagent_thinking_level, RlmModelInfo, DEFAULT_RLM_MODEL_SEARCH_LIMIT,
+    MAX_RLM_MODEL_SEARCH_LIMIT,
 };
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
 use crate::models::registry::ModelRegistry;
@@ -183,6 +184,9 @@ pub struct RlmSpawnRequest {
     pub model: Option<String>,
     /// Validated thinking level; the host checks model support.
     pub thinking: Option<String>,
+    /// Explicit delegation effort for the child; `None` inherits the
+    /// parent's effort stepped down one rung.
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
     /// The child kind the spawn selects: the default subagent or a
     /// dedicated child engine. One enum field, not a bool per kind.
     pub kind: RlmSpawnKind,
@@ -572,7 +576,10 @@ pub(crate) struct SemanticSpawnAnchor {
 
 /// Session-scoped RLM state the handlers share.
 pub struct RlmHostBridge {
-    registry: Arc<std::sync::RwLock<Arc<ModelRegistry>>>,
+    agent_dir: std::path::PathBuf,
+    /// A fixed registry for `rlm.find_models`; `None` builds a fresh
+    /// `agent_dir` registry per call.
+    model_registry: Option<Arc<ModelRegistry>>,
     pub notes: Arc<RlmProgressNotes>,
     /// Fires on every accepted note; `None` keeps the store the only surface.
     note_emit: Option<RlmProgressNoteEmit>,
@@ -587,27 +594,19 @@ impl RlmHostBridge {
     /// [`SupervisorChildSessions`]; session embeddings without one pass
     /// [`NoRlmChildren`] (built against the session's own persistence).
     pub fn new(
-        registry: Arc<ModelRegistry>,
+        agent_dir: &std::path::Path,
+        model_registry: Option<Arc<ModelRegistry>>,
         host: Arc<dyn RlmSubagentHost>,
         note_emit: Option<RlmProgressNoteEmit>,
     ) -> Self {
         Self {
-            registry: Arc::new(std::sync::RwLock::new(registry)),
+            agent_dir: agent_dir.to_path_buf(),
+            model_registry,
             notes: Arc::new(RlmProgressNotes::default()),
             note_emit,
             host,
             semantic_spawn: std::sync::OnceLock::new(),
         }
-    }
-
-    /// Replace the model registry `rlm.find_models` searches (called after
-    /// `/reload` or a catalog refresh so live sessions immediately see newly
-    /// published models without restarting).
-    pub fn replace_model_registry(&self, registry: Arc<ModelRegistry>) {
-        *self
-            .registry
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = registry;
     }
 }
 
@@ -626,11 +625,13 @@ pub fn register_rlm_host_handlers(handlers: &mut HostRequestHandlers, bridge: &A
 }
 
 fn register_find_models(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHostBridge>) {
-    let registry = Arc::clone(&bridge.registry);
+    let agent_dir = bridge.agent_dir.clone();
+    let model_registry = bridge.model_registry.clone();
     handlers.register(
         "rlm.find_models",
         host_handler(move |payload| {
-            let registry = Arc::clone(&registry);
+            let agent_dir = agent_dir.clone();
+            let model_registry = model_registry.clone();
             Box::pin(async move {
                 let data = &payload.data;
                 let Some(query) = data.get("query").and_then(Value::as_str) else {
@@ -647,12 +648,13 @@ fn register_find_models(handlers: &mut HostRequestHandlers, bridge: &Arc<RlmHost
                         "rlm.find_models limit must be an integer from 1 to {MAX_RLM_MODEL_SEARCH_LIMIT}"
                     );
                 };
-                let current_registry = Arc::clone(
-                    &*registry
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
-                );
-                let models: Vec<RlmModelInfo> = current_registry
+                let registry = model_registry.unwrap_or_else(|| {
+                    Arc::new(ModelRegistry::create(
+                        crate::auth::AuthStorage::create(&agent_dir),
+                        agent_dir.join("models.json"),
+                    ))
+                });
+                let models: Vec<RlmModelInfo> = registry
                     .get_rlm_searchable_models()
                     .into_iter()
                     .map(|model| RlmModelInfo {
@@ -765,6 +767,7 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
             "factory",
             "factoryContract",
             "kind",
+            "subagentEffort",
         ],
     )?;
     let kind = match optional_string_kwarg(&kwargs, "kind", OPERATION)? {
@@ -796,6 +799,9 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
     let thinking = optional_string_kwarg(&kwargs, "thinking", OPERATION)?;
     let thinking =
         normalize_requested_rlm_subagent_thinking_level(thinking, OPERATION)?.map(String::from);
+    let subagent_effort = optional_string_kwarg(&kwargs, "subagentEffort", OPERATION)?;
+    let subagent_effort = normalize_requested_rlm_subagent_effort(subagent_effort, OPERATION)?
+        .and_then(pa_types::ai::subagent_effort_from_str);
     let cwd = cwd_kwarg(&kwargs, OPERATION)?;
     let mut factory: Option<RlmFactoryTag> = match kwargs.get("factory") {
         None | Some(Value::Null) => None,
@@ -818,6 +824,7 @@ fn spawn_request_from_payload(prompt: &str, data: &Value) -> anyhow::Result<RlmS
         name,
         model,
         thinking,
+        subagent_effort,
         kind,
         cwd,
         spawned_by_request_id: None,
@@ -1296,6 +1303,7 @@ mod tests {
                 progress_note_emit: None,
                 inbox: None,
                 board_log_path: None,
+                board_post_hook: None,
             },
             None,
             None,
@@ -1401,64 +1409,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn find_models_sees_replaced_model_registry_without_restart() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let wiring = wired(dir.path(), None);
-
-        let before = call(
-            &wiring,
-            "rlm.find_models",
-            json!({ "type": "rlm.find_models", "query": "test-provider/glm-5.4" }),
-        )
-        .await
-        .unwrap();
-        assert!(
-            before["models"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|m| m["selector"] != "test-provider/glm-5.4"),
-            "glm-5.4 is absent before registry swap"
-        );
-
-        std::fs::write(
-            dir.path().join("models.json"),
-            serde_json::to_string(&json!({
-                "providers": {
-                    "test-provider": {
-                        "baseUrl": "https://example.invalid/v1",
-                        "apiKey": "TEST_KEY",
-                        "api": "openai-completions",
-                        "models": [
-                            { "id": "glm-5.4", "name": "GLM 5.4" },
-                        ],
-                    },
-                },
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        let mut auth = crate::auth::AuthStorage::in_memory_without_env(
-            &crate::auth::AuthStorageData::default(),
-            Arc::new(crate::auth::NoOAuth),
-        );
-        auth.set_runtime_api_key("test-provider", "sk-test".to_string());
-        let updated = Arc::new(ModelRegistry::create(auth, dir.path().join("models.json")));
-        wiring.rlm.replace_model_registry(updated);
-
-        let after = call(
-            &wiring,
-            "rlm.find_models",
-            json!({ "type": "rlm.find_models", "query": "test-provider/glm-5.4" }),
-        )
-        .await
-        .unwrap();
-        let models = after["models"].as_array().unwrap();
-        assert_eq!(models.len(), 1);
-        assert_eq!(models[0]["selector"], "test-provider/glm-5.4");
-    }
-
-    #[tokio::test]
     async fn progress_note_throttles_and_stores() {
         let dir = tempfile::TempDir::new().unwrap();
         let wiring = wired(dir.path(), None);
@@ -1531,6 +1481,7 @@ mod tests {
                 })),
                 inbox: None,
                 board_log_path: None,
+                board_post_hook: None,
             },
             None,
             None,
@@ -1577,6 +1528,7 @@ mod tests {
                 "prompt": "ship the lane",
                 "kwargs": {
                     "name": "worker", "model": "p/m", "thinking": "High", "cwd": "lanes/a",
+                    "subagentEffort": "Low",
                     "factory": { "runId": "r1", "specId": "sw", "stateId": "build" },
                     "factoryContract": { "outputs": [{ "name": "verdict", "type": "text" }], "records": {}, "inputs": {} },
                 }
@@ -1599,6 +1551,10 @@ mod tests {
         assert_eq!(requests[0].name.as_deref(), Some("worker"));
         assert_eq!(requests[0].model.as_deref(), Some("p/m"));
         assert_eq!(requests[0].thinking.as_deref(), Some("high"));
+        assert_eq!(
+            requests[0].subagent_effort,
+            Some(pa_types::ai::SubagentEffort::Low)
+        );
         assert_eq!(requests[0].kind, RlmSpawnKind::Subagent);
         assert_eq!(requests[0].cwd.as_deref(), Some("lanes/a"));
         assert_eq!(
@@ -1614,8 +1570,18 @@ mod tests {
         );
         drop(requests);
 
-        // The decision-child kind parses into the spawn request; unknown
-        // kinds refuse.
+        // An unknown effort is refused loudly, not silently dropped.
+        let error = call(
+            &wiring,
+            "rlm.run",
+            json!({ "prompt": "p", "kwargs": { "subagentEffort": "turbo" } }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "rlm.spawn subagentEffort must be one of: off, low, medium, high"
+        );
         let response = call(
             &wiring,
             "rlm.run",

@@ -96,6 +96,9 @@ pub struct ParentIdentity {
     pub session_id: Option<String>,
     pub session_file: Option<String>,
     pub thinking: Option<String>,
+    /// The parent session's resolved delegation effort; spawned children
+    /// inherit it stepped down one rung.
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
     /// Verification seam: create children with a scripted engine file.
     pub child_script: Option<String>,
     /// This session is a refinement child: it spawns no children (they
@@ -521,8 +524,8 @@ pub(crate) enum RefineChildOutcome {
     Failed(Option<String>),
 }
 
-/// The parent engine's refinement-child terminal hook: the child's active
-/// session id and how its run ended.
+/// The parent engine's refinement-child terminal hook: the child's stable
+/// `rlm_child_id` and how its run ended.
 pub(crate) type RefineTerminalHook = std::sync::Arc<dyn Fn(&str, RefineChildOutcome) + Send + Sync>;
 
 /// The parent worker's turn state as the detached child prompt tasks read it.
@@ -548,6 +551,8 @@ struct SupervisorChildSessionsInner {
     // Std mutex: the identity lock is only a data swap, never held across
     // an await, so sync engine paths can set it without a runtime `block_on`.
     identity: std::sync::Mutex<ParentIdentity>,
+    /// Shared ephemeral swarm board path inherited by children of `--no-session` trees.
+    board_path: std::sync::Mutex<Option<std::path::PathBuf>>,
     children: Arc<Mutex<Vec<Arc<Mutex<ChildRecord>>>>>,
     /// Monotonic worker-registration epoch: incremented whenever the parent
     /// worker (re-)registers with the supervisor so a restarted supervisor's
@@ -798,6 +803,7 @@ impl SupervisorChildSessions {
                 observation_requests: std::sync::atomic::AtomicU64::new(0),
                 parent_session_name: std::sync::Mutex::new(None),
                 identity: std::sync::Mutex::new(ParentIdentity::with_default_depth()),
+                board_path: std::sync::Mutex::new(None),
                 children,
                 outcome_epoch,
                 outcome_queue,
@@ -979,6 +985,16 @@ impl SupervisorChildSessions {
     /// Panics when the identity mutex is poisoned.
     pub fn set_identity(&self, identity: ParentIdentity) {
         *self.inner.identity.lock().expect("identity lock") = identity;
+    }
+
+    /// Set the tree-scoped ephemeral swarm board path inherited by spawned
+    /// descendants of a `--no-session` session.
+    pub fn set_board_path(&self, path: Option<std::path::PathBuf>) {
+        *self
+            .inner
+            .board_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
     }
 
     /// Replace the parent session's live name (the worker's summary — the
@@ -1213,12 +1229,29 @@ impl SupervisorChildSessions {
     /// Record that this child replied since its task was admitted; the
     /// settle watcher reads the flag before a no-reply notice.
     pub async fn mark_replied(&self, child_active_session_id: &str) {
+        self.mark_replied_with_session(child_active_session_id, None)
+            .await;
+    }
+
+    /// Record a child reply matched by `activeSessionId` or durable `sessionId`.
+    /// Only updates `replied_since_task`: `observe_live_state` remains the sole
+    /// writer of `record.active_session_id`.
+    pub async fn mark_replied_with_session(
+        &self,
+        child_active_session_id: &str,
+        child_session_id: Option<&str>,
+    ) {
+        let durable_id = child_session_id.filter(|id| !id.is_empty());
         let matched = {
             let children = self.inner.children.lock().await;
             let mut found = None;
             for record in children.iter() {
                 let mut guard = record.lock().await;
-                if guard.active_session_id == child_active_session_id {
+                let matches_active = !child_active_session_id.is_empty()
+                    && guard.active_session_id == child_active_session_id;
+                let matches_durable =
+                    durable_id.is_some_and(|sid| guard.session_id.as_deref() == Some(sid));
+                if matches_active || matches_durable {
                     guard.replied_since_task = true;
                     found = Some(Arc::clone(record));
                     break;
@@ -1574,6 +1607,34 @@ impl SupervisorChildSessions {
     }
 }
 
+/// Update `record.active_session_id` when a live worker summary (returned via
+/// `get_state` or the session roster after a worker replacement) reports a new
+/// active session ID for the same durable session.
+fn reconcile_child_active_session_id(record: &mut ChildRecord, summary: &Value) {
+    let Some(live_id) = summary
+        .get("activeSessionId")
+        .or_else(|| summary.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return;
+    };
+    if let (Some(expected_session_id), Some(observed_session_id)) = (
+        record.session_id.as_deref(),
+        summary
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty()),
+    ) {
+        if expected_session_id != observed_session_id {
+            return;
+        }
+    }
+    if record.active_session_id != live_id {
+        record.active_session_id = live_id.to_string();
+    }
+}
+
 impl SupervisorChildSessionsInner {
     /// Fire the settle hook off-thread (the settle sites run inside
     /// watcher tasks; the hook owns its own scheduling). The funnel marks
@@ -1682,19 +1743,29 @@ impl SupervisorChildSessionsInner {
     pub(super) async fn board_contributions(
         &self,
     ) -> Option<std::collections::HashMap<String, u64>> {
+        let explicit_board = self
+            .board_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let session_file = self
             .identity
             .lock()
             .expect("identity lock")
             .session_file
-            .clone()?;
+            .clone();
+        if explicit_board.is_none() && session_file.is_none() {
+            return None;
+        }
         tokio::task::spawn_blocking(move || {
-            pa_core::session_engine::swarm_board::swarm_board_path(Some(std::path::Path::new(
-                &session_file,
-            )))
-            .and_then(|board| {
-                pa_core::session_engine::swarm_board::board_contribution_counts(&board)
-            })
+            let board = explicit_board.or_else(|| {
+                session_file.as_deref().and_then(|file| {
+                    pa_core::session_engine::swarm_board::swarm_board_path(Some(
+                        std::path::Path::new(file),
+                    ))
+                })
+            })?;
+            pa_core::session_engine::swarm_board::board_contribution_counts(&board)
         })
         .await
         .ok()
@@ -1838,6 +1909,7 @@ impl SupervisorChildSessionsInner {
                 record.cost_usd = None;
             }
         }
+        reconcile_child_active_session_id(&mut record, summary);
         if let Some(note) = summary.get("progressNote").and_then(Value::as_str) {
             record.progress_note = Some(note.to_string());
         }
@@ -1974,3 +2046,6 @@ mod watch_tests;
 /// so the reservation's lifecycle is observable.
 #[cfg(test)]
 mod spawn_name_reservation_tests;
+
+#[cfg(test)]
+mod subagent_effort_tests;

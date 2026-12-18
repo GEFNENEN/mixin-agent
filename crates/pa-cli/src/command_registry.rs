@@ -418,6 +418,10 @@ const TOP_LEVEL_OPTION_GROUPS: &[OptionGroup] = &[
                 "--thinking <level>",
                 "Set reasoning: off, minimal, low, medium, high, xhigh, max",
             ),
+            (
+                "--subagent-effort <level>",
+                "Set subagent delegation: off, low, medium, high",
+            ),
         ],
     },
     OptionGroup {

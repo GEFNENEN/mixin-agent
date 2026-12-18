@@ -260,6 +260,7 @@ async fn run_agents_view_flow(
     let mut selected_row_identity: Option<String> = None;
     let mut selected_key: Option<pa_tui::agents_view::AgentsViewSelectionKey> = None;
     let mut status_message: Option<String> = notice;
+    let mut origin_active_session_id: Option<String> = None;
     let mut handoff = entry;
     loop {
         // The session runs chained by handoffs, each with the options it ran
@@ -281,6 +282,11 @@ async fn run_agents_view_flow(
                 }
                 return Ok(());
             }
+            origin_active_session_id = next_origin_active_session_id(
+                origin_active_session_id,
+                &ran_with.session,
+                &outcome,
+            );
             if let Some(scope) = outcome.agents_view_scope {
                 // Push a frame with the session as the return chat and clear the
                 // query — a filter typed to find the session would hide the subtree.
@@ -339,6 +345,7 @@ async fn run_agents_view_flow(
             theme_resolution,
             version: base.version.clone(),
             anchor_session_id: anchor.clone(),
+            origin_active_session_id: origin_active_session_id.clone(),
             scope: frames.last().map(|(scope, _)| scope.clone()),
             query: query.clone(),
             expanded_ancestors: expanded_ancestors.clone(),
@@ -417,6 +424,28 @@ async fn run_agents_view_flow(
         base.initial_message = None;
         session_options.initial_message = None;
         handoff = Some((session_options, outcome));
+    }
+}
+
+/// The chat that Escape in the picker returns to after a handoff: the run's
+/// live session. When an attach to the origin found it gone (stopped or
+/// deleted while the picker was open), Escape exits the picker instead of
+/// retrying the dead session; a transient failure keeps the origin.
+fn next_origin_active_session_id(
+    origin: Option<String>,
+    ran_with: &SessionSelection,
+    outcome: &pa_tui::interactive::InteractiveOutcome,
+) -> Option<String> {
+    if !outcome.active_session_id.is_empty() {
+        return Some(outcome.active_session_id.clone());
+    }
+    match ran_with {
+        SessionSelection::Attach(target)
+            if outcome.attach_target_gone && origin.as_deref() == Some(target.as_str()) =>
+        {
+            None
+        }
+        _ => origin,
     }
 }
 
@@ -518,6 +547,7 @@ fn build_tui_options(
             api_key: config.api_key.clone(),
             // The worker clamps `--thinking` to the model's levels.
             thinking: config.thinking,
+            subagent_effort: config.subagent_effort,
         },
         no_session: options.session.no_session,
         session,

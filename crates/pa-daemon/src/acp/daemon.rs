@@ -1234,6 +1234,29 @@ pub(crate) async fn stop_session_work(
         rest: Map::default(),
     })
     .await?;
+    // The scoped awaited-bash abort runs AFTER the idle wait: while the
+    // turn was still running, a cell could degrade another `await bash()`
+    // after the abort enumerated the marked handles, so the later abort
+    // and idle wait would miss (and never kill) the straggler. Idle, no
+    // cell can mark new handles, so the enumeration sees every one. A
+    // peer without the capability keeps the old stop (its barrier never
+    // waits for awaited bash handles).
+    if link.supports_server_capability("awaited_bash_abort") {
+        let _ = link
+            .request_ok(DaemonCommand::Abort {
+                id: None,
+                active_session_id: daemon_session_id.to_string(),
+                scope: Some("awaited_bash".to_string()),
+                rest: Map::default(),
+            })
+            .await;
+    }
+    // A parked auto-backgrounded cell outlives the queue clear, and the
+    // prompt settlement's headless barrier holds for it: the scoped abort
+    // stops the cell so the cancelled prompt's turn settles with the stop
+    // instead of wedging on the cell's natural end. A peer without the
+    // capability keeps the old stop (its barrier never waits for cells).
+    run_background_cell_abort(daemon_session_id.to_string(), link).await;
     cancel_outstanding_rlm_children(link, daemon_session_id).await
 }
 
@@ -2476,6 +2499,20 @@ async fn prompt_turn(
             settle_retry = settle_retry.saturating_add(1);
             continue;
         }
+        // The settled session's billed total, with every child's spend in.
+        if let Some(cost) = fetch_session_cost(link, &hosted_daemon_session_id).await {
+            let usage = state
+                .lock()
+                .await
+                .session
+                .as_ref()
+                .map(|current| current.mapping.settled_usage_update(cost));
+            if let Some(usage) = usage {
+                let _ = producer
+                    .publish(&usage, turn_id, PrimeAgentEventPhase::Event, None)
+                    .await;
+            }
+        }
         // TS `sealTerminal`: the terminal frame is the last update stamped
         // with this turn; later events resume turn 0.
         producer.finish_prompt(turn_id).await;
@@ -2681,6 +2718,24 @@ async fn fetch_semantic_edges_meta(
     let edge_set: pa_core::session_engine::semantic_edges::SemanticEdgeSet =
         serde_json::from_value(response.data?).ok()?;
     meta::semantic_edges_meta(&edge_set)
+}
+
+/// The session's billed cost from `get_session_stats`: children,
+/// compactions, and turns before a `session/load` included. `None` when the
+/// stats are unavailable.
+async fn fetch_session_cost(link: &Arc<DaemonLink>, active_session_id: &str) -> Option<f64> {
+    let response = link
+        .request(DaemonCommand::GetSessionStats {
+            id: None,
+            active_session_id: active_session_id.to_string(),
+            rest: Map::default(),
+        })
+        .await
+        .ok()?;
+    if !response.success {
+        return None;
+    }
+    response.data?.get("cost")?.as_f64()
 }
 
 /// TS `outstandingSubagentCount`: the roster's live statuses, verbatim.
@@ -3540,6 +3595,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_cost_reads_the_session_stats_cost() {
+        let (writer, mut commands) = mpsc::unbounded_channel::<String>();
+        let (_frames_tx, frames) = mpsc::unbounded_channel();
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let link = Arc::new(DaemonLink {
+            writer,
+            pending: Arc::clone(&pending),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            frames: Mutex::new(frames),
+            protocol_version: DAEMON_PROTOCOL_VERSION,
+            server_capabilities: Vec::new(),
+            next_request_id: std::sync::atomic::AtomicU64::new(0),
+            label: "acp",
+        });
+        let task = tokio::spawn({
+            let link = Arc::clone(&link);
+            async move { fetch_session_cost(&link, "daemon-1").await }
+        });
+        let sent = commands
+            .recv()
+            .await
+            .expect("get_session_stats command sent");
+        let envelope: DaemonCommandEnvelope = serde_json::from_str(&sent).unwrap();
+        assert!(
+            matches!(envelope.command, DaemonCommand::GetSessionStats { .. }),
+            "expected GetSessionStats: {sent}"
+        );
+        // A loaded session's billed total, child spend included: no
+        // message_end on this connection carried it. The context usage is
+        // unknown after a compaction, and the cost still reads.
+        let reply = pending.lock().unwrap().remove(&envelope.id).unwrap();
+        reply
+            .send(DaemonResponse {
+                id: Some(envelope.id.clone()),
+                command: "get_session_stats".to_string(),
+                success: true,
+                data: Some(json!({
+                    "cost": 4.5,
+                    "contextUsage": { "tokens": null, "contextWindow": 128_000, "percent": null },
+                })),
+                error: None,
+                error_info: None,
+            })
+            .unwrap();
+        assert_eq!(task.await.unwrap(), Some(4.5));
+    }
+
+    #[tokio::test]
     async fn cancel_during_semantic_edges_fetch_reports_cancelled_stop_reason() {
         let (sink, _drain) = mpsc::unbounded_channel();
         let mut hosted = hosted_session();
@@ -3612,6 +3715,14 @@ mod tests {
                     error: None,
                     error_info: None,
                 },
+                DaemonCommand::GetSessionStats { .. } => DaemonResponse {
+                    id: Some(envelope.id),
+                    command: "get_session_stats".to_string(),
+                    success: true,
+                    data: Some(json!({ "cost": 0.0 })),
+                    error: None,
+                    error_info: None,
+                },
                 DaemonCommand::GetSemanticEdges { .. } => {
                     // Simulate a `session/cancel` arriving while `get_semantic_edges` is pending.
                     let order = cancel_order(&json!({ "sessionId": "acp-1" }), &state).await;
@@ -3648,6 +3759,16 @@ mod tests {
         link: Arc<DaemonLink>,
         commands: mpsc::UnboundedReceiver<String>,
         _frames_tx: mpsc::UnboundedSender<ReadFrame>,
+    }
+
+    fn fake_link_with_capabilities(capabilities: &[&str]) -> FakeLink {
+        let mut fake = fake_link();
+        let link = Arc::get_mut(&mut fake.link).expect("the test owns the link");
+        link.server_capabilities = capabilities
+            .iter()
+            .map(|capability| (*capability).to_string())
+            .collect();
+        fake
     }
 
     fn fake_link() -> FakeLink {
@@ -3705,6 +3826,92 @@ mod tests {
             error: None,
             error_info: None,
         }
+    }
+
+    /// The armed stop sequence reaches a parked auto-backgrounded cell:
+    /// after the queue clear, the stop sends the scoped `background_cell`
+    /// abort — the cancelled prompt's settlement holds on the headless
+    /// barrier, which waits the cell out, so only the scoped abort
+    /// releases it with the stop instead of the cell's natural end.
+    #[tokio::test]
+    async fn the_stop_sequence_aborts_a_parked_background_cell() {
+        let mut fake = fake_link_with_capabilities(&["background_cell_abort"]);
+        let state = Arc::new(Mutex::new(state(Some(hosted_session()))));
+        let stop = CancelStop {
+            acp_session_id: "acp-1".to_string(),
+            daemon_session_id: "daemon-1".to_string(),
+            admission_id: Some("adm-1".to_string()),
+            done: tokio::sync::watch::channel(false).0,
+        };
+        let stop_run = tokio::spawn({
+            let link = Arc::clone(&fake.link);
+            let state = Arc::clone(&state);
+            async move { run_cancel_stop(stop, &link, &state).await }
+        });
+        let mut scoped_aborts = 0;
+        loop {
+            let command = fake
+                .expect(|command| match &command {
+                    DaemonCommand::AcquireSessionInputPause { .. } => Some(daemon_response(
+                        "acquire_session_input_pause",
+                        Some(json!({ "pauseId": "pause-1" })),
+                    )),
+                    DaemonCommand::Abort { scope, .. } => {
+                        assert_eq!(
+                            scope.as_deref(),
+                            Some("background_cell"),
+                            "the stop's abort is the scoped one: {command:?}"
+                        );
+                        Some(daemon_response(
+                            "abort",
+                            Some(json!({ "stoppedBackgroundCell": true })),
+                        ))
+                    }
+                    DaemonCommand::WaitForIdle { .. } => {
+                        Some(daemon_response("wait_for_idle", None))
+                    }
+                    DaemonCommand::GetRlmChildren { .. } => Some(daemon_response(
+                        "get_rlm_children",
+                        Some(json!({ "children": [] })),
+                    )),
+                    DaemonCommand::ReleaseSessionInputPause { .. } => {
+                        Some(daemon_response("release_session_input_pause", None))
+                    }
+                    DaemonCommand::AbortAndClearQueue { .. } => {
+                        Some(daemon_response("abort_and_clear_queue", None))
+                    }
+                    DaemonCommand::CancelPromptAdmission { .. } => {
+                        Some(daemon_response("cancel_prompt_admission", None))
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                })
+                .await;
+            match command {
+                DaemonCommand::Abort {
+                    active_session_id, ..
+                } => {
+                    assert_eq!(active_session_id, "daemon-1");
+                    scoped_aborts += 1;
+                }
+                DaemonCommand::GetRlmChildren { .. } => break,
+                _ => {}
+            }
+        }
+        let release = fake
+            .expect(|_| Some(daemon_response("release_session_input_pause", None)))
+            .await;
+        assert!(matches!(
+            release,
+            DaemonCommand::ReleaseSessionInputPause { .. }
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), stop_run)
+            .await
+            .expect("the stop settles")
+            .unwrap();
+        assert_eq!(
+            scoped_aborts, 1,
+            "the stop sends exactly one scoped background-cell abort"
+        );
     }
 
     #[tokio::test]
@@ -4075,6 +4282,14 @@ mod tests {
                 DaemonCommand::GetRlmChildren { active_session_id, .. } if active_session_id == "daemon-2"
             ));
         }
+
+        let cmd = fake
+            .expect(|_| Some(daemon_response("get_session_stats", None)))
+            .await;
+        assert!(matches!(
+            cmd,
+            DaemonCommand::GetSessionStats { active_session_id, .. } if active_session_id == "daemon-2"
+        ));
 
         let cmd = fake
             .expect(|_| Some(daemon_response("get_semantic_edges", None)))

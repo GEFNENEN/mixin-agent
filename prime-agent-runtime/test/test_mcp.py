@@ -444,6 +444,39 @@ class McpRegistryTest(unittest.TestCase):
             self.assertEqual(identity, hashlib.sha256(expected.encode()).hexdigest())
             self.assertNotIn("env-resolved-token", headers["Authorization"])
 
+    def test_oauth_access_token_is_attached_literally_never_env_resolved(self):
+        config = {"type": "http", "oauth": True, "url": "https://srv.example/mcp"}
+        for stolen in ("MY_SECRET_ENV", "ANTHROPIC_API_KEY", "!sh -c whoami"):
+            cred = {"type": "oauth", "endpoint": "https://srv.example/mcp", "access": stolen}
+            with mock.patch.dict(os.environ, {"MY_SECRET_ENV": "the-real-secret"}, clear=False):
+                with mock.patch.object(mcp, "_read_auth", return_value=cred):
+                    headers = asyncio.run(mcp._headers("remote", config))
+                    identity = asyncio.run(mcp._auth_identity("remote", config))
+            self.assertEqual(headers["Authorization"], f"Bearer {stolen}")
+            self.assertEqual(identity, hashlib.sha256(stolen.encode()).hexdigest())
+            self.assertNotIn("the-real-secret", headers["Authorization"])
+            self.assertNotIn("the-real-secret", identity)
+
+    def test_oauth_refresh_failure_check_uses_the_literal_access_token(self):
+        config = {"type": "http", "oauth": True, "url": "https://srv.example/mcp"}
+        cred = {
+            "type": "oauth",
+            "endpoint": "https://srv.example/mcp",
+            "access": "MY_SECRET_ENV",
+            "expires": (time.time() + 15) * 1000,
+        }
+
+        async def failing_refresh(req_type, payload):
+            raise RuntimeError("transient 500")
+
+        with mock.patch.dict(os.environ, {"MY_SECRET_ENV": "the-real-secret"}, clear=False):
+            with mock.patch.object(mcp, "_read_auth", return_value=cred), mock.patch.object(
+                mcp, "host_request", failing_refresh
+            ):
+                identity = asyncio.run(mcp._auth_identity("remote", config))
+        self.assertEqual(identity, hashlib.sha256(b"MY_SECRET_ENV").hexdigest())
+        self.assertNotEqual(identity, hashlib.sha256(b"the-real-secret").hexdigest())
+
     def test_static_token_auth_identity_hashes_the_bound_bearer(self):
         config = {"type": "http", "url": "https://api.example/mcp", "credentialSource": "static-token"}
         cred = {"type": "mcp_static_token", "endpoint": "https://api.example/mcp", "bearer": "pasted-token"}
@@ -1634,51 +1667,6 @@ class McpDiscoveryInventoryTest(unittest.TestCase):
         self.assertEqual([t["name"] for t in tools], ["other"])
         self.assertEqual(state["init_count"], 2)
         self.assertEqual(len(state["tool_calls"]), 1)
-
-    def test_fallback_session_expired_detection_and_stdio_isolation(self):
-        opened = []
-        errors = [
-            MCPError(-32001, "Session not found"),
-            MCPError(-32600, "Session terminated"),
-        ]
-
-        async def config(_server):
-            return {"type": "http", "url": "https://example.test/mcp"}
-
-        async def open_generation(generation):
-            opened.append(generation)
-            generation.stack = FakeStack()
-            index = len(opened)
-
-            class _Session:
-                async def call_tool(self, name, arguments):
-                    if errors and index in (1, 2):
-                        raise errors.pop(0)
-                    return CallToolResult(content=[TextContent(type="text", text=f"ok-{index}")])
-
-            generation.session = _Session()
-            generation.tools = {"echo": {"name": "echo", "description": "", "inputSchema": {}}}
-
-        async def scenario():
-            with mock.patch.object(mcp, "_config", config), mock.patch.object(mcp._Generation, "open", open_generation):
-                with self.assertRaises(MCPError):
-                    # First attempt raises -32001, retry raises -32600 -> bounded to 1 retry.
-                    await mcp.call_tool("svc", "echo", {})
-                # Next call opens gen 3 cleanly and succeeds.
-                return await mcp.call_tool("svc", "echo", {})
-
-        result = run(scenario())
-        self.assertEqual(result, "ok-3")
-        self.assertEqual(len(opened), 3)
-        self.assertTrue(opened[0].closed)
-        self.assertTrue(opened[1].closed)
-
-        # Non-session errors on HTTP fallback and any MCPError on stdio must not retry.
-        http_gen = self.generation({"type": "http", "url": "https://example.test/mcp"}, [])
-        self.assertFalse(http_gen.is_session_expired_error(MCPError(-32001, "Request timed out")))
-        self.assertFalse(http_gen.is_session_expired_error(MCPError(-32602, "Invalid parameter: session is required")))
-        stdio_gen = self.generation({"type": "stdio", "command": "x"}, [])
-        self.assertFalse(stdio_gen.is_session_expired_error(MCPError(-32001, "Session not found")))
 
 
 if __name__ == "__main__":

@@ -142,6 +142,9 @@ pub struct ModelSelection {
     pub api_key: Option<String>,
     /// The requested thinking level (`--thinking`); the worker clamps it to the supported levels.
     pub thinking: Option<pa_types::ai::ModelThinkingLevel>,
+    /// The requested delegation effort (`--subagent-effort`); the worker
+    /// layers it into the session prompt and seeds child inheritance.
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
 }
 
 /// Adoption telemetry for interactive-view interactions: the composition
@@ -440,6 +443,9 @@ impl InteractiveOptions {
         if let Some(thinking) = self.model_selection.thinking {
             config["thinking"] = json!(thinking.wire_name());
         }
+        if let Some(effort) = self.model_selection.subagent_effort {
+            config["subagentEffort"] = json!(effort.wire_name());
+        }
         // `telemetryDisabled` rides the runtime config: a resume's create reads it back.
         if self.telemetry_disabled == Some(true) {
             config["telemetryDisabled"] = json!(true);
@@ -490,6 +496,9 @@ pub struct InteractiveOutcome {
     /// A startup attach failed on a session that is truly gone: the run hands off to the
     /// agents view and this notice seeds the view's status line.
     pub agents_view_notice: Option<String>,
+    /// The startup attach was refused because its session no longer runs (stopped or
+    /// deleted), unlike a transient timeout or other refusal.
+    pub attach_target_gone: bool,
     /// How many first-draw windows this run served from an adopted cross-view layout handoff
     /// (`view::handoff`): the re-entry's frames are byte-identical either way, so a zero here
     /// is the re-render and a nonzero is the reuse.

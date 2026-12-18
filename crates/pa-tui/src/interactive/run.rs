@@ -509,6 +509,9 @@ async fn run_interactive_surface(
                                     && echoing
                                 {
                                     exit_guard.arm_for_exit();
+                                    if renderer.is_terminal() {
+                                        crate::program_resume::Target::Clear.report();
+                                    }
                                     renderer.finish(&mut view, false);
                                     return Ok(InteractiveOutcome {
                                         frames: Vec::new(),
@@ -646,6 +649,7 @@ async fn run_interactive_surface(
                         agents_view_notice: Some(format!(
                             "Session {selector} is no longer running — pick a session to continue."
                         )),
+                        attach_target_gone: true,
                         frames,
                         ..Default::default()
                     });
@@ -708,6 +712,9 @@ async fn run_interactive_surface(
     // open path does not block on a stats fetch.
     session.spawn_model_catalog_refresh();
     session.rebuild_view(&mut view, &crate::session_ui::RebuildKind::Rebind);
+    if renderer.is_terminal() {
+        session.report_program_resume();
+    }
     // The cross-view layout handoff's adopt (view::handoff): a re-entry whose attach cursor exactly
     // matches the previous run's held handoff holds its visible-window packs for the first draw;
     // any chat mutation retires it. A cursor-less re-attach never adopts.
@@ -792,6 +799,9 @@ async fn run_interactive_surface(
             // may block past it.
             exit_guard.arm_for_exit();
             session.detach_for_exit().await;
+            if renderer.is_terminal() {
+                crate::program_resume::Target::Clear.report();
+            }
             // The user quit at the onboarding screen: still hand the terminal back.
             renderer.finish(&mut view, false);
             return Ok(InteractiveOutcome {
@@ -809,6 +819,7 @@ async fn run_interactive_surface(
                 copies: Vec::new(),
                 opened_urls: Vec::new(),
                 agents_view_notice: None,
+                attach_target_gone: false,
                 handoff_seeds: 0,
             });
         }
@@ -1636,6 +1647,16 @@ async fn run_interactive_surface(
                             Ok(crate::session_ui::ReattachOutcome::AttachBudgetExceeded) => {
                                 session.connection_event(ConnectionEvent::RestoreRetry, &mut view);
                             }
+                            // A supervisor still in its stop pass refuses the attach: like a
+                            // failed connect, the daemon is not up yet, so the driver backs off
+                            // quietly until the next supervisor answers or the window ends.
+                            Err(error)
+                                if crate::daemon_client::is_supervisor_shutting_down_rejection(
+                                    &error,
+                                ) =>
+                            {
+                                session.connection_event(ConnectionEvent::ConnectFailed, &mut view);
+                            }
                             Err(error) => {
                                 if let ConnectionEffect::Exit { .. } = session.connection_event(
                                     ConnectionEvent::ReattachFailed(format!("{error:#}")),
@@ -1770,9 +1791,10 @@ async fn run_interactive_surface(
             }
         }
 
-        // OSC 7501 program status.
+        // OSC 7501 program status and OSC 7577 program resume.
         if renderer.is_terminal() {
             crate::program_status::report(session.program_status(&view));
+            session.report_program_resume();
         }
 
         // Spinner animation: the wall clock drives the phase, not the render rate — the frame gate
@@ -1943,6 +1965,10 @@ async fn run_interactive_surface(
     // Agents-back and `/resume` hand the pane to the agents view; the alternate screen stays in
     // place for it (TS `stop({ preserveAltScreen: true })`).
     let preserve_alt_screen = session.open_agents_view;
+    let intentional_exit = matches!(exit_reason, "ctrl_d" | "ctrl_c_twice" | "session_request");
+    if renderer.is_terminal() && !handing_off && intentional_exit {
+        crate::program_resume::Target::Clear.report();
+    }
     let outcome = InteractiveOutcome {
         active_session_id: session.active_session_id.clone(),
         session_id: session.session_id.clone(),
@@ -1965,6 +1991,7 @@ async fn run_interactive_surface(
         } else {
             None
         },
+        attach_target_gone: false,
         handoff_seeds: view.handoff_seeds,
     };
     // The agents-view handoff's background detach owns this connection now; every other exit

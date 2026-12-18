@@ -150,7 +150,8 @@ class RLMInboxMessage:
     completion, the run id for a factory milestone, the agent name for
     an agent message, the child's session name for a child lifecycle
     notice, or the job id for a heartbeat fire; `meta` carries the
-    notice's metadata (pid/command/exitCode/exitClass, the run's
+    notice's metadata (pid/command/exitCode/exitClass, with exitClass
+    `success`, `failure`, or `stopped` after an explicit kill; the run's
     fields, the message id, sender and family relationship, the child's
     status and ids, or the fired heartbeat's job fields).
     """
@@ -297,6 +298,7 @@ async def spawn(
     name: str,
     model: str | None = None,
     thinking: str | None = None,
+    subagent_effort: str | None = None,
     cwd: str | None = None,
     kind: str | None = None,
 ) -> RLMSpawnHandle:
@@ -306,12 +308,23 @@ async def spawn(
     ``model`` selects a child with an exact ``provider/model`` selector.
     ``thinking`` sets the child reasoning level (e.g. 'off', 'low', 'medium', 'high');
     defaults to the parent level; levels invalid for the resolved model fail the spawn.
+    ``subagent_effort`` ('off' | 'low' | 'medium' | 'high') sets the child's delegation
+    effort; when omitted the child inherits the parent's effort stepped down one rung
+    (high -> medium -> low -> off).
     ``cwd`` starts the child in that directory (relative to the session cwd); defaults
     to the session cwd.
     ``kind`` selects a dedicated child kind; ``"decision"`` spawns the Decision API
     child (the model comes from the ``decisionModel`` setting).
     """
-    return await _spawn(prompt, name=name, model=model, thinking=thinking, cwd=cwd, kind=kind)
+    return await _spawn(
+        prompt,
+        name=name,
+        model=model,
+        thinking=thinking,
+        subagent_effort=subagent_effort,
+        cwd=cwd,
+        kind=kind,
+    )
 
 
 async def _spawn(
@@ -320,6 +333,7 @@ async def _spawn(
     name: str,
     model: str | None = None,
     thinking: str | None = None,
+    subagent_effort: str | None = None,
     cwd: str | None = None,
     factory: dict[str, str] | None = None,
     factory_contract: dict[str, Any] | None = None,
@@ -336,6 +350,8 @@ async def _spawn(
         kwargs["model"] = model
     if thinking is not None:
         kwargs["thinking"] = thinking
+    if subagent_effort is not None:
+        kwargs["subagentEffort"] = subagent_effort
     if cwd is not None:
         kwargs["cwd"] = cwd
     if factory is not None:
@@ -356,6 +372,7 @@ _SPAWN_MANY_KWARGS = frozenset(
         "name",
         "model",
         "thinking",
+        "subagent_effort",
         "cwd",
         "kind",
     }
@@ -370,7 +387,7 @@ def _validate_spawn_spec(index: int, spec: Mapping[str, Any]) -> None:
     child's model, and anything needing the daemon surface from
     ``spawn`` itself.
     """
-    for kwarg in ("model", "thinking", "cwd", "kind"):
+    for kwarg in ("model", "thinking", "subagent_effort", "cwd", "kind"):
         value = spec.get(kwarg)
         if value is not None and not isinstance(value, str):
             raise TypeError(f"specs[{index}] {kwarg} must be a str")

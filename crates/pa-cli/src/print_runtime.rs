@@ -270,6 +270,9 @@ pub(crate) fn headless_daemon_create(
     if let Some(thinking) = config.thinking {
         create_config["thinking"] = serde_json::json!(thinking.wire_name());
     }
+    if let Some(effort) = config.subagent_effort {
+        create_config["subagentEffort"] = serde_json::json!(effort.wire_name());
+    }
     if let Some(system_prompt) = &config.system_prompt {
         create_config["systemPrompt"] = serde_json::json!(system_prompt);
     }
@@ -332,11 +335,29 @@ pub(crate) fn headless_daemon_create(
 }
 
 fn run_rpc_mode(options: &RunOptions) -> Result<i32, String> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    rt.block_on(rpc_mode_main(options))
+    // The RPC future chain is deep enough that a debug build overflows a
+    // Windows main thread's default 1 MiB stack (Unix defaults to 8 MiB)
+    // before the first response; drive the runtime on a thread with the
+    // Unix-sized stack instead.
+    let options = options.clone();
+    let worker = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?;
+            rt.block_on(rpc_mode_main(&options))
+        })
+        .map_err(|error| format!("could not start the rpc mode thread: {error}"))?;
+    worker.join().map_err(|panic| {
+        let reason = panic
+            .downcast_ref::<&str>()
+            .map(|message| (*message).to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string());
+        format!("the rpc mode thread panicked: {reason}")
+    })?
 }
 
 async fn rpc_mode_main(options: &RunOptions) -> Result<i32, String> {
@@ -427,10 +448,22 @@ fn rpc_engine_factory(options: &RunOptions) -> pa_daemon::rpc::session::RpcEngin
                     let lease = if *reuse_lease {
                         None
                     } else {
-                        Some(session_open_guard(
-                            options.daemon_socket.as_deref(),
-                            session_path,
-                        )?)
+                        // The guard dials the daemon socket through the
+                        // blocking transport and takes the session lease, so
+                        // it must run off the async worker: on Windows a
+                        // nested `Runtime::block_on` in the connect path
+                        // panics the RPC runtime (discussion #4594).
+                        let socket = options.daemon_socket.clone();
+                        let guarded_path = session_path.clone();
+                        Some(
+                            tokio::task::spawn_blocking(move || {
+                                session_open_guard(socket.as_deref(), &guarded_path)
+                            })
+                            .await
+                            .map_err(|error| {
+                                format!("the session open guard task failed: {error}")
+                            })??,
+                        )
                     };
                     let manager = open_session_file(session_path, &session_dir, &cwd, None)?;
                     // The replacement ADOPTS the opened session's own cwd: tools,
@@ -535,9 +568,9 @@ async fn print_mode_main(
     // `print` or `json`: the telemetry execution mode is the app mode (TS
     // main.ts `executionMode: appMode`).
     crate::telemetry_notice::print_if_due(&options.config);
-    let (session_manager, opened_lease) = select_session_manager_with_lease(options)?;
+    let (session_manager, opened_lease) = select_session_manager_with_lease(options).await?;
     *lease = opened_lease;
-    let session_manager = session_manager.unwrap_or_else(|| {
+    let mut session_manager = session_manager.unwrap_or_else(|| {
         pa_core::session::manager::SessionManager::in_memory(&options.config.cwd)
     });
     // The print root's inline-subagent node: the quiescence drive, the
@@ -545,6 +578,9 @@ async fn print_mode_main(
     // script (when scripted) rides the recipe down to every child.
     let faux = faux_script_env()?;
     let root_node = crate::print_rlm::root_node(options, &session_manager, faux.clone());
+    if let Some(board_path) = &root_node.board_path {
+        session_manager.set_ephemeral_board_path(board_path.clone());
+    }
     let headless = build_engine(
         options,
         faux.as_ref(),
@@ -582,6 +618,11 @@ async fn print_mode_main(
     // bare Drop kill would leak the detached process the model left
     // behind (the daemonless host sets no orphan journal for the reaper).
     engine.dispose_kernel().await;
+    // The `--no-session` root minted the tree's board path; its inline
+    // descendants are disposed above, so the board directory goes with it.
+    if let Some(board_path) = &root_node.board_path {
+        pa_core::session_engine::swarm_board::remove_ephemeral_board_dir(board_path);
+    }
     exit
 }
 
@@ -640,6 +681,9 @@ pub(crate) struct ChildEngineOverrides {
     pub node: std::sync::Arc<crate::print_rlm::InlineSessionNode>,
     pub lane: ChildLane,
     pub thinking: pa_types::ai::ModelThinkingLevel,
+    /// The child's delegation effort: the spawn override or the parent's
+    /// effort stepped down.
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
     pub semantic_parent_session_id: Option<String>,
     pub spawned_by_request_id: Option<String>,
     /// The spawn carried a factory run tag.
@@ -772,7 +816,7 @@ async fn build_headless_engine_parts(
     // back behind onboarding; `--list-models` never reaches this
     // assembly, matching the TS exit before its diagnostics report).
     crate::telemetry_notice::print_if_due(&options.config);
-    let (session_manager, opened_lease) = select_session_manager_with_lease(options)?;
+    let (session_manager, opened_lease) = select_session_manager_with_lease(options).await?;
     *lease = opened_lease;
     build_engine(
         options,
@@ -788,7 +832,7 @@ async fn build_headless_engine_parts(
 
 /// The session-manager selection every engine build shares, returning the opened session's runtime
 /// lease.
-fn select_session_manager_with_lease(
+async fn select_session_manager_with_lease(
     options: &RunOptions,
 ) -> Result<
     (
@@ -800,7 +844,14 @@ fn select_session_manager_with_lease(
     if options.session.no_session {
         return Ok((None, None));
     }
-    let (manager, lease) = build_session_manager_with_lease(options)?;
+    // Resume selection runs the synchronous open guard (a blocking daemon
+    // probe plus the lease acquisition); run it off the async worker so the
+    // blocking transport never nests inside the runtime (discussion #4594).
+    let options = options.clone();
+    let (manager, lease) =
+        tokio::task::spawn_blocking(move || build_session_manager_with_lease(&options))
+            .await
+            .map_err(|error| format!("the session selection task failed: {error}"))??;
     Ok((Some(manager), lease))
 }
 
@@ -860,8 +911,7 @@ pub(crate) async fn build_headless_engine_with(
     } else {
         // While an episode is armed the stream serves THIS target, so a concurrent
         // `set_model` picker write cannot redirect an in-flight routed turn.
-        let armed_target: std::sync::Arc<std::sync::Mutex<Option<ProviderTarget>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let armed_target: ProviderTargetSlot = std::sync::Arc::new(std::sync::RwLock::new(None));
         let stream_fn = route_authoritative_stream_fn(
             std::sync::Arc::clone(&provider_target),
             std::sync::Arc::clone(&armed_target),
@@ -982,7 +1032,7 @@ pub(crate) async fn build_headless_engine_with(
         on_late_sent_agent_message,
         kernel_ready_gate,
     } = headless_embedding_fields(embedding);
-    let (semantic_edges, thinking_level) = match embedding {
+    let (semantic_edges, thinking_level, subagent_effort) = match embedding {
         HeadlessEmbedding::Child(overrides) => (
             Some(
                 pa_core::session_engine::semantic_edges::SemanticEdgeIdentity {
@@ -997,6 +1047,7 @@ pub(crate) async fn build_headless_engine_with(
                 },
             ),
             Some(pa_core::session_engine::provider_adapter::map_thinking_level(overrides.thinking)),
+            overrides.subagent_effort,
         ),
         HeadlessEmbedding::Root { .. } | HeadlessEmbedding::Rpc { .. } => (
             Some(
@@ -1011,6 +1062,7 @@ pub(crate) async fn build_headless_engine_with(
                 },
             ),
             Some(resolve_thinking_level(config, &model)),
+            resolve_subagent_effort(config),
         ),
     };
     let engine = pa_core::session_engine::engine::create_session(
@@ -1018,6 +1070,7 @@ pub(crate) async fn build_headless_engine_with(
             cell_wake: None,
             on_background_cell: None,
             on_late_sent_agent_message,
+            board_post_hook: None,
             cron_store: cron_wiring,
             semantic_edges,
             telemetry,
@@ -1028,6 +1081,7 @@ pub(crate) async fn build_headless_engine_with(
             mcp_manager: Some(mcp_manager),
             model: Some(agent_model),
             thinking_level,
+            subagent_effort,
             stream_fn: Some(stream_fn),
             tools: builtin_tools(&config.cwd),
             custom_system_prompt: config.system_prompt.clone(),
@@ -1091,12 +1145,12 @@ pub(crate) async fn build_headless_engine_with(
 /// `set_model` picker write to the slot lands only when the settle clears it.
 fn route_authoritative_stream_fn(
     provider_target: ProviderTargetSlot,
-    armed_target: std::sync::Arc<std::sync::Mutex<Option<ProviderTarget>>>,
+    armed_target: ProviderTargetSlot,
 ) -> StreamFn {
     std::sync::Arc::new(
         move |_requested: AgentModel, context: LlmContext, options: StreamRequestOptions| {
             let armed = armed_target
-                .lock()
+                .read()
                 .expect("armed image target lock")
                 .clone();
             let used_armed = armed.is_some();
@@ -1114,26 +1168,12 @@ fn route_authoritative_stream_fn(
                 service_tier,
                 headers,
             } = target;
-            let on_image_downgrade = if used_armed {
-                let armed_slot = std::sync::Arc::clone(&armed_target);
-                let downgrade_provider = model.provider.clone();
-                let downgrade_model_id = model.id.clone();
-                Some(std::sync::Arc::new(move || {
-                    if let Ok(mut slot) = armed_slot.lock() {
-                        if let Some(current) = slot.as_mut() {
-                            if current.model.provider == downgrade_provider
-                                && current.model.id == downgrade_model_id
-                            {
-                                current.model.input.retain(|mode| {
-                                    !matches!(mode, pa_types::ai::ModelInput::Image)
-                                });
-                            }
-                        }
-                    }
-                }) as std::sync::Arc<dyn Fn() + Send + Sync>)
+            let served_slot = if used_armed {
+                &armed_target
             } else {
-                Some(image_downgrade_hook(&provider_target, &model))
+                &provider_target
             };
+            let on_image_downgrade = Some(image_downgrade_hook(served_slot, &model));
             Box::pin(async move {
                 stream_once_with_image_downgrade_hook(
                     &model,
@@ -1155,9 +1195,7 @@ fn headless_image_model_router(
     provider_target: &std::sync::Arc<
         std::sync::RwLock<Option<pa_core::session_engine::provider_adapter::ProviderTarget>>,
     >,
-    armed_target: std::sync::Arc<
-        std::sync::Mutex<Option<pa_core::session_engine::provider_adapter::ProviderTarget>>,
-    >,
+    armed_target: ProviderTargetSlot,
     cwd: std::path::PathBuf,
     agent_dir: std::path::PathBuf,
     session_model: pa_types::ai::Model,
@@ -1255,13 +1293,13 @@ fn headless_image_model_router(
                     model: resolved.model.clone(),
                     service_tier: resolved.service_tier,
                 };
-                *armed_to.lock().expect("armed-to lock") = Some(target.clone());
+                *armed_to.write().expect("armed-to lock") = Some(target.clone());
                 *provider_target.write().expect("provider target lock") = Some(target);
             } else {
                 // Restore the captured session target ONLY when the slot still holds the routed
                 // target the arm wrote.
                 let captured = armed_from.lock().expect("armed-from lock").take();
-                let routed = armed_to.lock().expect("armed-to lock").take();
+                let routed = armed_to.write().expect("armed-to lock").take();
                 let current = provider_target
                     .read()
                     .expect("provider target lock")
@@ -1440,6 +1478,17 @@ async fn select_model(
             Some(provider) => format!("No available models for provider \"{provider}\". Check models.json and provider authentication."),
             None => "No authenticated models available. Configure a provider or select a model explicitly.".to_string(),
         })
+}
+
+/// The session's delegation effort: the `--subagent-effort` flag, else the
+/// settings default. Unset stays unset — no prompt layer, no inheritance.
+pub(crate) fn resolve_subagent_effort(
+    config: &crate::mode::RuntimeConfig,
+) -> Option<pa_types::ai::SubagentEffort> {
+    let settings = pa_core::settings::SettingsManager::create(&config.cwd, &config.agent_dir);
+    config
+        .subagent_effort
+        .or_else(|| settings.get_default_subagent_effort())
 }
 
 /// Resolve the session thinking level: the CLI flag, then the settings
@@ -1901,9 +1950,11 @@ async fn run_prompts(
             .auto_retry()
             .run_turn(
                 engine,
-                prompt,
-                images,
-                pa_core::session_engine::PromptOptions::default(),
+                crate::print_auto_retry::TurnAdmission::Prompt {
+                    text: prompt,
+                    images,
+                    options: pa_core::session_engine::PromptOptions::default(),
+                },
                 boundary.retry_cancel(),
             )
             .await
@@ -2237,9 +2288,8 @@ mod tests {
         let session_model = fixture_model("session-model");
         let provider_target =
             std::sync::Arc::new(std::sync::RwLock::new(Some(target(session_model.clone()))));
-        let armed_target: std::sync::Arc<
-            std::sync::Mutex<Option<pa_core::session_engine::provider_adapter::ProviderTarget>>,
-        > = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let armed_target: super::ProviderTargetSlot =
+            std::sync::Arc::new(std::sync::RwLock::new(None));
         let router = super::headless_image_model_router(
             &provider_target,
             std::sync::Arc::clone(&armed_target),

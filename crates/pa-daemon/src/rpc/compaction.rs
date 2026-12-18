@@ -83,8 +83,11 @@ pub(crate) async fn auto_compact_if_due(state: &Arc<RpcState>, handle: &RpcEngin
                 ))
                 .await;
         }
-        Ok(CompactOutcome::Skipped(message)) => {
-            eprintln!("pa-daemon: RPC auto-compaction skipped: {message}");
+        Ok(CompactOutcome::Skipped(skip)) => {
+            eprintln!(
+                "pa-daemon: RPC auto-compaction skipped: {}",
+                skip.user_message()
+            );
             state
                 .session
                 .write_connection_output(compaction_frame_with_reason(

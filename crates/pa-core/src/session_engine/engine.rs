@@ -30,6 +30,9 @@ pub struct SessionEngineConfig {
     pub agent_dir: PathBuf,
     pub model: Option<Model>,
     pub thinking_level: Option<ThinkingLevel>,
+    /// Explicit delegation effort: the prompt layer and the spawn
+    /// inheritance seed. `None` keeps the session without the knob.
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
     pub stream_fn: Option<StreamFn>,
     pub tools: Vec<Arc<dyn pa_agent::types::AgentTool>>,
     pub custom_system_prompt: Option<String>,
@@ -133,6 +136,8 @@ pub struct SessionEngineConfig {
     /// request ids on the wire).
     pub semantic_edges: Option<super::semantic_edges::SemanticEdgeIdentity>,
     pub on_late_sent_agent_message: Option<crate::tools::ipython::LateSentAgentMessageHandler>,
+    /// Invoked after every successful local `rlm.board.post` to wake `@mentioned` resident children.
+    pub board_post_hook: Option<super::swarm_board::BoardPostHook>,
 }
 
 pub struct SessionEngine {
@@ -166,9 +171,6 @@ pub struct SessionEngine {
     /// The progress-note store the `rlm.progress.note` handler throttles
     /// into; the embedding mirrors the Arc for sync reads.
     pub rlm_progress_notes: std::sync::Arc<super::rlm_host::RlmProgressNotes>,
-    /// The session's RLM host bridge: embeddings mirror it to swap the
-    /// `rlm.find_models` registry in place on `/reload` and catalog refreshes.
-    pub rlm_bridge: std::sync::Arc<super::rlm_host::RlmHostBridge>,
     /// The session's kernel provisioner. The engine is the STRONG owner on
     /// purpose: the `ipython` tool on the agent and the compaction
     /// kernel-state probe on the session hold weak references, because the
@@ -203,6 +205,10 @@ struct SystemPromptInputs {
     /// their completion notice wakes the session.
     cell_wait_budget: bool,
     can_spawn: bool,
+    /// Explicit delegation effort (`subagentEffort`): the prompt layer that
+    /// states how readily this session spawns subagents. `None` adds no
+    /// layer at all.
+    subagent_effort: Option<pa_types::ai::SubagentEffort>,
     agent_dir: PathBuf,
 }
 
@@ -230,6 +236,7 @@ impl SystemPromptInputs {
                 daemonless: self.daemonless,
                 cell_wait_budget: self.cell_wait_budget,
                 can_spawn: self.can_spawn,
+                subagent_effort: self.subagent_effort,
             },
         );
         (system_prompt, model_prompts.errors)
@@ -336,6 +343,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             progress_note_emit: config.progress_note_emit.clone(),
             inbox: config.inbox.clone(),
             board_log_path: config.conversation_log_path.clone(),
+            board_post_hook: config.board_post_hook.clone(),
         },
         config.queued_goal_context_purge.clone(),
         config.cron_store.clone(),
@@ -638,6 +646,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         config.daemonless,
         config.refine_child,
     );
+    let spin_detector: crate::tools::busy_wait::BusyWaitSpinDetectorHandle = std::sync::Arc::new(
+        std::sync::Mutex::new(crate::tools::busy_wait::BusyWaitSpinDetector::new()),
+    );
     let mut tools = config.tools.clone();
     if !tools.iter().any(|tool| tool.name() == PYTHON_TOOL_NAME) {
         let definition = crate::tools::ipython::create_ipython_tool_definition(
@@ -645,6 +656,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             super::runtime_wiring::ipython_tool_options(
                 provisioner.clone(),
                 config.on_late_sent_agent_message.clone(),
+                Some(std::sync::Arc::clone(&spin_detector)),
             ),
         );
         tools.push(Arc::new(
@@ -720,6 +732,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         // budget arms only where a completion lane exists.
         cell_wait_budget: cell_timeout_ms.is_some_and(|ms| ms > 0),
         can_spawn: config.rlm_subagent_host.is_some(),
+        subagent_effort: config.subagent_effort,
         agent_dir: config.agent_dir.clone(),
     };
     let (system_prompt, model_prompt_errors) = system_prompt_inputs.build(&model_info);
@@ -912,10 +925,36 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         should_stop_before_turn: config.queued_steering_probe.clone(),
         steering_mode: config.steering_mode,
         follow_up_mode: config.follow_up_mode,
+        on_run_start: {
+            let spin_detector = std::sync::Arc::clone(&spin_detector);
+            Some(std::sync::Arc::new(move || {
+                spin_detector
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .reset();
+            }))
+        },
         ..Default::default()
     });
 
     let agent = Arc::new(agent);
+    {
+        let spin_detector = std::sync::Arc::clone(&spin_detector);
+        agent
+            .subscribe(move |event, _signal| {
+                let spin_detector = std::sync::Arc::clone(&spin_detector);
+                Box::pin(async move {
+                    if crate::tools::busy_wait::should_reset_spin_detector(&event) {
+                        spin_detector
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .reset();
+                    }
+                    Ok(())
+                })
+            })
+            .await;
+    }
     // The in-process bash-notice sinks bind their agent late: their
     // handlers registered before the agent existed.
     *bash_notice_agent
@@ -1125,7 +1164,6 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         usage_store: wiring.usage_store,
         factory_host,
         rlm_progress_notes: Arc::clone(&wiring.rlm.notes),
-        rlm_bridge: wiring.rlm,
         provisioner,
     })
 }
@@ -1188,6 +1226,13 @@ impl SessionEngine {
         self.kernel_provisioner_weak()
             .upgrade()
             .is_some_and(|provisioner| provisioner.pending_detached_completions() > 0)
+    }
+
+    #[must_use]
+    pub fn has_awaited_bash_snapshots(&self) -> bool {
+        self.kernel_provisioner_weak()
+            .upgrade()
+            .is_some_and(|provisioner| provisioner.pending_awaited_bash_snapshots() > 0)
     }
 
     /// Expand a `/skill:<name>` submission into its `<skill>` block for

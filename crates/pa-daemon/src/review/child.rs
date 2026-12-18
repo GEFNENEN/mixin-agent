@@ -174,6 +174,7 @@ impl ReviewChildRunner {
                 name: None,
                 model: request.model,
                 thinking: request.thinking,
+                subagent_effort: None,
                 kind: RlmSpawnKind::Review,
                 cwd: request.cwd,
                 spawned_by_request_id: None,

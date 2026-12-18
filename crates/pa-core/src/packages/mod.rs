@@ -72,28 +72,16 @@ pub fn exe_dir_of(exe: &std::path::Path) -> Option<PathBuf> {
     resolved.parent().map(std::path::Path::to_path_buf)
 }
 
-/// The shipped README file (`<package dir>/README.md`): the top-level
-/// documentation file carried in `RELEASE_ASSETS`. Falls back to the
-/// workspace `README.md` in source checkouts when `PI_PACKAGE_DIR` is unset
-/// and no `README.md` sits beside the executable.
+/// The shipped README file (`<package dir>/README.md`, carried in
+/// `RELEASE_ASSETS`), falling back to the workspace `README.md` for source
+/// checkouts.
 #[must_use]
 pub fn readme_path() -> PathBuf {
-    let explicit_package_dir = std::env::var("PI_PACKAGE_DIR").is_ok_and(|value| !value.is_empty());
-    resolve_readme_path(
-        &package_dir(),
-        (!explicit_package_dir).then(source_checkout_root).flatten(),
-    )
-}
-
-fn resolve_readme_path(
-    package_dir: &std::path::Path,
-    fallback_root: Option<&std::path::Path>,
-) -> PathBuf {
-    let packaged = package_dir.join("README.md");
+    let packaged = package_dir().join("README.md");
     if packaged.is_file() {
         return packaged;
     }
-    if let Some(root) = fallback_root {
+    if let Some(root) = source_checkout_root() {
         let source_checkout = root.join("README.md");
         if source_checkout.is_file() {
             return source_checkout;
@@ -171,7 +159,7 @@ pub(crate) fn temporary_dir(prefix: &str, suffix: Option<&str>) -> PathBuf {
 #[cfg(test)]
 pub(crate) mod test_support {
     /// Process-wide env reads and writes (HOME, `PI_OFFLINE`) serialize
-    /// through one lock across the packages test modules: parallel test
+    /// through one lock across pa-core's test modules: parallel test
     /// threads in the same binary otherwise race the process env.
     pub(crate) static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 }

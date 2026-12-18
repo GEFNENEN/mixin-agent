@@ -58,6 +58,7 @@ fn stalled_child(
             session_id: None,
             session_file: None,
             thinking: None,
+            subagent_effort: None,
             child_script: None,
             semantic_spawn: None,
             factory_child: false,

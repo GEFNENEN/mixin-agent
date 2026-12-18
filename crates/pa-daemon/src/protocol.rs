@@ -385,6 +385,7 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "abort_and_send_queued",
                 "background_cell_abort",
                 "kernel_restart",
+                "awaited_bash_abort",
                 "agent_roster",
                 "direct_peer_transport",
                 "opencode_go_accounts",

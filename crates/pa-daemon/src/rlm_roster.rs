@@ -267,6 +267,7 @@ mod tests {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             },
             info,
             metadata: RlmChildMetadata::default(),
@@ -291,6 +292,7 @@ mod tests {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             },
             info: plain_info,
             metadata: RlmChildMetadata::default(),
@@ -338,6 +340,7 @@ mod tests {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .unwrap();
         ledger
@@ -350,6 +353,7 @@ mod tests {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .unwrap();
         ledger
@@ -362,6 +366,7 @@ mod tests {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .unwrap();
         // A deleted child tombstones out of the walk.
@@ -438,6 +443,7 @@ mod tests {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .unwrap();
         let walked = walk_passive_rlm_children(

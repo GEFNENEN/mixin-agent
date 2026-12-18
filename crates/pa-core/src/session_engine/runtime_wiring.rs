@@ -25,11 +25,12 @@ use super::host_requests::SessionBinding;
 use super::rlm_host::{register_rlm_host_handlers, RlmHostBridge, RlmSubagentHost};
 use super::runtime::SessionRuntime;
 
-/// RLM inputs the session composition supplies: a shared model registry and the daemon
+/// RLM inputs the session composition supplies: a fixed model registry and the daemon
 /// child-session host; defaults derive from `agent_dir` or the no-children behavior.
 #[derive(Default)]
 pub struct RlmWiring {
-    /// Registry `rlm.find_models` searches. Defaults to the `agent_dir` catalog.
+    /// A fixed registry for `rlm.find_models`; `None` builds a fresh
+    /// `agent_dir` registry per call.
     pub model_registry: Option<Arc<crate::models::registry::ModelRegistry>>,
     /// Child-session machinery backing `rlm.spawn`/`rlm.create_session` and
     /// the roster/collect/delete surface.
@@ -46,6 +47,7 @@ pub struct RlmWiring {
     /// durable file): the tree-scoped `rlm.board.*` host requests resolve
     /// the shared board from this file when the manager names none.
     pub board_log_path: Option<std::path::PathBuf>,
+    pub board_post_hook: Option<super::swarm_board::BoardPostHook>,
 }
 
 /// The embedding's cron wiring for the kernel's `rlm_heartbeat.*` host
@@ -163,27 +165,27 @@ pub fn wire_session_runtime(
     // root of this session's tree, shared by every descendant session —
     // daemon workers and inline children alike. A pathless manager (the
     // daemon worker's) reads the board root off the wiring's log path.
+    let explicit_board_path = session.ephemeral_board_path().map(std::path::PathBuf::from);
     let board_session_file = rlm
         .board_log_path
         .clone()
         .or_else(|| session.get_session_file().map(std::path::PathBuf::from));
-    let board_path = board_session_file.as_deref().and_then(|file| {
-        // A freshly created child wires its kernel before its first
-        // flush: seed the walk with the manager's in-memory header (a
-        // fallback only — the file's own header stays authoritative) so
-        // the board resolves the tree's root, not a child-local board.
-        super::swarm_board::swarm_board_path_with_header(file, session.get_header().cloned())
-    });
     // The board's author identity resolves per request off the live
     // session state (the durable session file's name row first, the
     // manager's in-memory rows otherwise), so `rlm.rename` mid-session is
     // reflected on later board posts instead of the name captured at
     // wiring time.
     let board_session_id = session.get_session_id().to_string();
+    let board_path = super::swarm_board::resolve_board_path_with_fallback(
+        explicit_board_path,
+        board_session_file.as_deref(),
+        session.get_header().cloned(),
+        (!board_session_id.is_empty()).then_some(board_session_id.as_str()),
+    );
     let session = Arc::new(tokio::sync::Mutex::new(session));
     let mut handlers = HostRequestHandlers::default();
     runtime.register_host_handlers(session.clone(), &mut handlers);
-    super::swarm_board::register_board_host_handlers(
+    super::swarm_board::register_board_host_handlers_with_hook(
         board_path.as_deref(),
         &board_session_id,
         &super::swarm_board::live_board_author(
@@ -191,15 +193,9 @@ pub fn wire_session_runtime(
             board_session_file,
             board_session_id.clone(),
         ),
+        rlm.board_post_hook.as_ref(),
         &mut handlers,
     );
-    let model_registry = rlm.model_registry.unwrap_or_else(|| {
-        let auth = crate::auth::AuthStorage::create(agent_dir);
-        Arc::new(crate::models::registry::ModelRegistry::create(
-            auth,
-            agent_dir.join("models.json"),
-        ))
-    });
     let usage_store = rlm
         .usage_store
         .unwrap_or_else(|| Arc::new(super::usage_store::SessionUsageStore(session.clone())));
@@ -210,7 +206,8 @@ pub fn wire_session_runtime(
         .subagent_host
         .unwrap_or_else(|| Arc::new(super::rlm_host::NoRlmChildren::new(session.clone())));
     let rlm_bridge = Arc::new(RlmHostBridge::new(
-        model_registry,
+        agent_dir,
+        rlm.model_registry,
         subagent_host,
         rlm.progress_note_emit,
     ));
@@ -482,6 +479,10 @@ impl IpythonKernelProvisioner for KernelProvisioner {
         // per-call `timeout` to.
         self.cell_timeout_ms().filter(|ms| *ms > 0)
     }
+
+    fn has_background_work(&self) -> bool {
+        self.background_work_count() > 0
+    }
 }
 
 /// Adapts the kernel manager to the ipython tool's executor contract.
@@ -617,10 +618,12 @@ pub(crate) fn convert_execute_result(
 pub fn ipython_tool_options(
     provisioner: Arc<KernelProvisioner>,
     on_late_sent_agent_message: Option<crate::tools::ipython::LateSentAgentMessageHandler>,
+    spin_detector: Option<crate::tools::busy_wait::BusyWaitSpinDetectorHandle>,
 ) -> IpythonToolOptions {
     IpythonToolOptions {
         provisioner,
         on_late_sent_agent_message,
+        spin_detector,
     }
 }
 
@@ -841,6 +844,7 @@ mod tests {
                 },
             )),
             on_late_sent_agent_message: None,
+            spin_detector: None,
         };
         // The budget the user authorized reaches the model's own `timeout`
         // ceiling, and the schema advertises that same number, so an armed
@@ -851,8 +855,9 @@ mod tests {
         assert_eq!(
             definition.parameters["properties"]["timeout"]["description"],
             Value::String(
-                "Seconds before this cell is interrupted (default 60 unless the user configured \
-otherwise, max 700)."
+                "Seconds this call waits before auto-backgrounding a still-running cell (default 60 \
+unless the user configured otherwise, max 700). The cell keeps running and its completion notice \
+arrives in the inbox, or as a full session row when it carries rich output."
                     .to_string()
             )
         );
