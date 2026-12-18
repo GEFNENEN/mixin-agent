@@ -651,6 +651,18 @@ impl Supervisor {
                 );
                 (vec![response_line(&response)], false)
             }
+            DaemonCommand::GetProviderAuthState { .. } => {
+                let payload = self.provider_signin.auth_state();
+                let response = response_success(Some(&command_id), &type_name, Some(payload));
+                (vec![response_line(&response)], false)
+            }
+            DaemonCommand::LogoutProvider { provider, .. } => {
+                let response = match self.provider_signin.logout(provider) {
+                    Ok(()) => response_success(Some(&command_id), &type_name, Some(json!({}))),
+                    Err(error) => response_failure(Some(&command_id), &type_name, &error, None),
+                };
+                (vec![response_line(&response)], false)
+            }
             DaemonCommand::StartProviderSignin { provider, .. } => {
                 let response = match self.provider_signin.start(provider).await {
                     Ok(payload) => response_success(Some(&command_id), &type_name, Some(payload)),

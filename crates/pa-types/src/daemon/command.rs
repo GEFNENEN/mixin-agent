@@ -1235,6 +1235,23 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// Read stored/environment authentication metadata for `openai` and
+    /// `openai-codex` without returning tokens or refreshing credentials.
+    /// Read-only, control-plane.
+    GetProviderAuthState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Remove the matching stored OAuth credential for a provider. Control-plane.
+    LogoutProvider {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        provider: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     /// Start a daemon-owned subscription sign-in attempt for `openai`
     /// (`Sign in with ChatGPT`) or `openai-codex` (Codex Subscription).
     /// Control-plane, advertised by the `provider_signin` capability. Waits a

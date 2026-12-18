@@ -1,0 +1,1 @@
+- Added daemon provider authentication state and OAuth logout commands.

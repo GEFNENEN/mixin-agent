@@ -167,6 +167,7 @@ const READ_ONLY_DAEMON_COMMANDS: &[&str] = &[
     "heartbeat_get",
     "get_opencode_go_state",
     "get_provider_signin_status",
+    "get_provider_auth_state",
     "get_session_context",
     "get_session_tree",
     "get_user_messages_for_forking",

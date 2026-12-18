@@ -22,7 +22,7 @@ use pa_ai::oauth::{
 };
 use pa_core::auth::{
     load_or_create_chatgpt_host_id, saved_chatgpt_client_id, store_openai_chatgpt_credential,
-    store_openai_codex_credential,
+    store_openai_codex_credential, AuthCredential, AuthStorage,
 };
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
@@ -287,6 +287,68 @@ impl ProviderSigninManager {
                 #[cfg(test)]
                 terminal: tokio::sync::Notify::new(),
             }),
+        }
+    }
+
+    /// Read credential metadata for the supported provider sign-ins without
+    /// refreshing OAuth tokens or returning credential values.
+    pub(crate) fn auth_state(&self) -> Value {
+        let auth = AuthStorage::create(&self.inner.agent_dir);
+        let stored = auth.get_all();
+        let providers = ["openai", "openai-codex"].map(|provider| {
+            let (credential, source, expires_at, account_id) = match stored.credential(provider) {
+                Some(AuthCredential::Oauth {
+                    expires,
+                    account_id,
+                    ..
+                }) => (
+                    Some("oauth"),
+                    "stored",
+                    Some(expires),
+                    account_id.filter(|_| provider == "openai-codex"),
+                ),
+                Some(AuthCredential::ApiKey { .. }) => (Some("api_key"), "stored", None, None),
+                Some(AuthCredential::McpStaticToken { .. }) | None => {
+                    if pa_ai::env_api_keys::get_env_api_key(provider).is_some() {
+                        (Some("api_key"), "environment", None, None)
+                    } else {
+                        (None, "none", None, None)
+                    }
+                }
+            };
+            json!({
+                "provider": provider,
+                "credential": credential,
+                "source": source,
+                "expiresAt": expires_at,
+                "accountId": account_id,
+            })
+        });
+        json!({"providers": providers})
+    }
+
+    /// Remove only a stored OAuth credential for the named provider.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unsupported providers or when no stored OAuth
+    /// credential exists. API keys and environment credentials are preserved.
+    pub(crate) fn logout(&self, provider_id: &str) -> Result<(), String> {
+        let provider = SigninProvider::parse(provider_id)?;
+        let mut auth = AuthStorage::create(&self.inner.agent_dir);
+        if !matches!(
+            auth.get_all().credential(provider.id()),
+            Some(AuthCredential::Oauth { .. })
+        ) {
+            return Err(format!(
+                "No stored OAuth credential for provider {}",
+                provider.id()
+            ));
+        }
+        auth.logout(provider.id());
+        match auth.drain_errors().pop() {
+            Some(error) => Err(format!("Failed to log out {}: {error}", provider.id())),
+            None => Ok(()),
         }
     }
 

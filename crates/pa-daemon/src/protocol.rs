@@ -197,6 +197,8 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "get_provider_signin_status",
     "submit_provider_signin_code",
     "cancel_provider_signin",
+    "get_provider_auth_state",
+    "logout_provider",
 ];
 
 /// Parsed client command envelope.
@@ -1025,6 +1027,8 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::TailPersistentShell { .. }
         | DaemonCommand::KillPersistentShell { .. }
         | DaemonCommand::SetOpencodeGoAccount { .. }
+        | DaemonCommand::GetProviderAuthState { .. }
+        | DaemonCommand::LogoutProvider { .. }
         | DaemonCommand::StartProviderSignin { .. }
         | DaemonCommand::GetProviderSigninStatus { .. }
         | DaemonCommand::SubmitProviderSigninCode { .. }
@@ -1144,6 +1148,8 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::GetProviderSigninStatus { .. } => "get_provider_signin_status",
         DaemonCommand::SubmitProviderSigninCode { .. } => "submit_provider_signin_code",
         DaemonCommand::CancelProviderSignin { .. } => "cancel_provider_signin",
+        DaemonCommand::GetProviderAuthState { .. } => "get_provider_auth_state",
+        DaemonCommand::LogoutProvider { .. } => "logout_provider",
         DaemonCommand::SetModel { .. } => "set_model",
         DaemonCommand::CycleModel { .. } => "cycle_model",
         DaemonCommand::SetThinkingLevel { .. } => "set_thinking_level",
