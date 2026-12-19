@@ -198,6 +198,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "submit_provider_signin_code",
     "cancel_provider_signin",
     "get_provider_auth_state",
+    "get_provider_usage",
     "logout_provider",
 ];
 
@@ -391,6 +392,7 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "opencode_go_accounts",
                 "native_review_ledger",
                 "provider_signin",
+                "provider_usage",
             ]
             .iter()
             .map(std::string::ToString::to_string),
@@ -1029,6 +1031,7 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::KillPersistentShell { .. }
         | DaemonCommand::SetOpencodeGoAccount { .. }
         | DaemonCommand::GetProviderAuthState { .. }
+        | DaemonCommand::GetProviderUsage { .. }
         | DaemonCommand::LogoutProvider { .. }
         | DaemonCommand::StartProviderSignin { .. }
         | DaemonCommand::GetProviderSigninStatus { .. }
@@ -1150,6 +1153,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::SubmitProviderSigninCode { .. } => "submit_provider_signin_code",
         DaemonCommand::CancelProviderSignin { .. } => "cancel_provider_signin",
         DaemonCommand::GetProviderAuthState { .. } => "get_provider_auth_state",
+        DaemonCommand::GetProviderUsage { .. } => "get_provider_usage",
         DaemonCommand::LogoutProvider { .. } => "logout_provider",
         DaemonCommand::SetModel { .. } => "set_model",
         DaemonCommand::CycleModel { .. } => "cycle_model",
@@ -1305,6 +1309,33 @@ mod tests {
             }
         }
         assert!(default_server_capabilities().contains(&"factory_activity".to_string()));
+    }
+
+    #[test]
+    fn provider_usage_is_connection_scoped_read_only_and_capability_gated() {
+        let line = serde_json::json!({
+            "type": "command",
+            "id": "c1",
+            "protocol": current_protocol_info(),
+            "command": {
+                "type": "get_provider_usage",
+                "provider": "opencode-go",
+                "refresh": true,
+                "activeSessionId": "session-override",
+            },
+        })
+        .to_string();
+        let parsed = parse_daemon_command_line(&line).unwrap();
+        assert_eq!(command_active_session_id(&parsed.command), None);
+        assert_eq!(command_type_name(&parsed.command), "get_provider_usage");
+        assert!(KNOWN_COMMAND_TYPES.contains(&"get_provider_usage"));
+        assert!(!pa_types::daemon::is_session_plane_daemon_command(
+            "get_provider_usage"
+        ));
+        assert!(!pa_types::daemon::is_daemon_mutating_command(
+            "get_provider_usage"
+        ));
+        assert!(default_server_capabilities().contains(&"provider_usage".to_string()));
     }
 
     #[test]

@@ -168,6 +168,7 @@ const READ_ONLY_DAEMON_COMMANDS: &[&str] = &[
     "get_opencode_go_state",
     "get_provider_signin_status",
     "get_provider_auth_state",
+    "get_provider_usage",
     "get_session_context",
     "get_session_tree",
     "get_user_messages_for_forking",
@@ -290,6 +291,12 @@ mod tests {
         ] {
             assert!(is_daemon_mutating_command(mutating), "{mutating}");
         }
+    }
+
+    #[test]
+    fn provider_usage_is_control_plane_and_read_only() {
+        assert!(!is_session_plane_daemon_command("get_provider_usage"));
+        assert!(!is_daemon_mutating_command("get_provider_usage"));
     }
 
     #[test]

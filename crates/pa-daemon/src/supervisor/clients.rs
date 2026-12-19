@@ -132,6 +132,7 @@ fn participates_in_session_order(command: &DaemonCommand) -> bool {
         DaemonCommand::CancelPromptAdmission { .. }
             | DaemonCommand::ListSavedSessions { .. }
             | DaemonCommand::GetDirectWorkerTransport { .. }
+            | DaemonCommand::GetProviderUsage { .. }
             | DaemonCommand::CompleteOwnedSession { .. }
             | DaemonCommand::PromoteOwnedSession { .. }
             | DaemonCommand::RetryWorker { .. }
@@ -948,6 +949,20 @@ impl Supervisor {
                     key.as_deref(),
                     account_id.as_deref(),
                 );
+                (vec![response_line(&response)], false)
+            }
+            DaemonCommand::GetProviderUsage {
+                provider, refresh, ..
+            } => {
+                let response = crate::opencode_go::handle_get_provider_usage(
+                    &self.options.agent_dir,
+                    &self.provider_usage_cache,
+                    &command_id,
+                    &type_name,
+                    provider,
+                    *refresh,
+                )
+                .await;
                 (vec![response_line(&response)], false)
             }
             DaemonCommand::GetProviderAuthState { .. } => {
@@ -3044,6 +3059,11 @@ mod tests {
             "type": "factory_activity",
             "activeSessionId": "sess-1",
             "action": "overview",
+        }))));
+        assert!(!participates_in_session_order(&parse(json!({
+            "type": "get_provider_usage",
+            "provider": "opencode-go",
+            "activeSessionId": "sess-1",
         }))));
         assert!(participates_in_session_order(&parse(json!({
             "type": "attach",

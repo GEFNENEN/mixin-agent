@@ -1220,6 +1220,17 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// Read one provider's normalized usage from the active connection, ignoring session overrides.
+    /// Read-only control-plane; advertises `provider_usage`.
+    GetProviderUsage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        provider: String,
+        #[serde(default)]
+        refresh: bool,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     /// Mutate the global `OpenCode Go` account catalog: add, `importCurrent`,
     /// rename, remove, or setDefault. Control-plane.
     SetOpencodeGoAccount {
@@ -1760,6 +1771,13 @@ mod tests {
     fn worker_register_roundtrip() {
         rt::<DaemonCommand>(
             r#"{"type":"worker_register","activeSessionId":"abc123def456","sessionId":"s-uuid","socketPath":"/tmp/w.sock","workerInstanceId":"inst-1","token":"tok","pid":4242}"#,
+        );
+    }
+
+    #[test]
+    fn provider_usage_roundtrip_is_connection_scoped() {
+        rt::<DaemonCommand>(
+            r#"{"type":"get_provider_usage","provider":"opencode-go","refresh":true}"#,
         );
     }
 

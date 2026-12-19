@@ -1,15 +1,16 @@
 //! OpenCode Go account and quota command handlers.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
 use pa_core::auth::{AuthCredential, AuthStorage};
 use pa_core::opencode_go::accounts::OpenCodeGoAccountStore;
 use pa_core::opencode_go::quota::{
-    fetch_usage, iso8601_utc, usage_base, UsageStatus, UsageWindows,
+    fetch_usage, iso8601_utc, usage_base, QuotaError, UsageStatus, UsageWindows,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -19,6 +20,7 @@ use crate::worker::Worker;
 
 const PROVIDER: &str = "opencode-go";
 const CACHE_TTL_MS: u64 = 30_000;
+const PROVIDER_USAGE_ERROR_BACKOFF_MS: u64 = 30_000;
 /// The quota panel reads every catalog account once on open. Cap the fan-out
 /// so a batch cannot trade one slow upstream for an unbounded wall clock.
 const ALL_QUOTA_CONCURRENCY: usize = 8;
@@ -34,6 +36,26 @@ struct QuotaResult {
     fetched_at_ms: Option<u64>,
     stale: bool,
     error: Option<String>,
+}
+
+#[derive(Clone)]
+struct ProviderCachedQuota {
+    windows: UsageWindows,
+    fetched_at_ms: u64,
+    completed_at: Instant,
+}
+
+#[derive(Clone)]
+struct CachedQuotaFailure {
+    message: &'static str,
+    failed_at: Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct ProviderUsageCache {
+    successes: tokio::sync::Mutex<HashMap<String, ProviderCachedQuota>>,
+    failures: tokio::sync::Mutex<HashMap<String, CachedQuotaFailure>>,
+    flights: tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
 }
 
 static QUOTA_CACHE: OnceLock<Mutex<HashMap<String, CachedQuota>>> = OnceLock::new();
@@ -101,11 +123,7 @@ fn summary_data(store: &OpenCodeGoAccountStore, auth: &mut AuthStorage) -> Value
 
 async fn cached_quota(key: &str, refresh: bool) -> QuotaResult {
     let base = usage_base();
-    let mut hasher = Sha256::new();
-    hasher.update(base.as_bytes());
-    hasher.update([0]);
-    hasher.update(key.as_bytes());
-    let cache_key = format!("{:?}", hasher.finalize());
+    let cache_key = provider_usage_cache_key(&base, key);
     let now = now_ms();
     if !refresh {
         if let Ok(guard) = cache().lock() {
@@ -143,39 +161,168 @@ async fn cached_quota(key: &str, refresh: bool) -> QuotaResult {
             let previous = cache()
                 .lock()
                 .ok()
-                .and_then(|guard| guard.get(&cache_key).cloned());
-            match previous {
-                Some(previous) => QuotaResult {
-                    windows: Some(previous.windows),
-                    fetched_at_ms: Some(previous.fetched_at_ms),
-                    stale: true,
-                    error: Some(error.message().to_string()),
-                },
-                None => QuotaResult {
-                    windows: None,
-                    fetched_at_ms: None,
-                    stale: false,
-                    error: Some(error.message().to_string()),
-                },
-            }
+                .and_then(|guard| guard.get(&cache_key).cloned())
+                .map(|previous| (previous.windows, previous.fetched_at_ms));
+            quota_result_after_failure(previous, error.message())
         }
     }
 }
 
-async fn quota_data(account_id: Option<String>, key: Option<String>, refresh: bool) -> Value {
-    let Some(key) = key else {
-        return json!({
-            "accountId": Value::Null,
-            "status": "no-credential",
-            "rolling": Value::Null,
-            "weekly": Value::Null,
-            "monthly": Value::Null,
-            "fetchedAt": Value::Null,
-            "stale": false,
-            "error": Value::Null,
-        });
+fn provider_usage_cache_key(base: &str, key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(base.as_bytes());
+    hasher.update([0]);
+    hasher.update(key.as_bytes());
+    format!("{:?}", hasher.finalize())
+}
+
+fn quota_result_after_failure(
+    previous: Option<(UsageWindows, u64)>,
+    message: &'static str,
+) -> QuotaResult {
+    match previous {
+        Some((windows, fetched_at_ms)) => QuotaResult {
+            windows: Some(windows),
+            fetched_at_ms: Some(fetched_at_ms),
+            stale: true,
+            error: Some(message.to_string()),
+        },
+        None => QuotaResult {
+            windows: None,
+            fetched_at_ms: None,
+            stale: false,
+            error: Some(message.to_string()),
+        },
+    }
+}
+
+async fn provider_usage_cached_result(
+    cache: &ProviderUsageCache,
+    cache_key: &str,
+    refresh: bool,
+    request_started: Instant,
+) -> Option<QuotaResult> {
+    let active_failure = {
+        let failures = cache.failures.lock().await;
+        failures
+            .get(cache_key)
+            .filter(|failure| {
+                failure.failed_at.elapsed() < Duration::from_millis(PROVIDER_USAGE_ERROR_BACKOFF_MS)
+            })
+            .cloned()
     };
-    let result = cached_quota(&key, refresh).await;
+    // Explicit refresh bypasses successful snapshots, not an active error backoff.
+    if let Some(failure) = active_failure {
+        let previous = cache
+            .successes
+            .lock()
+            .await
+            .get(cache_key)
+            .map(|previous| (previous.windows.clone(), previous.fetched_at_ms));
+        return Some(quota_result_after_failure(previous, failure.message));
+    }
+
+    let cached = cache.successes.lock().await.get(cache_key).cloned()?;
+    let now = now_ms();
+    let reusable = if refresh {
+        cached.completed_at >= request_started
+    } else {
+        now.saturating_sub(cached.fetched_at_ms) < CACHE_TTL_MS
+    };
+    reusable.then(|| QuotaResult {
+        windows: Some(cached.windows),
+        fetched_at_ms: Some(cached.fetched_at_ms),
+        stale: false,
+        error: None,
+    })
+}
+
+async fn cached_provider_quota<F, Fut>(
+    cache: &ProviderUsageCache,
+    base: &str,
+    key: &str,
+    refresh: bool,
+    fetch: F,
+) -> QuotaResult
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<UsageWindows, QuotaError>>,
+{
+    let cache_key = provider_usage_cache_key(base, key);
+    let request_started = Instant::now();
+    if let Some(cached) =
+        provider_usage_cached_result(cache, &cache_key, refresh, request_started).await
+    {
+        return cached;
+    }
+
+    let flight = {
+        let mut flights = cache.flights.lock().await;
+        flights
+            .entry(cache_key.clone())
+            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _flight = flight.lock().await;
+    if let Some(cached) =
+        provider_usage_cached_result(cache, &cache_key, refresh, request_started).await
+    {
+        return cached;
+    }
+
+    match fetch().await {
+        Ok(windows) => {
+            let fetched_at_ms = now_ms();
+            let completed_at = Instant::now();
+            cache.successes.lock().await.insert(
+                cache_key.clone(),
+                ProviderCachedQuota {
+                    windows: windows.clone(),
+                    fetched_at_ms,
+                    completed_at,
+                },
+            );
+            cache.failures.lock().await.remove(&cache_key);
+            QuotaResult {
+                windows: Some(windows),
+                fetched_at_ms: Some(fetched_at_ms),
+                stale: false,
+                error: None,
+            }
+        }
+        Err(error) => {
+            let previous = cache
+                .successes
+                .lock()
+                .await
+                .get(&cache_key)
+                .map(|previous| (previous.windows.clone(), previous.fetched_at_ms));
+            cache.failures.lock().await.insert(
+                cache_key,
+                CachedQuotaFailure {
+                    message: error.message(),
+                    failed_at: Instant::now(),
+                },
+            );
+            quota_result_after_failure(previous, error.message())
+        }
+    }
+}
+
+fn no_credential_quota_data() -> Value {
+    json!({
+        "accountId": Value::Null,
+        "status": "no-credential",
+        "rolling": Value::Null,
+        "weekly": Value::Null,
+        "monthly": Value::Null,
+        "fetchedAt": Value::Null,
+        "stale": false,
+        "error": Value::Null,
+    })
+}
+
+fn quota_result_data(account_id: Option<&str>, result: QuotaResult) -> Value {
     let Some(windows) = result.windows else {
         return json!({
             "accountId": account_id,
@@ -206,6 +353,14 @@ async fn quota_data(account_id: Option<String>, key: Option<String>, refresh: bo
         "stale": result.stale,
         "error": result.error,
     })
+}
+
+async fn quota_data(account_id: Option<String>, key: Option<String>, refresh: bool) -> Value {
+    let Some(key) = key else {
+        return no_credential_quota_data();
+    };
+    let result = cached_quota(&key, refresh).await;
+    quota_result_data(account_id.as_deref(), result)
 }
 
 async fn build_state(worker: &Worker, refresh: bool, include_all_quotas: bool) -> Value {
@@ -278,6 +433,74 @@ async fn build_state(worker: &Worker, refresh: bool, include_all_quotas: bool) -
         }
     }
     data
+}
+
+async fn build_provider_usage_state_with<F, Fut>(
+    agent_dir: &Path,
+    cache: &ProviderUsageCache,
+    base: &str,
+    refresh: bool,
+    fetch: F,
+) -> Value
+where
+    F: FnOnce(String, String) -> Fut + Send,
+    Fut: Future<Output = Result<UsageWindows, QuotaError>> + Send,
+{
+    let store = OpenCodeGoAccountStore::open(agent_dir);
+    let mut auth = AuthStorage::create(agent_dir);
+    auth.reload();
+    let stored_key = stored_api_key(&auth);
+    let active_account_id = account_id_for_key(&store, stored_key.as_deref());
+    // This read reports subscription usage, not generic environment API-key usage.
+    let key = stored_key.clone();
+    let credential_source = if key.is_some() { "stored" } else { "none" };
+    let accounts = account_rows(&store, active_account_id.as_deref());
+    let quota = if let Some(key) = key {
+        let fetch_base = base.to_string();
+        let fetch_key = key.clone();
+        let result = cached_provider_quota(cache, base, &key, refresh, move || {
+            fetch(fetch_base, fetch_key)
+        })
+        .await;
+        quota_result_data(active_account_id.as_deref(), result)
+    } else {
+        no_credential_quota_data()
+    };
+    json!({
+        "provider": PROVIDER,
+        "credentialSource": credential_source,
+        "activeAccountId": active_account_id.clone(),
+        "sessionAccountId": Value::Null,
+        "sessionKeyUnlisted": false,
+        "effectiveAccountId": active_account_id,
+        "accounts": accounts,
+        "quota": quota,
+    })
+}
+
+pub(crate) async fn handle_get_provider_usage(
+    agent_dir: &Path,
+    cache: &ProviderUsageCache,
+    command_id: &str,
+    command_type: &str,
+    provider: &str,
+    refresh: bool,
+) -> DaemonResponse {
+    if provider != PROVIDER {
+        return response_failure(
+            Some(command_id),
+            command_type,
+            "Provider usage is not available",
+            None,
+        );
+    }
+    let base = usage_base();
+    let state =
+        build_provider_usage_state_with(agent_dir, cache, &base, refresh, |base, key| async move {
+            fetch_usage(&base, &key).await
+        })
+        .await;
+    response_success(Some(command_id), command_type, Some(state))
 }
 
 /// Handle the session-plane `get_opencode_go_state` command.
@@ -531,6 +754,239 @@ mod tests {
 
     fn data(response: &DaemonResponse) -> &Value {
         response.data.as_ref().expect("response data")
+    }
+
+    fn test_usage_windows() -> UsageWindows {
+        pa_core::opencode_go::quota::parse_usage_json(
+            br#"{"usage":{"rolling":{"status":"ok","percent":20,"resetsAt":"2026-12-18T21:00:00Z"},"weekly":{"status":"ok","percent":33.5,"resetsAt":"2026-12-19T21:00:00Z"},"monthly":{"status":"rate-limited","percent":90,"resetsAt":"2026-12-25T21:00:00Z"}}}"#,
+        )
+        .expect("valid quota fixture")
+    }
+
+    #[tokio::test]
+    async fn provider_usage_without_stored_key_does_not_fetch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let fetch_calls = std::sync::Arc::clone(&calls);
+        let state = build_provider_usage_state_with(
+            dir.path(),
+            &ProviderUsageCache::default(),
+            "https://usage.invalid",
+            /*refresh*/ true,
+            move |_base, _key| async move {
+                fetch_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(test_usage_windows())
+            },
+        )
+        .await;
+
+        assert_eq!(
+            state,
+            json!({
+                "provider": "opencode-go",
+                "credentialSource": "none",
+                "activeAccountId": Value::Null,
+                "sessionAccountId": Value::Null,
+                "sessionKeyUnlisted": false,
+                "effectiveAccountId": Value::Null,
+                "accounts": [],
+                "quota": {
+                    "accountId": Value::Null,
+                    "status": "no-credential",
+                    "rolling": Value::Null,
+                    "weekly": Value::Null,
+                    "monthly": Value::Null,
+                    "fetchedAt": Value::Null,
+                    "stale": false,
+                    "error": Value::Null,
+                },
+            })
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn provider_usage_reads_global_key_and_never_returns_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent_dir = dir.path();
+        write_auth(agent_dir, "sk-global-secret");
+        let imported = handle_set(
+            agent_dir,
+            "c1",
+            "set_opencode_go_account",
+            "importCurrent",
+            None,
+            None,
+            None,
+        );
+        assert!(imported.success, "{imported:?}");
+        let account_id = data(&imported)["activeAccountId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let observed_key = std::sync::Arc::new(Mutex::new(None));
+        let observed = std::sync::Arc::clone(&observed_key);
+        let state = build_provider_usage_state_with(
+            agent_dir,
+            &ProviderUsageCache::default(),
+            "https://usage.invalid",
+            /*refresh*/ true,
+            move |_base, key| {
+                let observed = std::sync::Arc::clone(&observed);
+                async move {
+                    *observed.lock().unwrap() = Some(key);
+                    Ok(test_usage_windows())
+                }
+            },
+        )
+        .await;
+
+        let mut state_without_fetch_time = state.clone();
+        state_without_fetch_time["quota"]
+            .as_object_mut()
+            .unwrap()
+            .remove("fetchedAt");
+        assert_eq!(
+            state_without_fetch_time,
+            json!({
+                "provider": "opencode-go",
+                "credentialSource": "stored",
+                "activeAccountId": account_id.clone(),
+                "sessionAccountId": Value::Null,
+                "sessionKeyUnlisted": false,
+                "effectiveAccountId": account_id.clone(),
+                "accounts": [{"id": account_id.clone(), "name": "Current key", "active": true}],
+                "quota": {
+                    "accountId": account_id,
+                    "status": "rate-limited",
+                    "rolling": {"status": "ok", "percent": 20.0, "resetsAt": "2026-12-18T21:00:00Z"},
+                    "weekly": {"status": "ok", "percent": 33.5, "resetsAt": "2026-12-19T21:00:00Z"},
+                    "monthly": {"status": "rate-limited", "percent": 90.0, "resetsAt": "2026-12-25T21:00:00Z"},
+                    "stale": false,
+                    "error": Value::Null,
+                },
+            })
+        );
+        assert!(state["quota"]["fetchedAt"].as_str().is_some());
+        assert_eq!(
+            *observed_key.lock().unwrap(),
+            Some("sk-global-secret".to_string())
+        );
+        assert!(!serde_json::to_string(&state)
+            .unwrap()
+            .contains("sk-global-secret"));
+    }
+
+    #[tokio::test]
+    async fn provider_usage_cache_coalesces_refreshes_and_backs_off_failures() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = std::sync::Arc::new(ProviderUsageCache::default());
+        let base = "https://usage.invalid";
+        let key = "sk-cache-secret";
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let first_calls = std::sync::Arc::clone(&calls);
+        let first_cache = std::sync::Arc::clone(&cache);
+        let (fetch_started_tx, fetch_started_rx) = tokio::sync::oneshot::channel();
+        let (release_fetch_tx, release_fetch_rx) = tokio::sync::oneshot::channel();
+        let first = tokio::spawn(async move {
+            cached_provider_quota(
+                &first_cache,
+                base,
+                key,
+                /*refresh*/ false,
+                move || async move {
+                    first_calls.fetch_add(1, Ordering::SeqCst);
+                    let _ = fetch_started_tx.send(());
+                    let _ = release_fetch_rx.await;
+                    Ok(test_usage_windows())
+                },
+            )
+            .await
+        });
+        fetch_started_rx.await.expect("first fetch started");
+        let second_calls = std::sync::Arc::clone(&calls);
+        let mut second = Box::pin(cached_provider_quota(
+            &cache,
+            base,
+            key,
+            /*refresh*/ false,
+            move || async move {
+                second_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(test_usage_windows())
+            },
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut second => panic!("coalesced request completed while the first fetch was held"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        release_fetch_tx.send(()).expect("release first fetch");
+        let first = first.await.expect("first request completes");
+        let second = second.await;
+        assert!(first.windows.is_some());
+        assert!(second.windows.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let cached_calls = std::sync::Arc::clone(&calls);
+        let cached = cached_provider_quota(
+            &cache,
+            base,
+            key,
+            /*refresh*/ false,
+            move || async move {
+                cached_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(test_usage_windows())
+            },
+        )
+        .await;
+        assert!(!cached.stale);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let refresh_calls = std::sync::Arc::clone(&calls);
+        let refreshed = cached_provider_quota(
+            &cache,
+            base,
+            key,
+            /*refresh*/ true,
+            move || async move {
+                refresh_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(test_usage_windows())
+            },
+        )
+        .await;
+        assert!(refreshed.windows.is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let failed = cached_provider_quota(&cache, base, key, /*refresh*/ true, || async {
+            Err(pa_core::opencode_go::quota::parse_usage_json(b"{}").unwrap_err())
+        })
+        .await;
+        assert!(failed.stale);
+        assert_eq!(
+            failed.error.as_deref(),
+            Some("OpenCode Go quota response was invalid")
+        );
+        assert!(!failed.error.as_deref().unwrap().contains(key));
+
+        let retry_calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let retry_calls_copy = std::sync::Arc::clone(&retry_calls);
+        let retry = cached_provider_quota(
+            &cache,
+            base,
+            key,
+            /*refresh*/ true,
+            move || async move {
+                retry_calls_copy.fetch_add(1, Ordering::SeqCst);
+                Err(pa_core::opencode_go::quota::parse_usage_json(b"{}").unwrap_err())
+            },
+        )
+        .await;
+        assert!(retry.stale);
+        assert_eq!(retry_calls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
