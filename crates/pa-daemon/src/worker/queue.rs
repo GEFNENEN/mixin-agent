@@ -91,6 +91,39 @@ pub(crate) enum TurnSettle {
     Failed(String),
 }
 
+/// The caller waiting on one queued item: `prompt_and_wait` waits for the turn's settle, an
+/// idle session's `prompt` ack for the run's `agent_start`.
+#[derive(Debug)]
+pub(crate) enum TurnWaiter {
+    Settled(oneshot::Sender<TurnSettle>),
+    Started(oneshot::Sender<()>),
+}
+
+impl TurnWaiter {
+    /// The item left its lane without a turn: a settle waiter gets the reason, a start waiter
+    /// answers its ack on the dropped sender.
+    pub(crate) fn withdraw(self, reason: &str) {
+        match self {
+            TurnWaiter::Settled(done) => {
+                let _ = done.send(TurnSettle::Withdrawn(reason.to_string()));
+            }
+            TurnWaiter::Started(_) => {}
+        }
+    }
+}
+
+/// Answer the queued prompts waiting on their run's start.
+pub(crate) fn release_start_waiters(core: &mut SessionCore) {
+    for item in core.steering.iter_mut().chain(core.follow_up.iter_mut()) {
+        if let Some(TurnWaiter::Started(started)) = item
+            .done
+            .take_if(|waiter| matches!(waiter, TurnWaiter::Started(_)))
+        {
+            let _ = started.send(());
+        }
+    }
+}
+
 impl TurnSettle {
     /// The wire-facing failure text of the settle (`None` when the
     /// settle is a success).
@@ -127,11 +160,16 @@ impl QueuePriority {
 /// Priority insertion: walk back only across a lower-priority suffix. Never
 /// re-sort a lane (moves and restored order can cross; equal priorities stay FIFO).
 pub(crate) fn enqueue_priority(lane: &mut VecDeque<QueuedItem>, item: QueuedItem) {
+    lane.insert(priority_index(lane, item.priority), item);
+}
+
+/// Where [`enqueue_priority`] inserts an item of `priority`.
+pub(crate) fn priority_index(lane: &VecDeque<QueuedItem>, priority: QueuePriority) -> usize {
     let mut index = lane.len();
-    while index > 0 && lane[index - 1].priority.rank() < item.priority.rank() {
+    while index > 0 && lane[index - 1].priority.rank() < priority.rank() {
         index -= 1;
     }
-    lane.insert(index, item);
+    index
 }
 
 #[derive(Debug)]
@@ -156,7 +194,7 @@ pub(crate) struct QueuedItem {
     /// Images attached to the prompt (wire `images`: base64 plus mime
     /// type).
     pub(crate) images: Vec<pa_agent::types::ImageContent>,
-    pub(crate) done: Option<oneshot::Sender<TurnSettle>>,
+    pub(crate) done: Option<TurnWaiter>,
     /// The item shows in the queue projection and projects the active-action
     /// phases; injected continuations and a direct prompt admission stay invisible.
     pub(crate) queue_visible: bool,
@@ -853,14 +891,13 @@ pub(crate) fn admit_inbox_notice_locked_with_route(
         let wakes_cell = batch_wakes_a_cell(&arrivals);
         let covers_cell_done = batch_covers_cell_done(&arrivals);
         let covers_bash_done = batch_covers_bash_done(&arrivals);
-        let (count, _, _) = inbox.count();
         let delivers_agent_message = batch_delivers_agent_message(
             &arrivals,
             replaced_delivers,
             inbox,
             &core_guard.inbox_shown_unaccepted,
         );
-        let (preview, text) = notice_text_for_route(&arrivals, count, batch_allow_inline);
+        let (preview, text) = notice_text_for_route(&arrivals, inbox.len(), batch_allow_inline);
         // A follow-up arrival never demotes a queued steering notice: the
         // batch keeps the most urgent lane it has already ridden.
         let queued_steering = core_guard
@@ -941,15 +978,14 @@ pub(crate) fn refresh_inbox_wake_rows_locked(
     arrivals: &pa_core::session_engine::inbox::InboxArrivals,
     inbox: &std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>,
 ) -> bool {
-    let waiting = inbox.waiting_ids();
     let mut batch = arrivals.lock().unwrap();
     // An arrived-empty batch is UNKNOWN (a recovered row after a restart
     // arrives without its batch); a batch emptied by the retain below was
     // live and its covered messages are gone — older unread mail keeps
     // its reminder only.
     let recovered = batch.is_empty();
-    batch.retain(|message| waiting.contains(&message.id));
-    let (count, _, _) = inbox.count();
+    batch.retain(|message| inbox.is_waiting(&message.id));
+    let count = inbox.len();
     if recovered && count > 0 {
         batch.extend(inbox.waiting_messages());
     }
@@ -1142,7 +1178,7 @@ pub(crate) fn consume_shown_inbox_items_locked(
     if shown.is_empty() {
         return;
     }
-    inbox.withdraw_ids(&shown);
+    inbox.remove_where(|message| shown.contains(&message.id));
     refresh_inbox_wake_rows_locked(core_guard, arrivals, inbox);
 }
 
@@ -1183,7 +1219,7 @@ pub(crate) fn admit_inbox_reminder(
     // The count re-samples under the core lock: a concurrent drain and
     // its wake-row refresh may have emptied the store since the cycle
     // sampled it, and a reminder for nothing must not queue.
-    let (count, _, _) = inbox.count();
+    let count = inbox.len();
     // The test-only scheduler gate INSIDE the critical section, after
     // the count: a probe pauses the reminder thread here — its count
     // snapshotted, the core lock held — across a concurrent drain, to
@@ -1383,9 +1419,9 @@ pub(crate) fn withdraw_bash_completion_notice(
     // never strands a surviving unread message's wake.
     let mut inbox_rows_changed = false;
     if let Some((inbox, arrivals)) = inbox {
-        if inbox
-            .withdraw_bash_completion(notice.pid, &notice.command)
-            .is_some()
+        if !inbox
+            .remove_where(|message| message.is_bash_completion(notice.pid, &notice.command))
+            .is_empty()
         {
             inbox_rows_changed = refresh_inbox_wake_rows_locked(&mut core_guard, arrivals, inbox);
         }
