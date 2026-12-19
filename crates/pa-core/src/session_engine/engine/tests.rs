@@ -1383,6 +1383,7 @@ async fn forked_sessions_keep_system_prompt_prefix_identical_and_surface_active_
                 stream_fn: Some(stream),
                 tools: vec![bridge_tool(echo_definition())],
                 custom_system_prompt: None,
+                prepend_system_prompt: vec![],
                 prompt_guidelines: vec![],
                 session_manager: Some(session_manager),
                 extra_host_handlers: None,
