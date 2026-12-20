@@ -256,9 +256,7 @@ impl ReviewChildRunner {
         let error = result.error.clone();
         let status = match result.status {
             "cancelled" => ReviewChildStatus::Cancelled,
-            "error" => ReviewChildStatus::Failed,
             "done" if !final_texts.is_empty() => ReviewChildStatus::Completed,
-            "done" => ReviewChildStatus::Failed,
             _ => ReviewChildStatus::Failed,
         };
         let error = match status {
@@ -277,6 +275,11 @@ impl ReviewChildRunner {
     /// Send one explicit `<format_repair>` message to the same reviewer child
     /// and wait for that attempt to settle. The attempt's own snapshot is
     /// frozen on the child record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the repair attempt cannot be launched or its
+    /// outcome cannot be recorded.
     pub async fn repair(
         &self,
         child_id: &str,

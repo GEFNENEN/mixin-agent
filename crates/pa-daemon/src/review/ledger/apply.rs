@@ -107,17 +107,20 @@ fn finding_index(ledger: &ReviewLedger, finding_id: &str) -> Result<usize, Strin
         .ok_or_else(|| format!("finding {finding_id} was not found in the current ledger"))
 }
 
+// Mirrors `LedgerOperation::Create` field for field; grouping them would only
+// wrap the same values in a one-use struct.
+#[allow(clippy::too_many_arguments)]
 fn apply_create(
     ledger: &mut ReviewLedger,
     context: &mut ApplyContext<'_>,
-    path: String,
+    path: &str,
     severity: ReviewSeverity,
-    summary: String,
-    details: String,
+    summary: &str,
+    details: &str,
     evidence: Vec<ReviewEvidence>,
     last_seen_turn_id: Option<String>,
 ) -> Result<(), String> {
-    let path = normalize_ledger_path(&path);
+    let path = normalize_ledger_path(path);
     if path.is_empty() {
         return Err("create requires a non-empty path".to_string());
     }
@@ -186,10 +189,10 @@ fn apply_operation(
         } => apply_create(
             ledger,
             context,
-            path,
+            &path,
             severity,
-            summary,
-            details,
+            &summary,
+            &details,
             evidence,
             last_seen_turn_id,
         ),
@@ -250,8 +253,7 @@ pub fn apply_proposal(
         applied: 0,
     };
     for operation in &proposal.operations {
-        apply_operation(&mut next, &mut context, operation.clone())
-            .map_err(|error| error.to_string())?;
+        apply_operation(&mut next, &mut context, operation.clone())?;
     }
     if context.applied == 0 {
         return Ok((

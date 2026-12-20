@@ -1,4 +1,4 @@
-//! Durable OpenCode Go account catalog.
+//! Durable `OpenCode Go` account catalog.
 //!
 //! `auth.json` stays the request credential. This file is the directory of
 //! selectable keys at `<agent-dir>/opencode-go-accounts.json`. Every mutation
@@ -21,7 +21,7 @@ pub const MAX_NAME_CHARS: usize = 64;
 pub const MAX_KEY_BYTES: usize = 8 * 1024;
 const LOCK_STALE: Duration = Duration::from_secs(10);
 
-/// One selectable OpenCode Go key.
+/// One selectable `OpenCode Go` key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenCodeGoAccount {
@@ -151,6 +151,7 @@ impl OpenCodeGoAccountStore {
     }
 
     /// In-memory store (tests and embedded hosts).
+    #[must_use]
     pub fn in_memory() -> Self {
         Self {
             path: PathBuf::new(),

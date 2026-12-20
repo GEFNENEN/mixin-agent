@@ -541,8 +541,7 @@ impl SupervisorChildSessionsInner {
         }
         // Give the worker a bound to flush the aborted turn's final rows before
         // the cancellation race snapshot reads the durable file.
-        let _ = self
-            .wait_for_child(active_session_id, Duration::from_millis(2_000))
+        self.wait_for_child(active_session_id, Duration::from_millis(2_000))
             .await;
         tokio::time::sleep(Duration::from_millis(WATCH_SETTLE_GRACE_MS)).await;
     }
@@ -566,10 +565,11 @@ impl SupervisorChildSessionsInner {
         }
     }
 
-    async fn repair_prompt_landed(session_file: &Option<String>, boundary_lines: usize) -> bool {
-        let Some(path) = session_file.clone().filter(|path| !path.is_empty()) else {
+    async fn repair_prompt_landed(session_file: Option<&str>, boundary_lines: usize) -> bool {
+        let Some(path) = session_file.filter(|path| !path.is_empty()) else {
             return false;
         };
+        let path = path.to_string();
         tokio::task::spawn_blocking(move || {
             session_file_has_marker_after(&path, boundary_lines, "<format_repair>")
         })
@@ -642,7 +642,7 @@ impl SupervisorChildSessionsInner {
                 () = wait => {}
             }
             match self.child_busy(record).await {
-                Ok(true) => continue,
+                Ok(true) => {}
                 Ok(false) => {
                     tokio::select! {
                         biased;
@@ -657,7 +657,7 @@ impl SupervisorChildSessionsInner {
                     }
                     match self.child_busy(record).await {
                         Ok(false) | Err(_) => break,
-                        Ok(true) => continue,
+                        Ok(true) => {}
                     }
                 }
                 Err(_) => break,
@@ -713,14 +713,66 @@ impl SupervisorChildSessionsInner {
                 }
                 () = wait => {}
             }
-            match self.child_state(&active_session_id, false).await {
-                Ok(state) => {
-                    if child_busy_flags(&state) {
-                        seen_busy = true;
-                        prestart_polls = 0;
-                        unreachable_polls = 0;
-                        continue;
+            let Ok(state) = self.child_state(&active_session_id, false).await else {
+                let landed =
+                    Self::repair_prompt_landed(session_file.as_deref(), boundary_lines).await;
+                if landed {
+                    break;
+                }
+                unreachable_polls += 1;
+                if unreachable_polls > WATCH_MAX_UNREACHABLE_POLLS {
+                    anyhow::bail!("reviewer child became unreachable during format repair");
+                }
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        return Ok(self
+                            .cancelled_review_repair_run(
+                                record,
+                                &active_session_id,
+                                session_file.clone(),
+                                boundary_lines,
+                            )
+                            .await);
                     }
+                    () = tokio::time::sleep(Duration::from_millis(WATCH_POLL_INTERVAL_MS)) => {}
+                }
+                continue;
+            };
+            if child_busy_flags(&state) {
+                seen_busy = true;
+                prestart_polls = 0;
+                unreachable_polls = 0;
+                continue;
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Ok(self
+                        .cancelled_review_repair_run(
+                            record,
+                            &active_session_id,
+                            session_file.clone(),
+                            boundary_lines,
+                        )
+                        .await);
+                }
+                () = tokio::time::sleep(Duration::from_millis(WATCH_SETTLE_GRACE_MS)) => {}
+            }
+            match self.child_busy(record).await {
+                Ok(true) => {
+                    seen_busy = true;
+                }
+                Ok(false) => {
+                    let landed =
+                        Self::repair_prompt_landed(session_file.as_deref(), boundary_lines).await;
+                    if seen_busy || landed {
+                        break;
+                    }
+                    if prestart_polls >= 50 {
+                        break;
+                    }
+                    prestart_polls += 1;
                     tokio::select! {
                         biased;
                         () = cancel.cancelled() => {
@@ -733,71 +785,12 @@ impl SupervisorChildSessionsInner {
                                 )
                                 .await);
                         }
-                        () = tokio::time::sleep(Duration::from_millis(WATCH_SETTLE_GRACE_MS)) => {}
-                    }
-                    match self.child_busy(record).await {
-                        Ok(true) => {
-                            seen_busy = true;
-                            continue;
-                        }
-                        Ok(false) => {
-                            let landed =
-                                Self::repair_prompt_landed(&session_file, boundary_lines).await;
-                            if seen_busy || landed {
-                                break;
-                            }
-                            if prestart_polls >= 50 {
-                                break;
-                            }
-                            prestart_polls += 1;
-                            tokio::select! {
-                                biased;
-                                () = cancel.cancelled() => {
-                                    return Ok(self
-                                        .cancelled_review_repair_run(
-                                            record,
-                                            &active_session_id,
-                                            session_file.clone(),
-                                            boundary_lines,
-                                        )
-                                        .await);
-                                }
-                                () = tokio::time::sleep(Duration::from_millis(100)) => {}
-                            }
-                        }
-                        Err(_) => {
-                            let landed =
-                                Self::repair_prompt_landed(&session_file, boundary_lines).await;
-                            if landed {
-                                break;
-                            }
-                            unreachable_polls += 1;
-                            if unreachable_polls > WATCH_MAX_UNREACHABLE_POLLS {
-                                anyhow::bail!(
-                                    "reviewer child became unreachable during format repair"
-                                );
-                            }
-                            tokio::select! {
-                                biased;
-                                () = cancel.cancelled() => {
-                                    return Ok(self
-                                        .cancelled_review_repair_run(
-                                            record,
-                                            &active_session_id,
-                                            session_file.clone(),
-                                            boundary_lines,
-                                        )
-                                        .await);
-                                }
-                                () = tokio::time::sleep(Duration::from_millis(
-                                    WATCH_POLL_INTERVAL_MS,
-                                )) => {}
-                            }
-                        }
+                        () = tokio::time::sleep(Duration::from_millis(100)) => {}
                     }
                 }
                 Err(_) => {
-                    let landed = Self::repair_prompt_landed(&session_file, boundary_lines).await;
+                    let landed =
+                        Self::repair_prompt_landed(session_file.as_deref(), boundary_lines).await;
                     if landed {
                         break;
                     }
@@ -817,7 +810,9 @@ impl SupervisorChildSessionsInner {
                                 )
                                 .await);
                         }
-                        () = tokio::time::sleep(Duration::from_millis(WATCH_POLL_INTERVAL_MS)) => {}
+                        () = tokio::time::sleep(Duration::from_millis(
+                            WATCH_POLL_INTERVAL_MS,
+                        )) => {}
                     }
                 }
             }
@@ -1578,9 +1573,7 @@ pub(super) fn final_assistant_texts_from_file(session_file: &str) -> Vec<String>
 
 /// Count the session-file lines; a missing file is an empty prefix.
 fn session_file_line_count(session_file: &str) -> usize {
-    std::fs::read_to_string(session_file)
-        .map(|content| content.lines().count())
-        .unwrap_or(0)
+    std::fs::read_to_string(session_file).map_or(0, |content| content.lines().count())
 }
 
 /// Final assistant texts appended after a repair prompt. When `marker` is

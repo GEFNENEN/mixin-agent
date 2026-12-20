@@ -43,11 +43,7 @@ pub struct RefineCommandOptions {
     pub project: bool,
 }
 
-fn take_scope_flag<'a>(
-    rest: &mut &'a str,
-    global: &mut bool,
-    project: &mut bool,
-) -> Result<(), String> {
+fn take_scope_flag(rest: &mut &str, global: &mut bool, project: &mut bool) {
     let (flag, len) = if rest.starts_with("--global")
         && matches!(rest.as_bytes().get(8), None | Some(b' ' | b'\t'))
     {
@@ -57,14 +53,13 @@ fn take_scope_flag<'a>(
     {
         ("project", "--project".len())
     } else {
-        return Ok(());
+        return;
     };
     match flag {
         "global" => *global = true,
         _ => *project = true,
     }
     *rest = rest[len..].trim();
-    Ok(())
 }
 
 /// Parse `/refine [--local|--project|--global] [instructions]` and
@@ -90,7 +85,7 @@ pub fn parse_refine_command_options(args: &str) -> Result<RefineCommandOptions, 
             local = true;
             rest = rest["--local".len()..].trim();
         } else {
-            take_scope_flag(&mut rest, &mut global, &mut project)?;
+            take_scope_flag(&mut rest, &mut global, &mut project);
         }
         if before == (global, project, local) {
             break;

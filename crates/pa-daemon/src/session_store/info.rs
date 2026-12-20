@@ -519,32 +519,31 @@ pub(crate) fn read_session_info_from(
             _ => None,
         }
     };
-    let (mut state, sidecar_behind) = match state {
-        Some(state) => (state, false),
-        None => {
-            // A previous lease holder's certified fold state, loaded from
-            // the sidecar. It passes the same validation ladder a cached
-            // state passes, minus the derived-info shortcut (a loaded
-            // state carries none): an equal generation folds zero bytes
-            // and rebuilds the row, a grown same-inode file with an
-            // intact prefix folds its appended entries, and anything
-            // else is the cold scan the sidecar-less path always ran.
-            let sidecar = if certifies {
-                info_sidecar::load(path)
-            } else {
-                None
-            };
-            match sidecar {
-                Some(cached) if cached.generation == generation => (cached, false),
-                Some(cached)
-                    if cached.same_file_identity(&generation)
-                        && generation.len > cached.generation.len
-                        && cached.prefix_intact(file) =>
-                {
-                    (cached, true)
-                }
-                _ => (SessionScanState::fresh(generation), true),
+    let (mut state, sidecar_behind) = if let Some(state) = state {
+        (state, false)
+    } else {
+        // A previous lease holder's certified fold state, loaded from
+        // the sidecar. It passes the same validation ladder a cached
+        // state passes, minus the derived-info shortcut (a loaded
+        // state carries none): an equal generation folds zero bytes
+        // and rebuilds the row, a grown same-inode file with an
+        // intact prefix folds its appended entries, and anything
+        // else is the cold scan the sidecar-less path always ran.
+        let sidecar = if certifies {
+            info_sidecar::load(path)
+        } else {
+            None
+        };
+        match sidecar {
+            Some(cached) if cached.generation == generation => (cached, false),
+            Some(cached)
+                if cached.same_file_identity(&generation)
+                    && generation.len > cached.generation.len
+                    && cached.prefix_intact(file) =>
+            {
+                (cached, true)
             }
+            _ => (SessionScanState::fresh(generation), true),
         }
     };
     // Position the shared cursor at the resume point: `prefix_intact` leaves

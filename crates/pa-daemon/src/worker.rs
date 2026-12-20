@@ -1005,7 +1005,7 @@ impl Worker {
                 },
             ));
         }
-        let worker = Worker {
+        Worker {
             config,
             bound_socket_identity: std::sync::Mutex::new(None),
             listener_close_requested: tokio::sync::Notify::new(),
@@ -1047,8 +1047,7 @@ impl Worker {
             create_gate: tokio::sync::Mutex::new(()),
             replacement_gate: tokio::sync::Mutex::new(()),
             ledger,
-        };
-        worker
+        }
     }
 
     /// The Herdr session reference the reports carry (TS

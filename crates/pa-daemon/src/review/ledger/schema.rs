@@ -369,7 +369,7 @@ pub fn migrate_legacy_state(state: &LegacyReviewState, now: i64) -> ReviewLedger
         if finding_id.is_empty() || !used_ids.insert(finding_id.clone()) {
             finding_id = format!("f_migrated_{index:04}");
             if !used_ids.insert(finding_id.clone()) {
-                finding_id = format!("f_migrated_{index:04}_{}", now);
+                finding_id = format!("f_migrated_{index:04}_{now}");
                 used_ids.insert(finding_id.clone());
             }
         }

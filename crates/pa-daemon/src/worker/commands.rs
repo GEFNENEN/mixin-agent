@@ -178,7 +178,7 @@ impl Worker {
                 crate::opencode_go::handle_get_state(self, command_type, payload).await
             }
             "switch_opencode_go_account" => {
-                crate::opencode_go::handle_switch(self, command_type, payload).await
+                crate::opencode_go::handle_switch(self, command_type, payload)
             }
             other => response_failure(
                 None,

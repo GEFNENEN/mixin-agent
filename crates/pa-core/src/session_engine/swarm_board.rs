@@ -1042,8 +1042,8 @@ pub fn board_snapshot(board: &Path) -> anyhow::Result<Value> {
             .collect::<Vec<_>>();
         let proposals = store
             .votes
-            .iter()
-            .map(|(proposal_id, _)| {
+            .keys()
+            .map(|proposal_id| {
                 let tally = board_tally_snapshot(store, proposal_id, None);
                 let votes = tally
                     .get("votes")

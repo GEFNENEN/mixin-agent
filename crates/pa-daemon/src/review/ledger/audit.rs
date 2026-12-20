@@ -876,7 +876,7 @@ impl LedgerRuntime {
     /// cancelled run, or an automatic child that lost the slot to a manual
     /// audit) never clears the current active audit and never replaces a newer
     /// result.
-    pub fn finish(&self, seq: u64, result: LedgerAuditResult) {
+    pub fn finish(&self, seq: u64, result: &LedgerAuditResult) {
         {
             let mut state = lock(&self.state);
             let mut changed = false;
@@ -1242,9 +1242,7 @@ fn ledger_brief(ledger: &ReviewLedger) -> String {
     let mut used = 0usize;
     let reserve = 512usize;
     for finding in &findings {
-        let size = serde_json::to_string(finding)
-            .map(|line| line.chars().count() + 2)
-            .unwrap_or(0);
+        let size = serde_json::to_string(finding).map_or(0, |line| line.chars().count() + 2);
         if used.saturating_add(size) > LEDGER_BRIEF_CHAR_CAP.saturating_sub(reserve) {
             break;
         }

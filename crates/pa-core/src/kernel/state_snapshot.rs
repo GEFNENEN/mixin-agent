@@ -80,7 +80,10 @@ pub fn is_snapshot_temp(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| {
-            name.starts_with(&format!("{KERNEL_STATE_BASENAME}.")) && name.ends_with(".tmp")
+            name.starts_with(&format!("{KERNEL_STATE_BASENAME}."))
+                && Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
         })
 }
 

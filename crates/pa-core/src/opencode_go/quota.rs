@@ -1,4 +1,4 @@
-//! OpenCode Go quota client.
+//! `OpenCode Go` quota client.
 //!
 //! The key never leaves the daemon: the worker fetches `/usage` and returns
 //! only percentages/status/reset timestamps. Parsing is deliberately strict —

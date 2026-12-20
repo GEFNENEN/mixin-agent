@@ -1,4 +1,4 @@
-//! OpenCode Go account catalog and quota client.
+//! `OpenCode Go` account catalog and quota client.
 //!
 //! The catalog is intentionally separate from `auth.json`: `auth.json` remains
 //! the single request credential, while this directory records the accounts the

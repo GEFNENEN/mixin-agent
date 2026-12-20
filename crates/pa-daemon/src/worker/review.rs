@@ -501,7 +501,7 @@ impl Worker {
 
     /// The probes the lifecycle reads: turn, queue, children, shells, and the
     /// armed goal continuation.
-    pub(crate) async fn review_observation(&self) -> ReviewObservation {
+    pub(crate) fn review_observation(&self) -> ReviewObservation {
         let (active_turn, queued_user_input) = {
             let core = self
                 .core
@@ -518,7 +518,6 @@ impl Worker {
             self.agent_engine.as_ref(),
             &self.user_bash,
         )
-        .await
     }
 
     /// `review_get_state`: the ledger snapshot with read-time `stale`
@@ -795,7 +794,7 @@ impl Worker {
                 None,
             );
         }
-        let observation = self.review_observation().await;
+        let observation = self.review_observation();
         let mut busy = Vec::new();
         if observation.active_turn {
             busy.push("a turn is running");
@@ -882,7 +881,7 @@ impl Worker {
         emit_ledger_state_changed(
             &self.core,
             &self.events,
-            &start.store.session_id(),
+            start.store.session_id(),
             start.ledger.revision,
             start.ledger.generation,
         );
@@ -948,7 +947,7 @@ impl Worker {
             };
             let mut result = result;
             result.finished_at = crate::review::now_ms();
-            runtime.finish(start.seq, result);
+            runtime.finish(start.seq, &result);
             emit_ledger_state_changed(&core, &events, &session_id, revision, generation);
         });
         response_success(
@@ -1043,6 +1042,9 @@ impl TurnRunner {
 /// turn by id, claim the one slot, run one reviewer child, and commit its
 /// proposal. Every skip is silent: automatic review is best-effort and never
 /// queues or retries.
+// Every parameter is a distinct worker/runtime handle; grouping them would
+// only add a one-use struct around the same values.
+#[allow(clippy::too_many_arguments)]
 async fn run_automatic_review(
     ledger: Arc<crate::review::ledger::LedgerRuntime>,
     core: Arc<Mutex<SessionCore>>,
@@ -1076,7 +1078,7 @@ async fn run_automatic_review(
     if turn.last_turn != turn.total_turns {
         return;
     }
-    let observation = observe_from_core(&core, Some(&agent_engine), &user_bash).await;
+    let observation = observe_from_core(&core, Some(&agent_engine), &user_bash);
     if !observation.auto_quiescent() {
         return;
     }
@@ -1084,9 +1086,8 @@ async fn run_automatic_review(
         let _ = cleanup_review_sessions(&children, &settings, true, None).await;
     }
     let fingerprint = current_workspace_fingerprint(Path::new(&cwd)).await;
-    let start = match ledger.begin_automatic(fingerprint) {
-        Ok(start) => start,
-        Err(_) => return,
+    let Ok(start) = ledger.begin_automatic(fingerprint) else {
+        return;
     };
     let session_id = start.store.session_id().to_string();
     let generation = start.ledger.generation;
@@ -1160,6 +1161,8 @@ async fn run_automatic_review(
 
 /// Record and publish the transient automatic result. The event lets the
 /// client clear "reviewing" without polling.
+// Forwards the same runtime handles plus the completed result.
+#[allow(clippy::too_many_arguments)]
 fn finish_automatic_review(
     ledger: &Arc<crate::review::ledger::LedgerRuntime>,
     core: &Arc<Mutex<SessionCore>>,
@@ -1171,13 +1174,13 @@ fn finish_automatic_review(
     mut result: LedgerAuditResult,
 ) {
     result.finished_at = crate::review::now_ms();
-    ledger.finish(seq, result);
+    ledger.finish(seq, &result);
     emit_ledger_state_changed(core, events, session_id, revision, generation);
 }
 
 /// The observation probe over the live core: the turn and queue flags come
 /// from the caller, children/goal from the engine, shells from user-bash.
-pub(crate) async fn observe_from_core(
+pub(crate) fn observe_from_core(
     core: &Arc<Mutex<SessionCore>>,
     agent_engine: Option<&Arc<crate::agent_engine::AgentSessionEngine>>,
     user_bash: &Arc<crate::user_bash::UserBash>,
@@ -1191,12 +1194,12 @@ pub(crate) async fn observe_from_core(
             !core.steering.is_empty() || !core.follow_up.is_empty(),
         )
     };
-    observe_review(active_turn, queued_user_input, agent_engine, user_bash).await
+    observe_review(active_turn, queued_user_input, agent_engine, user_bash)
 }
 
-/// The async observation probe: children and the armed goal continuation come
+/// The observation probe: children and the armed goal continuation come
 /// from the live agent engine; shells from the user-bash slot.
-pub(crate) async fn observe_review(
+pub(crate) fn observe_review(
     active_turn: bool,
     queued_user_input: bool,
     agent_engine: Option<&Arc<crate::agent_engine::AgentSessionEngine>>,

@@ -1839,15 +1839,14 @@ impl SupervisorChildSessionsInner {
             return;
         }
         record.current_status_stamp = Some(stamp);
-        match outcome {
-            Some((status, error)) => record.set_current_status(status, error),
+        if let Some((status, error)) = outcome {
+            record.set_current_status(status, error);
+        } else {
             // No assistant row yet: keep the spawn run's verdict explicit
             // so the cached stamp also suppresses repeated empty reads.
-            None => {
-                let status = record.run.status();
-                let error = record.run.error().map(str::to_string);
-                record.set_current_status(status, error);
-            }
+            let status = record.run.status();
+            let error = record.run.error().map(str::to_string);
+            record.set_current_status(status, error);
         }
         record.current_status_stamp = Some(stamp);
     }

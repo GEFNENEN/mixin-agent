@@ -431,7 +431,7 @@ impl ResidentWorker {
         (descriptor.root_active_session_id.clone(), file_stem, name)
     }
 
-    /// Replace the list/get_state summary used when a live pull misses its
+    /// Replace the `list/get_state` summary used when a live pull misses its
     /// budget. The streaming payload and diagnostics are not list fields;
     /// `sessionActions` stays because the `list` rows carry it.
     pub(crate) fn cache_summary(&self, summary: &Value) {

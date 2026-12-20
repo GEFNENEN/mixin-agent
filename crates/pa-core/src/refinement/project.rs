@@ -404,6 +404,7 @@ fn filesystem_identity(path: &Path) -> Option<String> {
     }
     #[cfg(windows)]
     {
+        use std::fmt::Write as _;
         use std::os::windows::fs::OpenOptionsExt;
         // FILE_FLAG_BACKUP_SEMANTICS opens a directory handle; Rust's plain
         // File::open does not, and the file id read needs a live handle.
@@ -414,11 +415,10 @@ fn filesystem_identity(path: &Path) -> Option<String> {
             .open(path)
             .ok()?;
         let identity = crate::platform::file_identity(&file)?;
-        let file_id: String = identity
-            .file_id
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let mut file_id = String::with_capacity(identity.file_id.len() * 2);
+        for byte in &identity.file_id {
+            let _ = write!(file_id, "{byte:02x}");
+        }
         let volume = identity.volume_serial_number;
         Some(format!("windows:{volume}:{file_id}"))
     }

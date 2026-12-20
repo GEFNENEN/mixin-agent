@@ -1,4 +1,4 @@
-//! OpenCode Go account and quota command handlers.
+//! `OpenCode Go` account and quota command handlers.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -229,7 +229,7 @@ async fn provider_usage_cached_result(
     } else {
         now.saturating_sub(cached.fetched_at_ms) < CACHE_TTL_MS
     };
-    reusable.then(|| QuotaResult {
+    reusable.then_some(QuotaResult {
         windows: Some(cached.windows),
         fetched_at_ms: Some(cached.fetched_at_ms),
         stale: false,
@@ -525,7 +525,7 @@ pub(crate) async fn handle_get_state(
 }
 
 /// Handle the session-plane `switch_opencode_go_account` command.
-pub(crate) async fn handle_switch(
+pub(crate) fn handle_switch(
     worker: &Worker,
     command_type: &str,
     payload: &Value,
@@ -666,24 +666,21 @@ pub(crate) fn handle_set(
             };
             store.remove(id).and_then(|removed| {
                 if stored.as_deref() == Some(removed.key.as_str()) {
-                    match store.accounts().first() {
-                        Some(next) => {
-                            auth.set(
-                                PROVIDER,
-                                AuthCredential::ApiKey {
-                                    key: next.key.clone(),
-                                    prime_team: None,
-                                },
-                            );
-                            if stored_api_key(&auth).as_deref() != Some(next.key.as_str()) {
-                                anyhow::bail!("Could not update auth.json");
-                            }
+                    if let Some(next) = store.accounts().first() {
+                        auth.set(
+                            PROVIDER,
+                            AuthCredential::ApiKey {
+                                key: next.key.clone(),
+                                prime_team: None,
+                            },
+                        );
+                        if stored_api_key(&auth).as_deref() != Some(next.key.as_str()) {
+                            anyhow::bail!("Could not update auth.json");
                         }
-                        None => {
-                            auth.remove(PROVIDER);
-                            if stored_api_key(&auth).is_some() {
-                                anyhow::bail!("Could not clear the OpenCode Go credential");
-                            }
+                    } else {
+                        auth.remove(PROVIDER);
+                        if stored_api_key(&auth).is_some() {
+                            anyhow::bail!("Could not clear the OpenCode Go credential");
                         }
                     }
                 }
@@ -715,10 +712,10 @@ pub(crate) fn handle_set(
                     prime_team: None,
                 },
             );
-            if stored_api_key(&auth).as_deref() != Some(key.as_str()) {
-                Err(anyhow::anyhow!("Could not update auth.json"))
-            } else {
+            if stored_api_key(&auth).as_deref() == Some(key.as_str()) {
                 Ok(())
+            } else {
+                Err(anyhow::anyhow!("Could not update auth.json"))
             }
         }
         other => {

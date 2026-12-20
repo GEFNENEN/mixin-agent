@@ -260,7 +260,7 @@ impl ProvisionerInner {
         self.options
             .snapshot_dir
             .as_ref()
-            .is_some_and(|dir| snapshot_available_in(dir))
+            .is_some_and(snapshot_available_in)
     }
 
     /// Arm the note the next foreground result carries.
@@ -709,7 +709,7 @@ async fn start_kernel(
         .options
         .snapshot_dir
         .as_ref()
-        .is_some_and(|dir| snapshot_available_in(dir));
+        .is_some_and(snapshot_available_in);
     let result = start_kernel_impl(inner, boot).await;
     if let Some(report) = &inner.options.on_bootstrap_result {
         report(KernelBootstrapStats {

@@ -267,7 +267,7 @@ impl UsageLedger {
         let mut family_files = Vec::new();
         {
             let mut walk_seen = HashSet::new();
-            let mut walk = vec![(session_id.to_string(), session_file.to_path_buf())];
+            let mut walk = vec![(session_id, session_file.to_path_buf())];
             while let Some((member, file)) = walk.pop() {
                 if !walk_seen.insert(member.clone()) {
                     continue;

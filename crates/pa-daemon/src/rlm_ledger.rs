@@ -570,11 +570,11 @@ impl RlmSpawnLedger {
             self.canonical_sessions_dir.clone(),
             &state.artifact_index,
         );
-        let mut resolved = HashMap::with_capacity(recorded.len());
+        let mut live_paths = HashMap::with_capacity(recorded.len());
         for path in recorded {
-            resolved.insert(path.clone(), resolver.resolve(&path.to_string_lossy())?);
+            live_paths.insert(path.clone(), resolver.resolve(&path.to_string_lossy())?);
         }
-        Ok(resolved)
+        Ok(live_paths)
     }
 
     /// Seed and replay the ledger ahead of its first reader; a failed

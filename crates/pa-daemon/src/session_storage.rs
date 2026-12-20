@@ -34,15 +34,17 @@ fn mtime_ms(meta: &fs::Metadata) -> u64 {
     meta.modified()
         .ok()
         .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 fn artifact_dir_for(session_path: &Path) -> Option<PathBuf> {
@@ -121,7 +123,7 @@ fn child_name(dir: &Path) -> String {
 fn scan_artifact_root(root: &Path) -> (u64, u64, u64, Vec<Value>) {
     let mut own_bytes = 0u64;
     let mut child_bytes = 0u64;
-    let mut latest = fs::metadata(root).map(|meta| mtime_ms(&meta)).unwrap_or(0);
+    let mut latest = fs::metadata(root).map_or(0, |meta| mtime_ms(&meta));
     let mut children = Vec::new();
     let Ok(entries) = fs::read_dir(root) else {
         return (0, 0, latest, children);
@@ -205,8 +207,8 @@ pub(crate) fn scan_session_storage(sessions_dir: &Path, live_paths: &[PathBuf]) 
         let path = info.path.clone();
         let canonical = canonical_session_path(&path);
         let file_meta = fs::metadata(&path).ok();
-        let log_bytes = file_meta.as_ref().map(fs::Metadata::len).unwrap_or(0);
-        let mut last_active = file_meta.as_ref().map(mtime_ms).unwrap_or(0);
+        let log_bytes = file_meta.as_ref().map_or(0, fs::Metadata::len);
+        let mut last_active = file_meta.as_ref().map_or(0, mtime_ms);
         if let Some(modified) = crate::util::iso_to_unix_ms(&info.modified) {
             last_active = last_active.max(modified);
         }
@@ -288,20 +290,19 @@ pub(crate) fn scan_cleanup_candidates(
             continue;
         }
         let file_meta = fs::metadata(&path).ok();
-        let log_bytes = file_meta.as_ref().map(fs::Metadata::len).unwrap_or(0);
-        let mut last_active = file_meta.as_ref().map(mtime_ms).unwrap_or(0);
+        let log_bytes = file_meta.as_ref().map_or(0, fs::Metadata::len);
+        let mut last_active = file_meta.as_ref().map_or(0, mtime_ms);
         if let Some(modified) = crate::util::iso_to_unix_ms(&info.modified) {
             last_active = last_active.max(modified);
         }
         let artifact_bytes = artifact_dir
             .as_deref()
             .filter(|dir| dir.is_dir())
-            .map(|dir| {
+            .map_or(0, |dir| {
                 let stats = scan_tree(dir);
                 last_active = last_active.max(stats.latest_ms);
                 stats.bytes
-            })
-            .unwrap_or(0);
+            });
         if last_active == 0 || last_active > cutoff_ms {
             scan.skipped_recent += 1;
             continue;

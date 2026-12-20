@@ -606,36 +606,35 @@ impl ProviderSigninManager {
         let Some(sender) = lock(&record.bridge.paste_sender).take() else {
             return Err("A sign-in code was already submitted for this attempt".to_string());
         };
-        match sender.send(code.to_string()) {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                // Stale paste: the flow already settled its paste race (for
-                // example the callback won), so a spawned settlement fails the
-                // attempt and stops its task without writing credentials.
-                let inner = Arc::downgrade(&self.inner);
-                let stale_attempt_id = attempt_id.to_string();
-                tokio::spawn(async move {
-                    let Some(inner) = Weak::upgrade(&inner) else {
-                        return;
-                    };
-                    let mut attempts = inner.attempts();
-                    if let Some(record) = attempts.get_mut(&stale_attempt_id) {
-                        if record.status == AttemptStatus::Pending {
-                            record.stop_flow(
-                                AttemptStatus::Failed,
-                                Some(
-                                    "Stale sign-in code: the sign-in flow is no longer waiting for a paste"
-                                        .to_string(),
-                                ),
-                            );
-                        }
+        if let Ok(()) = sender.send(code.to_string()) {
+            Ok(())
+        } else {
+            // Stale paste: the flow already settled its paste race (for
+            // example the callback won), so a spawned settlement fails the
+            // attempt and stops its task without writing credentials.
+            let inner = Arc::downgrade(&self.inner);
+            let stale_attempt_id = attempt_id.to_string();
+            tokio::spawn(async move {
+                let Some(inner) = Weak::upgrade(&inner) else {
+                    return;
+                };
+                let mut attempts = inner.attempts();
+                if let Some(record) = attempts.get_mut(&stale_attempt_id) {
+                    if record.status == AttemptStatus::Pending {
+                        record.stop_flow(
+                            AttemptStatus::Failed,
+                            Some(
+                                "Stale sign-in code: the sign-in flow is no longer waiting for a paste"
+                                    .to_string(),
+                            ),
+                        );
                     }
-                    drop(attempts);
-                    #[cfg(test)]
-                    inner.terminal.notify_one();
-                });
-                Ok(())
-            }
+                }
+                drop(attempts);
+                #[cfg(test)]
+                inner.terminal.notify_one();
+            });
+            Ok(())
         }
     }
 
@@ -775,7 +774,7 @@ mod tests {
         let (attempt_id, bridge) =
             insert_pending(&manager, SigninProvider::OpenAi, now_ms() + ATTEMPT_TTL_MS);
         // Drop the paste receiver the way a callback win does.
-        let _ = bridge.on_manual_code_input().expect("paste future");
+        drop(bridge.on_manual_code_input().expect("paste future"));
         let terminal = manager.inner.terminal.notified();
         manager
             .submit_code(&attempt_id, "late-code")

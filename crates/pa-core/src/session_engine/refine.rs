@@ -586,7 +586,7 @@ fn ready_refinement(
 
     let target_scope = plan.rollback_scope.unwrap_or(requested_scope);
     let target_dir = match target_scope {
-        HarnessScope::Global => global_harness_dir.clone(),
+        HarnessScope::Global => global_harness_dir,
         HarnessScope::Project => project_store_dir(project_harness_dir.as_deref())?,
         HarnessScope::Local => local_store_dir(local_harness_dir.as_deref())?,
     };
