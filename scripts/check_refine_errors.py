@@ -154,7 +154,9 @@ def observe(binary, root, case, receipt):
                 assert actual.startswith('Refinement failed: ') \
                     and 'fixture token budget invalid' in actual, actual
             else:
-                assert actual == 'Refiner did not return a JSON object', actual
+                # The fork's parse error keeps the fact and appends the reply's
+                # length and head/tail so an empty reply is diagnosable.
+                assert actual.startswith('Refiner did not return a JSON object'), actual
             receipt['behavior_verified'] = True
         finally:
             receipt['http_requests'] = server.requests

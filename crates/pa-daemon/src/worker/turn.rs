@@ -13,14 +13,17 @@ use super::{
 use std::sync::{Arc, Mutex};
 
 /// Stamp one run's stable turn id onto the transcript rows it emits. The
-/// field is additive wire metadata; older clients ignore it.
+/// field is additive wire metadata; older clients ignore it. `TurnEnd`
+/// carries the terminal assistant row itself, so it gets the same stamp as
+/// the row's own `message_end` frame.
 fn stamp_turn_id(event: &mut EngineEvent, turn_id: &str) {
-    let (EngineEvent::UserMessage(message)
-    | EngineEvent::AssistantMessage(message)
-    | EngineEvent::ToolResultMessage(message)
-    | EngineEvent::CustomMessage(message)) = event
-    else {
-        return;
+    let message = match event {
+        EngineEvent::UserMessage(message)
+        | EngineEvent::AssistantMessage(message)
+        | EngineEvent::ToolResultMessage(message)
+        | EngineEvent::CustomMessage(message)
+        | EngineEvent::TurnEnd { message, .. } => message,
+        _ => return,
     };
     if let Some(object) = message.as_object_mut() {
         object.insert("turnId".to_string(), Value::String(turn_id.to_string()));

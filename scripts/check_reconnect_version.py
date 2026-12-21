@@ -161,7 +161,9 @@ def main():
             client = runtime_version(binary, root, env)
             # Fixture expects a current stable binary; prerelease algorithm edges
             # are separately covered by red-first exact production-module tests.
-            assert '-' not in client and '+' not in client, client
+            # Build metadata (`+` tail, e.g. a local build's `+m.dev` stamp) carries
+            # no Semver precedence and is allowed: the `metadata` case exercises it.
+            assert '-' not in client, client
             hello = actual_hello(binary, root, env)
             receipt.update(binary_sha256=digest(binary), actual_hello=hello, client_version=client)
             for name in ('same', 'newer', 'older', 'metadata', 'numeric_prerelease'):
