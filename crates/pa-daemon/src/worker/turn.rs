@@ -17,13 +17,13 @@ use std::sync::{Arc, Mutex};
 /// carries the terminal assistant row itself, so it gets the same stamp as
 /// the row's own `message_end` frame.
 fn stamp_turn_id(event: &mut EngineEvent, turn_id: &str) {
-    let message = match event {
-        EngineEvent::UserMessage(message)
-        | EngineEvent::AssistantMessage(message)
-        | EngineEvent::ToolResultMessage(message)
-        | EngineEvent::CustomMessage(message)
-        | EngineEvent::TurnEnd { message, .. } => message,
-        _ => return,
+    let (EngineEvent::UserMessage(message)
+    | EngineEvent::AssistantMessage(message)
+    | EngineEvent::ToolResultMessage(message)
+    | EngineEvent::CustomMessage(message)
+    | EngineEvent::TurnEnd { message, .. }) = event
+    else {
+        return;
     };
     if let Some(object) = message.as_object_mut() {
         object.insert("turnId".to_string(), Value::String(turn_id.to_string()));
