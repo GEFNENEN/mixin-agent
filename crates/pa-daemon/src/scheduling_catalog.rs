@@ -26,8 +26,8 @@ use crate::supervisor::{client_command_payload, Supervisor};
 
 const CATALOG_FORWARD_TIMEOUT_MS: u64 = 5000;
 /// Selector-less `heartbeats_list` asks every worker in parallel with this
-/// budget, then falls back to its last-good snapshot; the 5s timeout stays for
-/// single-worker mutations where a slow answer has no fallback.
+/// budget, then falls back to its still-current last-good snapshot; the 5s
+/// timeout stays for single-worker mutations where a slow answer has no fallback.
 const CATALOG_FAST_TIMEOUT_MS: u64 = 150;
 
 /// One passive scheduled job: a job in the session-artifacts tree whose session has no live worker.
@@ -464,10 +464,10 @@ impl Supervisor {
 
     /// Selector-less `heartbeats_list`: merge every live worker's heartbeats with the
     /// passive heartbeat jobs. Every worker is asked in parallel under a short budget;
-    /// a worker that misses it serves its last-good snapshot (even one a change made
-    /// stale), and a worker with no snapshot at all fails the whole response so the
-    /// client keeps its last catalog instead of reading a partial merge as an emptied
-    /// one. The change event keeps the client refreshing the stale slice.
+    /// a worker that misses it serves its last-good snapshot while that snapshot is
+    /// still current, and a worker whose snapshot a change made stale (or that has
+    /// none) fails the whole response so the client keeps its last catalog instead of
+    /// reading a partial merge as an emptied one.
     pub(crate) async fn handle_heartbeats_list_catalog(
         self: &Arc<Self>,
         command: &DaemonCommand,
@@ -539,10 +539,10 @@ impl Supervisor {
     }
 
     /// One worker's heartbeat slice: its fresh snapshot, else a short forward
-    /// with the last-good snapshot as the fallback. The generation is captured
+    /// with a still-current snapshot as the fallback. The generation is captured
     /// before the forward; an invalidation during the read makes a successful
     /// store land already stale, and an older in-flight read never replaces a
-    /// newer one. A miss falls back to the snapshot even when stale.
+    /// newer one. A miss fails unless a current snapshot answers (TS `failed`).
     async fn heartbeats_from_resident(
         self: &Arc<Self>,
         resident: &Arc<ResidentWorker>,
@@ -595,11 +595,16 @@ impl Supervisor {
                 .await;
             return Ok(list);
         }
-        // A busy worker still has a last-good snapshot even when a change
-        // made its generation stale: serving it is the point of the short
-        // budget, and the change event keeps the client refreshing.
+        // Only a snapshot the generation still backs may answer a failed
+        // forward: a change made older rows stale, and serving them would
+        // hide that change (TS `failed`): the client keeps its last catalog.
         let snapshot = resident.heartbeat_snapshot.lock().await;
-        if let Some(snapshot) = snapshot.as_ref() {
+        if let Some(snapshot) = snapshot.as_ref().filter(|snapshot| {
+            snapshot.generation
+                == resident
+                    .heartbeat_snapshot_generation
+                    .load(Ordering::Relaxed)
+        }) {
             return Ok(snapshot.rows.clone());
         }
         Err(Box::new(response))
@@ -1268,8 +1273,13 @@ mod tests {
             .expect("the warmup waiter never completed")
             .expect("the warmup task");
     }
+    /// Fifty busy workers: while their snapshots are current the catalog serves
+    /// them without forwarding; once a change bumps every generation the stale
+    /// snapshots no longer answer (TS `failed`), and the parallel short-budget
+    /// forward still fails the whole response inside the fast budget instead of
+    /// fifty sequential timeouts.
     #[tokio::test(start_paused = true)]
-    async fn a_busy_worker_catalog_falls_back_to_its_snapshot_inside_the_fast_budget() {
+    async fn a_busy_worker_catalog_fails_on_a_stale_snapshot_inside_the_fast_budget() {
         use crate::backpressure::WORKER_INFLIGHT_CAPACITY;
         use crate::registry::{ResidentWorker, WorkerRequest};
         use pa_types::daemon::DaemonWorkerDescriptor;
@@ -1319,6 +1329,7 @@ mod tests {
             .expect("supervisor"),
         );
         let mut wedged = Vec::new();
+        let mut residents = Vec::new();
         for index in 0..50 {
             let resident = resident(&format!("hb-busy-{index}"));
             wedged.push(wedged_worker(&resident).await);
@@ -1328,12 +1339,8 @@ mod tests {
                     0,
                 )
                 .await;
-            // A change bumps the generation after the snapshot: the fast read
-            // forwards, times out, and must still serve the last-good rows.
-            resident
-                .heartbeat_snapshot_generation
-                .fetch_add(1, Ordering::Relaxed);
-            supervisor.registry.insert(resident).await;
+            supervisor.registry.insert(Arc::clone(&resident)).await;
+            residents.push(resident);
         }
         for mut requests in wedged.drain(..) {
             tokio::spawn(async move { while requests.recv().await.is_some() {} });
@@ -1344,37 +1351,57 @@ mod tests {
             active_session_id: None,
             rest: Map::default(),
         };
+        // Current snapshots answer the catalog without forwarding to any busy
+        // worker: no forward budget is spent and every row is served.
+        let fresh_start = tokio::time::Instant::now();
+        let (fresh_lines, _) = supervisor
+            .handle_heartbeats_list_catalog(&command, "client", "hearts-fresh", "heartbeats_list")
+            .await;
+        let fresh_elapsed = fresh_start.elapsed();
+        assert_eq!(fresh_lines[0]["success"], true, "{fresh_lines:?}");
+        assert_eq!(
+            fresh_lines[0]["data"]["heartbeats"]
+                .as_array()
+                .expect("heartbeat rows")
+                .len(),
+            50
+        );
+        assert!(
+            fresh_elapsed < std::time::Duration::from_millis(100),
+            "a current snapshot must not wait for the forward: {fresh_elapsed:?}"
+        );
+
+        // A change bumps every worker's generation: the stale snapshots no
+        // longer answer, so the fast read forwards in parallel, times out
+        // after the short budget, and the whole response fails (TS `failed`).
+        for resident in &residents {
+            resident
+                .heartbeat_snapshot_generation
+                .fetch_add(1, Ordering::Relaxed);
+        }
         let mut samples = Vec::new();
-        let mut last_lines = None;
         for sample in 0..20 {
             let start = tokio::time::Instant::now();
             let (lines, _) = supervisor
                 .handle_heartbeats_list_catalog(
                     &command,
                     "client",
-                    &format!("hearts-fast-{sample}"),
+                    &format!("hearts-stale-{sample}"),
                     "heartbeats_list",
                 )
                 .await;
             samples.push(start.elapsed());
-            assert_eq!(lines[0]["success"], true, "sample {sample}");
-            last_lines = Some(lines);
+            assert_eq!(lines[0]["success"], false, "sample {sample}: {lines:?}");
         }
         samples.sort();
         let p95 = samples[18];
         println!(
-            "50 busy workers heartbeats_list virtual p95={p95:?} max={:?}",
+            "50 busy workers stale heartbeats_list virtual p95={p95:?} max={:?}",
             samples[19]
         );
-
-        let last = last_lines.expect("a catalog sample");
-        let heartbeats = last[0]["data"]["heartbeats"]
-            .as_array()
-            .expect("heartbeat rows");
-        assert_eq!(heartbeats.len(), 50);
         assert!(
             p95 < std::time::Duration::from_millis(250),
-            "a busy worker held the catalog p95 at {p95:?}"
+            "fifty busy workers must time out in parallel, not sequentially: p95 {p95:?}"
         );
     }
 }
