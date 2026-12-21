@@ -195,6 +195,7 @@ async fn turn_boundary_host_requests_round_trip_through_a_real_kernel() {
         stream_fn: Some(provider.stream_fn()),
         tools: Vec::new(),
         custom_system_prompt: None,
+        prepend_system_prompt: Vec::new(),
         prompt_guidelines: Vec::new(),
         session_manager: Some(session),
         extra_host_handlers: None,

@@ -74,6 +74,8 @@ async fn engine_handle(
         provider_target: Arc::default(),
         bash_wake: Arc::default(),
         session_lease: None,
+        cron_store: None,
+        cron_active_session_id: None,
     }
 }
 
@@ -316,6 +318,7 @@ async fn an_in_memory_fork_cancels_a_refinement_planned_on_the_abandoned_branch(
         pump_suspended: Arc::default(),
         model_ops: Arc::default(),
         session_ops: Arc::default(),
+        cron_scheduler: Arc::new(tokio::sync::Mutex::new(None)),
     });
     let command = |command: &str, payload: serde_json::Value| crate::rpc::protocol::RpcCommand {
         id: None,

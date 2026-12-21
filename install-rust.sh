@@ -2498,6 +2498,18 @@ case "$reported_version" in
       die "the archive names ${VERSION} but its payload reports ${reported_version}; rename the archive or publish it under its real version"
     fi
     ;;
+  "$VERSION"+*)
+    # Semver build metadata carries no precedence: a local build's compile-time
+    # fallback stamp (`<version>+m.dev`, pa-types BUILD_VERSION) is the same
+    # version as the bare archive name. The metadata must still be well-formed
+    # semver (dot-separated [0-9A-Za-z-] identifiers), so a malformed tail is
+    # refused like any other name/payload mismatch.
+    metadata="${reported_version#"$VERSION"+}"
+    if ! printf '%s\n' "$metadata" | grep -qE '^[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$'; then
+      rm -rf "$stage"
+      die "the archive names ${VERSION} but its payload reports ${reported_version}; rename the archive or publish it under its real version"
+    fi
+    ;;
   *)
     rm -rf "$stage"
     die "the archive names ${VERSION} but its payload reports ${reported_version:-nothing}; rename the archive or publish it under its real version"

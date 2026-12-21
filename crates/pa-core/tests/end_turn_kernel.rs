@@ -189,6 +189,7 @@ async fn an_end_turn_cell_ends_the_turn_without_another_assistant_response() {
         stream_fn: Some(provider.stream_fn()),
         tools: Vec::new(),
         custom_system_prompt: None,
+        prepend_system_prompt: Vec::new(),
         prompt_guidelines: Vec::new(),
         session_manager: Some(session),
         extra_host_handlers: None,

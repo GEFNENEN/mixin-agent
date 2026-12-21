@@ -64,9 +64,15 @@ fn supervisor_end_to_end_scripted_session_lifecycle() {
             "acp_mcp_servers",
             "abort_and_send_queued",
             "background_cell_abort",
+            "kernel_restart",
             "awaited_bash_abort",
             "agent_roster",
             "direct_peer_transport",
+            "opencode_go_accounts",
+            "native_review_ledger",
+            "provider_signin",
+            "provider_usage",
+            "fork_prepare",
         ])
     );
 
