@@ -11,7 +11,7 @@ use std::pin::Pin;
 use pa_ai::oauth::{
     login_openai_codex, CodexHttp, CodexLoginUi, DEFAULT_ORIGINATOR, LOGIN_CANCELLED,
 };
-use pa_core::auth::{AuthCredential, AuthStorage, OPENAI_CODEX_PROVIDER_ID};
+use pa_core::auth::store_openai_codex_credential;
 use pa_tui::auth_panel::{AuthPanelHandle, PastePromptTone, PasteStyle};
 use pa_tui::provider_auth::ProviderAuthOutcome;
 
@@ -82,24 +82,13 @@ pub(crate) async fn run_codex_subscription_login(
     if ui.is_cancelled() {
         return ProviderAuthOutcome::Cancelled;
     }
-    let mut auth = AuthStorage::create(agent_dir);
-    auth.set(
-        OPENAI_CODEX_PROVIDER_ID,
-        AuthCredential::Oauth {
-            access: credentials.access,
-            refresh: Some(credentials.refresh),
-            expires: credentials.expires,
-            account_id: Some(credentials.account_id),
-            endpoint: None,
-            token_endpoint: None,
-            client_id: None,
-            resource: None,
-            issuer: None,
-            audience_mode: None,
-            enterprise_url: None,
-        },
-    );
-    if let Some(error) = auth.drain_errors().pop() {
+    if let Err(error) = store_openai_codex_credential(
+        agent_dir,
+        &credentials.access,
+        &credentials.refresh,
+        credentials.expires,
+        &credentials.account_id,
+    ) {
         return ProviderAuthOutcome::Error(format!(
             "Failed to login to {provider_name}: could not save the login: {error}"
         ));
@@ -117,6 +106,7 @@ mod tests {
     use std::sync::Arc;
 
     use pa_ai::oauth::CodexHttpResponse;
+    use pa_core::auth::{AuthCredential, AuthStorage};
 
     struct ScriptedHttp(std::collections::HashMap<String, CodexHttpResponse>);
 

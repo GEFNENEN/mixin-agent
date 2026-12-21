@@ -190,6 +190,9 @@ pub struct QueuedMessages {
     /// Which parked items are engine-minted internal prompts, by lane index (the second wire-typed
     /// provenance rider); folded into the condensed count.
     pub injected_prompts: QueueLaneIndices,
+    /// True while queued-input admission is suspended after abort or manual
+    /// `/compact`; the next submitted message resumes it.
+    pub suspended: bool,
 }
 
 impl QueuedMessages {
@@ -286,6 +289,17 @@ pub fn render_queue(
     }
     if let Some(counts) = condensed_counts(queue) {
         rows.push(condensed_row(theme, &counts, width));
+    }
+    if queue.suspended && !queue.is_empty() {
+        let note = "\u{26a0} Queued input suspended · send a message to resume";
+        let line: crate::Line = vec![
+            crate::Span::raw(" ".repeat(width.min(1))),
+            crate::Span::styled(note, theme.fg_style(ThemeColor::Warning)),
+        ];
+        rows.push(pad_line(
+            truncate_line(&line, width.saturating_sub(1), "..."),
+            width,
+        ));
     }
     if user_items.is_empty() {
         // A starting row or internal prompts alone carry no user-typed messages to browse.

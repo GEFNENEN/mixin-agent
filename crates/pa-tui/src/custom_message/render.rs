@@ -3,14 +3,13 @@
 //! module; compaction outcomes render through the chat status rows.
 
 use super::{
-    AgentMessageDirection, AgentMessageRow, CustomPanelRow, InboxNoticeRow, ShellCompletionRow,
+    AgentMessageRow, CustomPanelRow, InboxNoticeRow, ShellCompletionOutcome, ShellCompletionRow,
     AGENT_MESSAGE_LABEL,
 };
 use crate::chat::Detail;
 use crate::theme::{Theme, ThemeColor};
 use crate::width::{pad_line, str_width, truncate_line, wrap_line, wrap_text};
 use crate::{Line, Span};
-use pa_types::inbox_notice::{INBOX_NOTICE_CLASS_REMINDER, INBOX_NOTICE_SENDER};
 use ratatui::style::Style;
 
 pub(crate) fn spacer() -> Line {
@@ -48,17 +47,9 @@ pub(crate) fn text_rows(spans: &Line, width: usize) -> Vec<Line> {
 
 /// The `✉ <label> · <participant>` summary line, with sanctioned divergences from TS:
 /// the `✉` mail envelope (Kevin directive 2026-09-24) renders green (operator directive
-/// 2026-09-24), and the participant is the viewer-relative arrow plus the counterpart's
+/// 2026-09-24), and the participant is the received `↓` arrow plus the counterpart's
 /// name (operator directive 2026-09-25).
-pub(crate) fn agent_message_summary_line(
-    direction: AgentMessageDirection,
-    counterpart: &str,
-    theme: &Theme,
-) -> Line {
-    let arrow = match direction {
-        AgentMessageDirection::Received => "\u{2193}",
-        AgentMessageDirection::Sent | AgentMessageDirection::Queued => "\u{2191}",
-    };
+pub(crate) fn agent_message_summary_line(counterpart: &str, theme: &Theme) -> Line {
     vec![
         Span::styled("\u{2709}".to_string(), theme.fg_style(ThemeColor::Success)),
         Span::raw(" "),
@@ -68,7 +59,7 @@ pub(crate) fn agent_message_summary_line(
         ),
         Span::styled(" \u{b7} ".to_string(), theme.fg_style(ThemeColor::Dim)),
         Span::styled(
-            format!("{arrow} {counterpart}"),
+            format!("\u{2193} {counterpart}"),
             theme.fg_style(ThemeColor::Dim),
         ),
     ]
@@ -83,60 +74,46 @@ pub(crate) fn render_agent_message(
     width: usize,
     leading: bool,
 ) -> Vec<Line> {
+    if row.expanded_only && !detail.show_thinking() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     if leading {
         out.push(spacer());
     }
-    let header = agent_message_summary_line(row.direction, &row.counterpart, theme);
+    let header = agent_message_summary_line(&row.counterpart, theme);
     out.extend(text_rows(&header, width));
-    if detail.tool_output_expanded() {
+    if row.expanded_only || detail.tool_output_expanded() {
         out.extend(agent_message_body(&row.message, theme, width));
     }
     out
 }
 
-/// The inbox-notice summary line: the agent-message envelope geometry
-/// (envelope + `Agent inbox` label + dim message count) — `3 new
-/// messages` for an arrival, `3 unread messages` for a reminder, the bare
-/// noun when the row carries no count.
-pub(crate) fn inbox_notice_summary_line(row: &InboxNoticeRow, theme: &Theme) -> Line {
-    let state = if row.class == INBOX_NOTICE_CLASS_REMINDER {
-        "unread"
-    } else {
-        "new"
-    };
-    let messages = match row.count {
-        Some(1) => format!("1 {state} message"),
-        Some(count) => format!("{count} {state} messages"),
-        None => format!("{state} messages"),
-    };
+pub(crate) fn inbox_notice_summary_line(sender: &str, class: &str, theme: &Theme) -> Line {
     vec![
         Span::styled("\u{2709}".to_string(), theme.fg_style(ThemeColor::Success)),
         Span::raw(" "),
-        Span::styled(
-            INBOX_NOTICE_SENDER.to_string(),
-            theme.fg_style(ThemeColor::Muted),
-        ),
+        Span::styled(sender.to_string(), theme.fg_style(ThemeColor::Muted)),
         Span::styled(" \u{b7} ".to_string(), theme.fg_style(ThemeColor::Dim)),
-        Span::styled(messages, theme.fg_style(ThemeColor::Dim)),
+        Span::styled(class.to_string(), theme.fg_style(ThemeColor::Dim)),
     ]
 }
 
-/// One inbox notice's expanded rows: a leading blank (spacing-driven), the
-/// summary header, then the notice text body, the same `╰─`-guttered body
-/// the agent-message rows use. Collapsed, a run of notices paints the one
-/// `inbox_counter` line instead.
 pub(crate) fn render_inbox_notice(
     row: &InboxNoticeRow,
+    detail: Detail,
     theme: &Theme,
     width: usize,
     leading: bool,
 ) -> Vec<Line> {
+    if !detail.show_thinking() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     if leading {
         out.push(spacer());
     }
-    let header = inbox_notice_summary_line(row, theme);
+    let header = inbox_notice_summary_line(&row.sender, &row.class, theme);
     out.extend(text_rows(&header, width));
     out.extend(agent_message_body(&row.text, theme, width));
     out
@@ -199,12 +176,11 @@ pub(crate) fn render_shell_completion(
     width: usize,
     leading: bool,
 ) -> Vec<Line> {
-    let color = if row.failed {
-        theme.fg_style(ThemeColor::Error)
-    } else {
-        theme.fg_style(ThemeColor::Muted)
+    let (mark, color) = match row.outcome {
+        ShellCompletionOutcome::Finished => ("\u{2713}", theme.fg_style(ThemeColor::Muted)),
+        ShellCompletionOutcome::Stopped => ("\u{25cb}", theme.fg_style(ThemeColor::Muted)),
+        ShellCompletionOutcome::Failed => ("\u{2717}", theme.fg_style(ThemeColor::Error)),
     };
-    let mark = if row.failed { "\u{2717}" } else { "\u{2713}" };
     let header = truncate_line(
         &vec![Span::styled(format!(" {mark} {}", row.label), color)],
         width,
@@ -269,9 +245,9 @@ mod tests {
     #[test]
     fn agent_message_header_shape() {
         let row = AgentMessageRow {
-            direction: AgentMessageDirection::Received,
             counterpart: "model-probe".to_string(),
             message: "ready".to_string(),
+            expanded_only: false,
         };
         let rows = render_agent_message(&row, Detail::Overview, &theme(), 60, true);
         assert_eq!(rows.len(), 2, "{rows:?}");
@@ -302,9 +278,9 @@ mod tests {
         // An empty body and a long body render the SAME collapsed header.
         for message in ["  \n  ".to_string(), format!("{} end", "word ".repeat(20))] {
             let row = AgentMessageRow {
-                direction: AgentMessageDirection::Received,
                 counterpart: "root".to_string(),
                 message,
+                expanded_only: false,
             };
             let rows = render_agent_message(&row, Detail::Overview, &theme(), 60, false);
             assert_eq!(rows.len(), 1, "one header row: {rows:?}");
@@ -315,38 +291,12 @@ mod tests {
         }
     }
 
-    /// The arrow comes from the row's actual direction, never parsed out of a string.
-    #[test]
-    fn agent_message_arrows_follow_the_row_direction() {
-        for (direction, arrow) in [
-            (AgentMessageDirection::Received, "\u{2193}"),
-            (AgentMessageDirection::Sent, "\u{2191}"),
-            (AgentMessageDirection::Queued, "\u{2191}"),
-        ] {
-            let row = AgentMessageRow {
-                direction,
-                counterpart: "worker".to_string(),
-                message: "ping".to_string(),
-            };
-            let rows = render_agent_message(&row, Detail::Overview, &theme(), 80, false);
-            let header = flat(&rows[0]);
-            assert!(
-                header.contains(&format!("\u{2709} Agent message \u{b7} {arrow} worker")),
-                "{direction:?} header: {header}"
-            );
-            assert!(
-                !header.contains("ping"),
-                "the body never leaks into the collapsed row: {header}"
-            );
-        }
-    }
-
     #[test]
     fn agent_message_body_gutter_when_expanded() {
         let row = AgentMessageRow {
-            direction: AgentMessageDirection::Received,
             counterpart: "root".to_string(),
             message: "line one\nline two".to_string(),
+            expanded_only: false,
         };
         let rows = render_agent_message(&row, Detail::All, &theme(), 60, false);
         assert_eq!(rows.len(), 3, "{rows:?}");
@@ -370,7 +320,7 @@ mod tests {
     fn shell_completion_rows() {
         let ok = ShellCompletionRow {
             label: "Background shell command finished".to_string(),
-            failed: false,
+            outcome: ShellCompletionOutcome::Finished,
             content: "[bash-done pid:4371 exit:0]".to_string(),
         };
         let rows = render_shell_completion(&ok, Detail::Overview, &theme(), 60, true);
@@ -384,9 +334,25 @@ mod tests {
             theme().fg_style(ThemeColor::Muted),
             "muted when it succeeded"
         );
+        let stopped = ShellCompletionRow {
+            label: "Background shell command stopped \u{b7} exit 1".to_string(),
+            outcome: ShellCompletionOutcome::Stopped,
+            content: "[bash-done pid:11 exit:1 stopped:true]".to_string(),
+        };
+        let rows = render_shell_completion(&stopped, Detail::Overview, &theme(), 60, false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            flat(&rows[0]),
+            " \u{25cb} Background shell command stopped \u{b7} exit 1"
+        );
+        assert_eq!(
+            rows[0][0].style,
+            theme().fg_style(ThemeColor::Muted),
+            "muted neutral tone when explicitly stopped"
+        );
         let failed = ShellCompletionRow {
             label: "Background shell command failed \u{b7} exit 2".to_string(),
-            failed: true,
+            outcome: ShellCompletionOutcome::Failed,
             content: "[bash-done pid:11 exit:2]".to_string(),
         };
         let rows = render_shell_completion(&failed, Detail::Overview, &theme(), 60, false);
@@ -404,7 +370,7 @@ mod tests {
         // the first content row, the four-column continuation on the blank source line.
         let row = ShellCompletionRow {
             label: "Background shell command finished".to_string(),
-            failed: false,
+            outcome: ShellCompletionOutcome::Finished,
             content: "[bash-done pid:99 exit:0]\n\nCommand: \"printf done\"".to_string(),
         };
         let rows = render_shell_completion(&row, Detail::All, &theme(), 60, true);
@@ -423,64 +389,6 @@ mod tests {
             ],
             "{rows:?}"
         );
-    }
-
-    /// The inbox-notice header: the envelope geometry with the inbox as
-    /// the label and the announced message count beside it.
-    #[test]
-    fn inbox_notice_header_shape() {
-        let row = |class: &str, count: Option<u64>| InboxNoticeRow {
-            class: class.to_string(),
-            count,
-            text: "[inbox 19:14 UTC] 3 new messages".to_string(),
-        };
-        let rows = render_inbox_notice(&row("arrival", Some(3)), &theme(), 60, true);
-        assert_eq!(rows.len(), 3, "{rows:?}");
-        assert!(rows[0].is_empty());
-        let header = flat(&rows[1]);
-        assert_eq!(
-            header.trim_end(),
-            " \u{2709} Agent inbox \u{b7} 3 new messages"
-        );
-        // Colors: green envelope, muted inbox label, dim separator and
-        // count (the agent-message envelope styling).
-        assert_eq!(
-            rows[1][1],
-            Span::styled(
-                "\u{2709}".to_string(),
-                theme().fg_style(ThemeColor::Success)
-            )
-        );
-        assert_eq!(
-            rows[1][3],
-            Span::styled(
-                "Agent inbox".to_string(),
-                theme().fg_style(ThemeColor::Muted)
-            )
-        );
-        assert_eq!(
-            rows[1][4],
-            Span::styled(" \u{b7} ".to_string(), theme().fg_style(ThemeColor::Dim))
-        );
-        assert_eq!(
-            rows[1][5],
-            Span::styled(
-                "3 new messages".to_string(),
-                theme().fg_style(ThemeColor::Dim)
-            )
-        );
-        for (row, expected) in [
-            (row("reminder", Some(2)), "2 unread messages"),
-            (row("arrival", Some(1)), "1 new message"),
-            (row("reminder", None), "unread messages"),
-        ] {
-            let header = flat(&render_inbox_notice(&row, &theme(), 60, false)[0]);
-            assert_eq!(
-                header.trim_end(),
-                format!(" \u{2709} Agent inbox \u{b7} {expected}")
-            );
-        }
-        // The expanded body's shape is pinned by the mod.rs gutter table.
     }
 
     /// The un-boxed panel's label and body carry their shared spans with no box background.

@@ -346,6 +346,7 @@ mod tests {
             get_catalog_sources: None,
             remote_source: None,
             probe_override: None,
+            get_default_call_timeout_ms: None,
         });
         Arc::new(Mutex::new(manager))
     }
@@ -553,11 +554,11 @@ mod tests {
                 200,
                 r#"{"issuer":"https://accounts.google.com","authorization_endpoint":"https://accounts.google.com/o/oauth2/v2/auth","token_endpoint":"https://oauth2.googleapis.com/token","token_endpoint_auth_methods_supported":["client_secret_post","client_secret_basic"],"code_challenge_methods_supported":["plain","S256"]}"#,
             ),
-            // expires_in equals the expiry buffer, so the stored token is due for refresh at once.
+            // expires_in is 0 so the stored token is immediately due for refresh on the next call.
             (
                 TOKEN,
                 200,
-                r#"{"access_token":"google-access","refresh_token":"google-refresh","expires_in":300}"#,
+                r#"{"access_token":"google-access","refresh_token":"google-refresh","expires_in":0}"#,
             ),
         ]));
         let user_servers = serde_json::from_value(json!({ "sheets": {
@@ -951,5 +952,292 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert_eq!(error, "ACP MCP server session-tool does not use host OAuth");
+    }
+
+    /// The Python kernel treats OAuth tokens as due 30s before `expires`
+    /// (`_EXPIRY_SKEW_SECONDS`). `mcp.refresh` must actually refresh within that skew window
+    /// rather than returning Ok({}) with the still-due token.
+    #[tokio::test]
+    async fn mcp_refresh_refreshes_oauth_token_within_kernel_expiry_skew() {
+        let agent = tempfile::tempdir().unwrap();
+        let http = Arc::new(fixture_http());
+        let manager = manager(agent.path(), None, http);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        {
+            let mut external = AuthStorage::create(agent.path());
+            external.set(
+                "mcp:fixture",
+                AuthCredential::Oauth {
+                    access: "about-to-expire".to_string(),
+                    refresh: Some("fixture-refresh".to_string()),
+                    expires: now_ms + 15_000,
+                    account_id: None,
+                    endpoint: Some("https://fixture.example/mcp".to_string()),
+                    token_endpoint: Some("https://fixture.example/token".to_string()),
+                    client_id: Some("fixture-client".to_string()),
+                    resource: None,
+                    issuer: None,
+                    audience_mode: None,
+                    enterprise_url: None,
+                },
+            );
+        }
+        let mut handlers = HostRequestHandlers::default();
+        McpManager::register_host_handlers(&manager, &mut handlers);
+        let refresh = handlers.get("mcp.refresh").expect("wired").clone();
+        refresh(HostRequestPayload {
+            data: json!({ "server": "fixture" }),
+        })
+        .await
+        .unwrap();
+        let stored = AuthStorage::create(agent.path())
+            .get_all()
+            .credential("mcp:fixture")
+            .expect("credential persisted");
+        match stored {
+            AuthCredential::Oauth { access, .. } => {
+                assert_eq!(
+                    access, "fixture-access",
+                    "mcp.refresh must refresh a token expiring inside the 30s kernel skew window"
+                );
+            }
+            other => panic!("expected OAuth credential, got {other:?}"),
+        }
+    }
+
+    /// A completed OAuth login surfaces `status: "connected"` in both an existing manager and a
+    /// freshly restarted one.
+    #[tokio::test]
+    async fn oauth_login_is_connected_in_existing_and_restarted_managers() {
+        let agent = tempfile::tempdir().unwrap();
+        let http = Arc::new(ScriptedHttp::new(vec![
+            ("https://mcp.notion.com/mcp", 404, ""),
+            (
+                "https://mcp.notion.com/.well-known/oauth-protected-resource/mcp",
+                404,
+                "",
+            ),
+            (
+                "https://mcp.notion.com/.well-known/oauth-authorization-server",
+                200,
+                r#"{"issuer":"https://mcp.notion.com","authorization_endpoint":"https://mcp.notion.com/authorize","token_endpoint":"https://mcp.notion.com/token","registration_endpoint":"https://mcp.notion.com/register"}"#,
+            ),
+            (
+                "https://mcp.notion.com/register",
+                200,
+                r#"{"client_id":"notion-client"}"#,
+            ),
+            (
+                "https://mcp.notion.com/token",
+                200,
+                r#"{"access_token":"notion-access","refresh_token":"notion-refresh","expires_in":3600}"#,
+            ),
+        ]));
+        let make_manager = |http: Arc<dyn OAuthHttp>| {
+            let user_servers: UserServersFn = Arc::new(|| None);
+            let oauth_servers = Arc::clone(&user_servers);
+            Arc::new(Mutex::new(McpManager::new(McpManagerOptions {
+                auth_storage: AuthStorage::create_with_oauth(
+                    agent.path(),
+                    Arc::new(McpOAuth::with_http(http, oauth_servers)),
+                ),
+                get_user_servers: Box::new(move || user_servers()),
+                begin_login: None,
+                agent_dir: Some(agent.path().to_path_buf()),
+                get_catalog_sources: None,
+                get_default_call_timeout_ms: None,
+                remote_source: None,
+                probe_override: None,
+            })))
+        };
+
+        // Pre-existing worker manager created BEFORE login.
+        let existing_worker = make_manager(Arc::clone(&http) as Arc<dyn OAuthHttp>);
+        let mut existing_handlers = HostRequestHandlers::default();
+        McpManager::register_host_handlers(&existing_worker, &mut existing_handlers);
+        let existing_list = existing_handlers
+            .get("mcp.list_connections")
+            .expect("wired")
+            .clone();
+
+        // Login runs through another manager (e.g. CLI `/mcp login notion`).
+        let cli_manager = make_manager(Arc::clone(&http) as Arc<dyn OAuthHttp>);
+        let ui = PasteUi {
+            auth_url: Arc::new(Mutex::new(String::new())),
+        };
+        let context = cli_manager
+            .lock()
+            .unwrap()
+            .login_context("notion")
+            .expect("notion login context");
+        context.run(&ui, http.as_ref()).await.expect("oauth login");
+
+        // Existing worker sees the cross-process login as connected via mcp.list_connections.
+        let result = existing_list(HostRequestPayload { data: json!({}) })
+            .await
+            .unwrap();
+        let notion = result["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["connectionId"] == "notion")
+            .expect("existing worker must see notion after cross-process login");
+        assert_eq!(notion["status"], "connected");
+
+        // Fresh manager after a simulated daemon restart also reports connected.
+        let restarted = make_manager(Arc::clone(&http) as Arc<dyn OAuthHttp>);
+        let mut restarted_handlers = HostRequestHandlers::default();
+        McpManager::register_host_handlers(&restarted, &mut restarted_handlers);
+        let restarted_list = restarted_handlers
+            .get("mcp.list_connections")
+            .expect("wired")
+            .clone();
+        let result = restarted_list(HostRequestPayload { data: json!({}) })
+            .await
+            .unwrap();
+        let notion = result["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["connectionId"] == "notion")
+            .expect("restarted manager must see notion");
+        assert_eq!(notion["status"], "connected");
+    }
+
+    /// When proactive skew-window refresh fails (e.g. transient HTTP 500 or missing refresh
+    /// token), `mcp.refresh` must report an error instead of returning `Ok({})` while the
+    /// token remains inside the skew window (which would cause `McpIntegration._resolve_token`
+    /// to drop the refresh error and misclassify expiry as `NotEnabled`), and must leave the
+    /// still-unexpired credential intact on disk so the kernel can fall back to it.
+    #[tokio::test]
+    async fn mcp_refresh_errors_without_wiping_unexpired_token_in_skew() {
+        let agent = tempfile::tempdir().unwrap();
+        let failing_http = Arc::new(ScriptedHttp::new(vec![(
+            "https://fixture.example/token",
+            500,
+            r#"{"error":"server_error"}"#,
+        )]));
+        let manager = manager(agent.path(), None, failing_http);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let mut handlers = HostRequestHandlers::default();
+        McpManager::register_host_handlers(&manager, &mut handlers);
+        let refresh = handlers.get("mcp.refresh").expect("wired").clone();
+
+        // Case 1: inside 30s skew window with a refresh token, but token endpoint returns 500.
+        {
+            let mut external = AuthStorage::create(agent.path());
+            external.set(
+                "mcp:fixture",
+                AuthCredential::Oauth {
+                    access: "still-valid-token".to_string(),
+                    refresh: Some("fixture-refresh".to_string()),
+                    expires: now_ms + 15_000,
+                    account_id: None,
+                    endpoint: Some("https://fixture.example/mcp".to_string()),
+                    token_endpoint: Some("https://fixture.example/token".to_string()),
+                    client_id: Some("fixture-client".to_string()),
+                    resource: None,
+                    issuer: None,
+                    audience_mode: None,
+                    enterprise_url: None,
+                },
+            );
+        }
+        let err = refresh(HostRequestPayload {
+            data: json!({ "server": "fixture" }),
+        })
+        .await
+        .expect_err("failed proactive refresh inside skew must surface a refresh error");
+        assert!(
+            err.to_string()
+                .contains("Could not refresh credentials for fixture"),
+            "unexpected error: {err}"
+        );
+        let stored = AuthStorage::create(agent.path());
+        assert!(
+            matches!(
+                stored.get_all().credential("mcp:fixture"),
+                Some(AuthCredential::Oauth { access, expires, .. })
+                    if access == "still-valid-token" && expires == now_ms + 15_000
+            ),
+            "failed proactive refresh must preserve the still-unexpired stored credential"
+        );
+
+        // Case 2: inside 30s skew window with NO refresh token (`refresh: None`).
+        {
+            let mut external = AuthStorage::create(agent.path());
+            external.set(
+                "mcp:fixture",
+                AuthCredential::Oauth {
+                    access: "no-refresh-valid-token".to_string(),
+                    refresh: None,
+                    expires: now_ms + 15_000,
+                    account_id: None,
+                    endpoint: Some("https://fixture.example/mcp".to_string()),
+                    token_endpoint: Some("https://fixture.example/token".to_string()),
+                    client_id: Some("fixture-client".to_string()),
+                    resource: None,
+                    issuer: None,
+                    audience_mode: None,
+                    enterprise_url: None,
+                },
+            );
+        }
+        let err = refresh(HostRequestPayload {
+            data: json!({ "server": "fixture" }),
+        })
+        .await
+        .expect_err("unrefreshable token inside skew must report a refresh error");
+        assert!(
+            err.to_string()
+                .contains("Could not refresh credentials for fixture"),
+            "unexpected error: {err}"
+        );
+        let stored = AuthStorage::create(agent.path());
+        assert!(
+            matches!(
+                stored.get_all().credential("mcp:fixture"),
+                Some(AuthCredential::Oauth { access, expires, .. })
+                    if access == "no-refresh-valid-token" && expires == now_ms + 15_000
+            ),
+            "missing refresh token must preserve the still-unexpired stored credential"
+        );
+
+        // Case 3: truly expired token (`expires <= now`) with failing refresh MUST fail.
+        {
+            let mut external = AuthStorage::create(agent.path());
+            external.set(
+                "mcp:fixture",
+                AuthCredential::Oauth {
+                    access: "expired-token".to_string(),
+                    refresh: Some("fixture-refresh".to_string()),
+                    expires: now_ms - 1_000,
+                    account_id: None,
+                    endpoint: Some("https://fixture.example/mcp".to_string()),
+                    token_endpoint: Some("https://fixture.example/token".to_string()),
+                    client_id: Some("fixture-client".to_string()),
+                    resource: None,
+                    issuer: None,
+                    audience_mode: None,
+                    enterprise_url: None,
+                },
+            );
+        }
+        let err = refresh(HostRequestPayload {
+            data: json!({ "server": "fixture" }),
+        })
+        .await
+        .expect_err("actually expired token with failing refresh must error");
+        assert!(
+            err.to_string()
+                .contains("Could not refresh credentials for fixture"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -150,7 +150,7 @@ fn install_ps1_carries_the_windows_contract() {
         "the ps1 serves win32-x64"
     );
     assert!(
-        text.contains("prime-agent-$version-$platform.tar.gz"),
+        text.contains("mixin-agent-$version-$platform.tar.gz"),
         "the ps1 validates the channel-named artifact row"
     );
     // The arch refusal: an ARM64 Windows machine fails loudly.
@@ -832,10 +832,7 @@ fn windows_install_e2e_builds_the_shipped_link_mode() {
 /// again; a Path untouched by the test is not rewritten at all.
 #[test]
 fn windows_e2e_harnesses_strip_only_their_own_path_entries() {
-    for harness_name in [
-        "test_windows_install.ps1",
-        "test_windows_channel_fallback.ps1",
-    ] {
+    for harness_name in ["test_windows_install.ps1"] {
         let harness = std::fs::read_to_string(
             repo_root()
                 .join("scripts")
@@ -1022,40 +1019,36 @@ fn install_ps1_passes_the_uv_installer_path_as_process_data() {
 /// check.
 #[test]
 fn windows_e2e_harnesses_isolate_the_uv_install() {
-    for harness_name in [
-        "test_windows_install.ps1",
-        "test_windows_channel_fallback.ps1",
-    ] {
-        let harness = std::fs::read_to_string(
-            repo_root()
-                .join("scripts")
-                .join("release")
-                .join(harness_name),
-        )
-        .unwrap_or_else(|_| panic!("read {harness_name}"));
-        assert!(
-            harness.contains("$env:PRIME_AGENT_UV_BIN_DIR = Join-Path $scratch 'uv-bin'"),
-            "{harness_name} must steer BOTH installers' uv installs into its own scratch dir (ownership of shared-profile files is unprovable; isolation removes the class)"
-        );
-        assert!(
-            harness.contains("$callerUvBinDir = $env:PRIME_AGENT_UV_BIN_DIR")
-                && harness.contains("$env:PRIME_AGENT_UV_BIN_DIR = $callerUvBinDir"),
-            "{harness_name} must save and restore the caller's PRIME_AGENT_UV_BIN_DIR like the other override knobs"
-        );
-        // The cleanup finally must never touch the user's uv binaries at
-        // all: no snapshot, no restore, no delete, no ownership guess.
-        let finally_at = harness
-            .rfind("} finally {")
-            .expect("the cleanup finally exists");
-        assert!(
-            !harness[finally_at..].contains(".local\\bin"),
-            "{harness_name}'s cleanup must not touch ~/.local/bin (the install never lands there under the knob)"
-        );
-        assert!(
-            !harness.contains("$uvSnapshotDir") && !harness.contains("$uvRestoreFailed"),
-            "{harness_name} must not carry the snapshot/restore/ownership machinery anymore (the isolated target needs none of it)"
-        );
-    }
+    let harness_name = "test_windows_install.ps1";
+    let harness = std::fs::read_to_string(
+        repo_root()
+            .join("scripts")
+            .join("release")
+            .join(harness_name),
+    )
+    .unwrap_or_else(|_| panic!("read {harness_name}"));
+    assert!(
+        harness.contains("$env:PRIME_AGENT_UV_BIN_DIR = Join-Path $scratch 'uv-bin'"),
+        "{harness_name} must steer BOTH installers' uv installs into its own scratch dir (ownership of shared-profile files is unprovable; isolation removes the class)"
+    );
+    assert!(
+        harness.contains("$callerUvBinDir = $env:PRIME_AGENT_UV_BIN_DIR")
+            && harness.contains("$env:PRIME_AGENT_UV_BIN_DIR = $callerUvBinDir"),
+        "{harness_name} must save and restore the caller's PRIME_AGENT_UV_BIN_DIR like the other override knobs"
+    );
+    // The cleanup finally must never touch the user's uv binaries at
+    // all: no snapshot, no restore, no delete, no ownership guess.
+    let finally_at = harness
+        .rfind("} finally {")
+        .expect("the cleanup finally exists");
+    assert!(
+        !harness[finally_at..].contains(".local\\bin"),
+        "{harness_name}'s cleanup must not touch ~/.local/bin (the install never lands there under the knob)"
+    );
+    assert!(
+        !harness.contains("$uvSnapshotDir") && !harness.contains("$uvRestoreFailed"),
+        "{harness_name} must not carry the snapshot/restore/ownership machinery anymore (the isolated target needs none of it)"
+    );
 }
 
 /// The uv parity gate runs against the fresh-runner contract it asserts
@@ -1120,10 +1113,7 @@ fn windows_install_e2e_gates_the_uv_install_on_a_fresh_runner() {
 /// snapshotted and restored).
 #[test]
 fn windows_e2e_harnesses_keep_the_kernel_prewarm_writes_in_scratch() {
-    for harness_name in [
-        "test_windows_install.ps1",
-        "test_windows_channel_fallback.ps1",
-    ] {
+    for harness_name in ["test_windows_install.ps1"] {
         let harness = std::fs::read_to_string(
             repo_root()
                 .join("scripts")

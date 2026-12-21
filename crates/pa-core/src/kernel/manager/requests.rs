@@ -311,7 +311,7 @@ impl ReplKernelManager {
     async fn execute_inner(
         &self,
         request: Request,
-        opts: ExecuteOptions,
+        mut opts: ExecuteOptions,
         started: Instant,
         hard_bounded: bool,
     ) -> anyhow::Result<InternalExecuteResult> {
@@ -369,6 +369,7 @@ impl ReplKernelManager {
                 })
                 .unwrap_or_default()
         };
+        let on_stream = Mutex::new(opts.on_stream.take());
         let execution = Arc::new(ActiveExecution {
             request_id: request_id.clone(),
             started,
@@ -378,6 +379,7 @@ impl ReplKernelManager {
             buffers: Mutex::new(buffers),
             result_tx: Mutex::new(Some(result_tx)),
             opts,
+            on_stream,
             detached: AtomicBool::new(false),
             stop_signal,
             settled_tx: tokio::sync::watch::channel(false).0,
@@ -658,8 +660,11 @@ impl ReplKernelManager {
                 Wait::Detach(reason) => {
                     // The call stops waiting; the cell does not. Its
                     // completion resolves through the same channel and
-                    // goes to the background sink.
+                    // goes to the background sink. Drop the foreground stream
+                    // callback immediately so the caller's live-update channel
+                    // closes instead of blocking on background settlement.
                     execution.detached.store(true, Ordering::SeqCst);
+                    lock(&execution.on_stream).take();
                     // The residency hold: from the caller's return until
                     // the terminal outcome is admitted, the cell is live
                     // background work the passivation gates must see.
@@ -1101,5 +1106,55 @@ for line in sys.stdin:
             "the tail window must not retain the frame's allocation"
         );
         assert_eq!(buffer.finish(16), oracle(&frame, 16));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn invalid_utf8_on_kernel_stdout_fails_active_execution_instead_of_hanging() {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let python = dir.path().join("bad-utf8-kernel");
+        std::fs::write(
+            &python,
+            r#"#!/usr/bin/env python3
+import json, sys
+
+sys.stdout.buffer.write((json.dumps({"event": "ready", "protocol": 3}) + "\n").encode("utf-8"))
+sys.stdout.buffer.flush()
+
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("type") == "execute":
+        sys.stdout.buffer.write(b"\xff\xfeinvalid-utf8\n")
+        sys.stdout.buffer.flush()
+"#,
+        )
+        .expect("write fake kernel");
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake kernel");
+
+        let manager = ReplKernelManager::new(crate::kernel::shared::KernelManagerOptions {
+            python: Some(python),
+            cwd: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        });
+        manager
+            .start(KernelStartOptions::default())
+            .await
+            .expect("ready handshake");
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.execute("1 + 1", ExecuteOptions::default()),
+        )
+        .await
+        .expect("invalid UTF-8 on kernel stdout must fail the active execution, not hang");
+        let err = outcome.expect_err("protocol failure must return Err");
+        assert!(
+            err.to_string().contains("invalid UTF-8"),
+            "unexpected error: {err:#}"
+        );
+        manager.kill();
     }
 }

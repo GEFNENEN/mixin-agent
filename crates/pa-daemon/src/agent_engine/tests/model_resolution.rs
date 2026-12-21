@@ -70,7 +70,7 @@ fn write_thinking_pair_models_json(agent_dir: &std::path::Path, base_url: &str) 
 
 #[test]
 fn create_config_flags_reach_the_engine_model_resolution() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_custom_provider_models_json(&agent_dir, "http://127.0.0.1:9");
 
@@ -110,7 +110,7 @@ fn create_config_flags_reach_the_engine_model_resolution() {
 
 #[test]
 fn settings_default_drives_unflagged_resolution() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_custom_provider_models_json(&agent_dir, "http://127.0.0.1:9");
     let mut settings = pa_core::settings::SettingsManager::create(dir.path(), &agent_dir);
@@ -329,7 +329,7 @@ fn restore_test_engine(
 
 #[test]
 fn the_startup_chain_refuses_models_outside_the_allowlist() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_custom_provider_models_json(&agent_dir, "http://127.0.0.1:9");
     std::fs::write(
@@ -385,7 +385,7 @@ fn the_startup_chain_refuses_models_outside_the_allowlist() {
 /// stored key.
 #[tokio::test]
 async fn an_api_key_override_keeps_the_merged_headers_but_not_the_stored_team() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_prime_auth(&agent_dir);
     std::fs::write(
@@ -424,7 +424,7 @@ async fn an_api_key_override_keeps_the_merged_headers_but_not_the_stored_team() 
 /// headers keep the team on the wire.
 #[tokio::test]
 async fn request_auth_carries_the_stored_team_header() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_prime_auth(&agent_dir);
     let engine = restore_test_engine(dir.path(), Some("prime-inference"), None);
@@ -446,7 +446,7 @@ async fn request_auth_carries_the_stored_team_header() {
 /// create-time restore pins the saved model after the window instead.
 #[tokio::test]
 async fn revived_session_restores_its_pinned_model_not_the_startup_default() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_prime_auth(&agent_dir);
     let pi = pi_payload();
@@ -464,7 +464,7 @@ async fn revived_session_restores_its_pinned_model_not_the_startup_default() {
 
     let cold = engine.resolve_registry_model().expect("cold resolution");
     assert_eq!(cold.provider, "prime-inference");
-    assert_eq!(cold.id, "z-ai/glm-5.3");
+    assert_eq!(cold.id, "PrimeIntellect/INTELLECT-4");
     assert_eq!(
         server.request_count(),
         0,
@@ -485,7 +485,7 @@ async fn revived_session_restores_its_pinned_model_not_the_startup_default() {
 
 #[tokio::test]
 async fn revived_session_fallback_is_on_the_record() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_prime_auth(&agent_dir);
     // Every fetch fails instantly (the drained queue answers 500): the
@@ -499,17 +499,17 @@ async fn revived_session_fallback_is_on_the_record() {
     engine.restore_session_model(&path, None).await;
     assert_eq!(
         engine.model_fallback_message().as_deref(),
-        Some("Could not restore model prime-inference/internal/glm-5.3-fast. Using prime-inference/z-ai/glm-5.3"),
+        Some("Could not restore model prime-inference/internal/glm-5.3-fast. Using prime-inference/PrimeIntellect/INTELLECT-4"),
         "the fallback is published, never silent"
     );
     let resolved = engine.resolve_registry_model().expect("startup chain");
     assert_eq!(resolved.provider, "prime-inference");
-    assert_eq!(resolved.id, "z-ai/glm-5.3");
+    assert_eq!(resolved.id, "PrimeIntellect/INTELLECT-4");
 }
 
 #[tokio::test]
 async fn create_flags_beat_the_saved_session_model() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_custom_provider_models_json(&agent_dir, "http://127.0.0.1:9");
     let path = session_file_pinning_private_model(dir.path());
@@ -525,7 +525,7 @@ async fn create_flags_beat_the_saved_session_model() {
 
 #[tokio::test]
 async fn fresh_session_without_a_saved_model_keeps_the_startup_chain() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_prime_auth(&agent_dir);
     let server = MockCatalogServer::start(Vec::new()).await;
@@ -543,12 +543,12 @@ async fn fresh_session_without_a_saved_model_keeps_the_startup_chain() {
     engine.restore_session_model(&path, None).await;
     assert!(engine.model_fallback_message().is_none());
     let resolved = engine.resolve_registry_model().expect("startup chain");
-    assert_eq!(resolved.id, "z-ai/glm-5.3");
+    assert_eq!(resolved.id, "PrimeIntellect/INTELLECT-4");
 }
 
 #[tokio::test]
 async fn a_restore_decision_is_scoped_to_its_session_file() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_prime_auth(&agent_dir);
     let pi = pi_payload();
@@ -578,7 +578,7 @@ async fn a_restore_decision_is_scoped_to_its_session_file() {
     other.rewrite().unwrap();
     engine.set_session_file(other_path);
     let moved = engine.resolve_registry_model().expect("moved resolution");
-    assert_eq!(moved.id, "z-ai/glm-5.3");
+    assert_eq!(moved.id, "PrimeIntellect/INTELLECT-4");
     assert!(
         engine.model_fallback_message().is_none(),
         "the old file's decision does not leak into the moved-to session"
@@ -587,7 +587,7 @@ async fn a_restore_decision_is_scoped_to_its_session_file() {
 
 #[tokio::test]
 async fn a_model_switch_never_leaks_into_the_replacement_session() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_prime_auth(&agent_dir);
     write_custom_provider_models_json(&agent_dir, "http://127.0.0.1:9");
@@ -637,9 +637,45 @@ async fn a_model_switch_never_leaks_into_the_replacement_session() {
     assert!(engine.model_fallback_message().is_none());
 }
 
+#[test]
+fn a_model_switch_clears_the_startup_fallback_message() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let agent_dir = dir.path().join("agent");
+    write_prime_auth(&agent_dir);
+    write_custom_provider_models_json(&agent_dir, "http://127.0.0.1:9");
+    // Settings point at a model only in the live catalog (no auth
+    // configured for it here), so the startup chain falls back.
+    std::fs::write(
+        agent_dir.join("settings.json"),
+        serde_json::json!({
+            "defaultProvider": "prime-inference",
+            "defaultModel": "internal/glm-5.3-fast",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let engine = restore_test_engine(dir.path(), None, None);
+    let _ = engine.resolve_model().expect("startup chain resolves");
+    assert!(
+        engine.model_fallback_message().is_some(),
+        "the startup fallback warning must be present before the switch"
+    );
+
+    assert!(engine.switch_model(EngineModelSelection {
+        provider: Some("battery".to_string()),
+        model: Some("mock-1".to_string()),
+        api_key: None,
+        thinking: None,
+    }));
+    assert!(
+        engine.model_fallback_message().is_none(),
+        "an explicit model switch must clear the stale fallback warning"
+    );
+}
+
 #[tokio::test]
 async fn an_unpersisted_session_keeps_its_live_selection() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_thinking_pair_models_json(&agent_dir, "http://127.0.0.1:9");
     let engine = std::sync::Arc::new(restore_test_engine(dir.path(), None, None));
@@ -675,7 +711,7 @@ async fn an_unpersisted_session_keeps_its_live_selection() {
 
 #[tokio::test]
 async fn a_replacement_restores_the_moved_to_sessions_saved_thinking_level() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_thinking_pair_models_json(&agent_dir, "http://127.0.0.1:9");
     let engine = restore_test_engine(dir.path(), None, None);
@@ -717,7 +753,7 @@ async fn a_replacement_restores_the_moved_to_sessions_saved_thinking_level() {
 
 #[tokio::test]
 async fn a_compacted_session_restores_its_post_compaction_model() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_thinking_pair_models_json(&agent_dir, "http://127.0.0.1:9");
     let mut session =
@@ -766,7 +802,7 @@ async fn a_compacted_session_restores_its_post_compaction_model() {
 
 #[tokio::test]
 async fn create_flags_survive_a_session_replacement() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_thinking_pair_models_json(&agent_dir, "http://127.0.0.1:9");
     let engine = std::sync::Arc::new(restore_test_engine(dir.path(), None, None));
@@ -809,7 +845,7 @@ async fn create_flags_survive_a_session_replacement() {
 
 #[tokio::test]
 async fn a_replacement_re_clamps_the_thinking_level_against_the_restored_model() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_thinking_pair_models_json(&agent_dir, "http://127.0.0.1:9");
     let engine = restore_test_engine(dir.path(), None, None);
@@ -841,7 +877,7 @@ async fn a_replacement_re_clamps_the_thinking_level_against_the_restored_model()
 
 #[test]
 fn switch_model_never_poisons_the_selection_with_a_refused_candidate() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_custom_provider_models_json(&agent_dir, "http://127.0.0.1:9");
     std::fs::write(
@@ -934,7 +970,7 @@ fn switch_model_propagates_the_new_model_to_the_child_identity() {
 
 #[test]
 fn configure_model_merges_only_present_fields() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_custom_provider_models_json(&agent_dir, "http://127.0.0.1:9");
     let engine = AgentSessionEngine::new(AgentEngineConfig {
@@ -969,7 +1005,7 @@ fn configure_model_merges_only_present_fields() {
 
 #[test]
 fn agent_engine_reports_model_resolution_failures() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     // One auth-configured model keeps the available list non-empty in
     // every environment (a clean env with no credentials resolves to
     // "No models available" before the flagged-provider error, while a
@@ -1034,7 +1070,7 @@ fn agent_engine_reports_model_resolution_failures() {
 
 #[test]
 fn configure_model_thinking_clamps_to_the_models_supported_levels() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
     std::fs::write(
@@ -1096,7 +1132,7 @@ fn configure_model_thinking_clamps_to_the_models_supported_levels() {
 
 #[tokio::test]
 async fn a_pre_read_saved_context_restores_like_the_file_read() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_thinking_pair_models_json(&agent_dir, "http://127.0.0.1:9");
 
@@ -1156,7 +1192,7 @@ async fn a_pre_read_saved_context_restores_like_the_file_read() {
 
 #[test]
 fn a_model_switch_keeps_the_agent_slot_in_sync_with_the_reported_level() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     write_thinking_pair_models_json(&agent_dir, "http://127.0.0.1:9");
     let engine = AgentSessionEngine::new(AgentEngineConfig {
@@ -1266,7 +1302,7 @@ async fn private_default_create_worker(
 #[tokio::test]
 async fn a_fresh_create_falls_back_with_a_recorded_message() {
     for no_session in [false, true] {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         let worker = private_default_create_worker(dir.path(), Vec::new()).await;
         let mut payload = json!({ "cwd": dir.path() });
         if no_session {
@@ -1285,12 +1321,12 @@ async fn a_fresh_create_falls_back_with_a_recorded_message() {
             .await;
         let data = state.data.expect("state data");
         assert_eq!(
-            data["model"]["id"], "z-ai/glm-5.3",
+            data["model"]["id"], "PrimeIntellect/INTELLECT-4",
             "the fallback is the featured default: {data}"
         );
         assert_eq!(
             summary["modelFallbackMessage"],
-            "Default model prime-inference/internal/glm-5.3-fast is not available. Using prime-inference/z-ai/glm-5.3",
+            "Default model prime-inference/internal/glm-5.3-fast is not available. Using prime-inference/PrimeIntellect/INTELLECT-4",
             "the fallback is on the record (noSession={no_session}): {summary}"
         );
         let attached = worker
@@ -1350,7 +1386,7 @@ fn an_inexact_model_selection_shows_one_warning_row_across_turns() {
         ),
     )]);
     for (model_id, expected_rows) in [("claude-opus-4-7", 0), ("no-such-model", 1)] {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::restricted_temp_dir();
         let agent_dir = dir.path().join("agent");
         std::fs::create_dir_all(&agent_dir).unwrap();
         // The provider's default model is the template an unknown id rebuilds on.
@@ -1407,7 +1443,7 @@ fn an_inexact_model_selection_shows_one_warning_row_across_turns() {
 
 #[test]
 fn unauthenticated_startup_chain_prefers_default_over_first_catalog_entry() {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = crate::test_support::restricted_temp_dir();
     let agent_dir = dir.path().join("agent");
     let engine = AgentSessionEngine::new(AgentEngineConfig {
         cwd: dir.path().to_path_buf(),
@@ -1439,6 +1475,57 @@ fn unauthenticated_startup_chain_prefers_default_over_first_catalog_entry() {
         .expect("resolved unauthenticated startup model");
     assert_eq!(
         (resolved.provider.as_str(), resolved.id.as_str()),
-        ("prime-inference", "z-ai/glm-5.3")
+        ("prime-inference", "PrimeIntellect/INTELLECT-4")
+    );
+}
+
+/// A direct-call seam (a slash command, compaction, refinement) reads the
+/// session model and then reaches the provider itself: the target's auth
+/// headers must therefore ride on the model it hands back, or a provider
+/// routing on a required header answers 400 (opencode-go: `MissingSessionID`).
+#[test]
+fn session_model_carries_the_target_headers() {
+    let dir = crate::test_support::restricted_temp_dir();
+    let agent_dir = dir.path().join("agent");
+    write_custom_provider_models_json(&agent_dir, "http://127.0.0.1:9");
+    let engine = AgentSessionEngine::new(AgentEngineConfig {
+        cwd: dir.path().to_path_buf(),
+        agent_dir,
+        provider: Some("battery".to_string()),
+        model: Some("mock-1".to_string()),
+        api_key: None,
+        thinking: None,
+        session_dir: None,
+        session_file: None,
+        faux_script: None,
+        supervisor_link: None,
+        telemetry_disabled: None,
+        cron_store: None,
+        queued_steering_probe: None,
+    })
+    .unwrap();
+    let mut model = engine.resolve_registry_model().expect("resolved model");
+    assert!(model.headers.is_none(), "resolution alone carries none");
+    model.headers = None;
+    *engine
+        .provider_target
+        .write()
+        .expect("provider target lock") =
+        Some(pa_core::session_engine::provider_adapter::ProviderTarget {
+            api_key: None,
+            model,
+            service_tier: None,
+            headers: Some(std::collections::BTreeMap::from([(
+                "x-opencode-session".to_string(),
+                "session-1".to_string(),
+            )])),
+        });
+    let live = engine.session_model().expect("session model");
+    assert_eq!(
+        live.headers
+            .as_ref()
+            .and_then(|headers| headers.get("x-opencode-session"))
+            .map(String::as_str),
+        Some("session-1")
     );
 }

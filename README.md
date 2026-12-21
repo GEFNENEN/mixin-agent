@@ -19,8 +19,8 @@ Prime Agent: A Self-Improving RLM Harness
 </p>
 
 <p align="center">
-  <a href="https://github.com/PrimeIntellect-ai/prime-agent/actions/workflows/ci.yml">
-    <img src="https://github.com/PrimeIntellect-ai/prime-agent/actions/workflows/ci.yml/badge.svg" alt="CI" />
+  <a href="https://github.com/GEFNENEN/mixin-agent/actions/workflows/ci.yml">
+    <img src="https://github.com/GEFNENEN/mixin-agent/actions/workflows/ci.yml/badge.svg" alt="CI" />
   </a>
   <a href="https://arxiv.org/abs/2608.23552">
     <img src="https://img.shields.io/badge/arXiv-2608.23552-b31b1b.svg" alt="arXiv" />
@@ -33,6 +33,15 @@ Prime Agent: A Self-Improving RLM Harness
   </a>
 </p>
 
+> ### About this fork
+>
+> **Mixin Agent** is a fork of [PrimeIntellect-ai/prime-agent](https://github.com/PrimeIntellect-ai/prime-agent), maintained at [GEFNENEN/mixin-agent](https://github.com/GEFNENEN/mixin-agent).
+>
+> - **Upstream:** `PrimeIntellect-ai/prime-agent`. This repository keeps the GitHub fork relationship; upstream is synced periodically. Fork-specific changes are listed in [`PATCHES.md`](PATCHES.md); the sync process is in [`MAINTAINING.md`](MAINTAINING.md).
+> - **Identity & coexistence:** this fork installs as `mixin-agent` (command `mixin-agent`, install prefix `~/.local/share/mixin-agent`, config `~/.mixin-agent`). It has its own runtime identity and can coexist with an official Prime Agent installation.
+> - **Releases & updates:** releases are published on this repository's GitHub Releases with this fork's own version line (from `0.1.0`); installed builds auto-update from this repository's channel.
+> - **Desktop client:** [GEFNENEN/mixin-agent-desktop](https://github.com/GEFNENEN/mixin-agent-desktop).
+
 Prime Agent is an open-source coding and research agent for general and long-running work. It is designed around two core abstractions:
 
 - The **[Recursive Language Model (RLM)](https://www.primeintellect.ai/blog/rlm)** treats context as variables (*prompt-as-a-variable*) and tools like recursive subagents as function calls (*programmatic tool /sub-agent calling*) inside a persistent REPL.
@@ -43,13 +52,13 @@ Prime Agent is an open-source coding and research agent for general and long-run
 Install the latest stable version with the one-command installer:
 
 ```bash
-curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh
+curl -fsSL https://github.com/GEFNENEN/mixin-agent/releases/latest/download/install.sh | sh
 ```
 
 On Windows, install from PowerShell:
 
 ```powershell
-irm https://app.primeintellect.ai/prime-agent/install.ps1 | iex
+irm https://github.com/GEFNENEN/mixin-agent/releases/latest/download/install.ps1 | iex
 ```
 
 The Windows installer downloads the latest stable Windows x64 build and verifies its checksum before installation.
@@ -91,16 +100,6 @@ prime-agent doctor [--fix]           # Inspect or repair background services
 prime-agent update [--force]         # Update Prime Agent
 prime-agent shutdown [--force]       # Stop every agent, worker, and background service
 ```
-
-Prime Agent can also serve the Agent2Agent (A2A) 1.0 protocol, so any A2A client can drive it:
-
-```bash
-prime-agent --mode a2a                                    # Serve A2A on http://127.0.0.1:7800
-PRIME_AGENT_A2A_TOKEN=<secret> prime-agent --mode a2a --a2a-port 7800
-curl http://127.0.0.1:7800/.well-known/agent-card.json    # Public agent card
-```
-
-Each A2A `contextId` gets its own Prime Agent session, and its tasks run one at a time. A task is one prompt turn, plus the follow-up turns of the work it started (subagents, goal and autonomous continuations); replies stream over SSE. Every route except the agent card requires `Authorization: Bearer <token>`. Without `PRIME_AGENT_A2A_TOKEN`, the mode mints a token for the run, writes it to an owner-only file in the agent dir, and prints the path. To serve several clients, pass `--a2a-clients <file>` instead: a JSON object mapping each client name to its own token, such as `{"ci": "<token>", "dashboard": "<token>"}`. Each client sees only the tasks and contexts it created; another client's task answers like an unknown one, and the same `contextId` from two clients is two conversations. A message whose `acceptedOutputModes` excludes the card's output mode (`text/markdown`) is refused. `CancelTask` stops the task's turn, its queued input, its subagents, and any goal or autonomous loop. `--a2a-max-contexts` (default 64) caps the conversations that hold a live worker; a new `contextId` beyond it is refused. Behind a TLS front, `--a2a-public-url` sets the URL the card advertises. Contexts and tasks live in the server's memory: after a restart, a reused `contextId` starts a new conversation.
 
 ## Built for Long-Running Work
 Prime Agent is built for long-running work, especially for evaluations in research. These features are available in the TUI, and when run autonomously.

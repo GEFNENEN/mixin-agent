@@ -2,8 +2,8 @@
 //! and the abort family.
 use super::{
     clear_withdrawn_progress_note, json, persist_custom_row, response_failure, response_success,
-    KillCloseReason, Lane, QueueCheckpoint, QueuedItem, Result, SessionFile, TurnSettle, VecDeque,
-    Worker, PROMPT_ABORTED_BEFORE_DELIVERY, SIDE_QUESTION_SETTLE_TIMEOUT,
+    KillCloseReason, Lane, QueueCheckpoint, QueuedItem, Result, SessionFile, VecDeque, Worker,
+    PROMPT_ABORTED_BEFORE_DELIVERY, SIDE_QUESTION_SETTLE_TIMEOUT,
 };
 
 use serde_json::Value;
@@ -26,6 +26,7 @@ impl Worker {
                     | "set_session_entry_label"
                     | "navigate_tree"
                     | "fork"
+                    | "fork_prepare"
                     | "export_html"
                     | "export_jsonl"
             )
@@ -43,6 +44,8 @@ impl Worker {
             "steer" => self.handle_queue(payload, Lane::Steering),
             "follow_up" => self.handle_queue(payload, Lane::FollowUp),
             "abort" => self.handle_abort(payload),
+            "restart_kernel" => self.handle_restart_kernel(payload).await,
+            "kernel_restart_status" => self.handle_kernel_restart_status().await,
             "abort_and_send_queued" => self.handle_abort_and_send_queued(),
             "start_side_question" => {
                 if let Err(response) = self.require_created("start_side_question") {
@@ -81,8 +84,18 @@ impl Worker {
             "set_mcp_static_token" => self.handle_set_mcp_static_token(payload).await,
             "remove_mcp_connection" => self.handle_remove_mcp_connection(payload).await,
             "get_rlm_children" => self.handle_get_rlm_children().await,
+            "get_swarm_board" => self.handle_get_swarm_board().await,
+            "get_semantic_edges" => self.handle_get_semantic_edges().await,
             "get_context_tree" => self.handle_get_context_tree().await,
             "get_commands" => self.handle_get_commands().await,
+            "harness_refinements" => self.handle_harness_refinements().await,
+            "review_get_state" => self.handle_review_get_state().await,
+            "review_audit_now" => self.handle_review_audit_now(payload).await,
+            "review_cancel" => self.handle_review_cancel(),
+            "review_set_stance" => self.handle_review_set_stance(payload),
+            "review_delete" => self.handle_review_delete(payload),
+            "review_cleanup_sessions" => self.handle_review_cleanup_sessions(payload).await,
+            "review_update_session" => self.handle_review_update_session(payload).await,
             "get_resource_snapshot" => self.handle_get_resource_snapshot().await,
             "get_session_context" => self.handle_get_session_context(),
             "get_system_prompt" => self.handle_get_system_prompt().await,
@@ -115,6 +128,7 @@ impl Worker {
             "set_session_entry_label" => self.tree_navigation.set_session_entry_label(payload),
             "navigate_tree" => self.handle_navigate_tree(payload).await,
             "fork" => self.handle_fork(payload).await,
+            "fork_prepare" => self.handle_fork_prepare(payload).await,
             "abort_branch_summary" => {
                 self.tree_navigation.abort();
                 response_success(None, "abort_branch_summary", None)
@@ -138,6 +152,7 @@ impl Worker {
             "reload" => self.handle_reload().await,
             "cancel_rlm_child" => self.handle_cancel_rlm_child(payload).await,
             "delete_rlm_subagent" => self.handle_delete_rlm_subagent(payload).await,
+            "cleanup_rlm_subagents" => self.handle_cleanup_rlm_subagents(payload).await,
             // The engine call blocks on the engine runtime, so it
             // runs on a blocking thread like every other engine call.
             "set_rlm_max_depth" => self.handle_set_rlm_max_depth(payload).await,
@@ -159,6 +174,12 @@ impl Worker {
             "heartbeat_get" => self.handle_heartbeat_get(payload),
             "heartbeat_set" => self.handle_heartbeat_set(payload).await,
             "heartbeat_update" => self.handle_heartbeat_update(payload).await,
+            "get_opencode_go_state" => {
+                crate::opencode_go::handle_get_state(self, command_type, payload).await
+            }
+            "switch_opencode_go_account" => {
+                crate::opencode_go::handle_switch(self, command_type, payload)
+            }
             other => response_failure(
                 None,
                 command_type,
@@ -331,6 +352,7 @@ impl Worker {
             // The queue parks and a plain prompt is rejected until a
             // resume site fires.
             core.queued_input_suspended = true;
+            core.abort_suspended_queue = true;
         }
         // Queue-INVISIBLE turn actions cancel: a direct prompt admitted on an idle
         // session never became a queue row, so the abort must resolve its waiting
@@ -349,9 +371,7 @@ impl Worker {
                             self.prompt_admissions.clear(id);
                         }
                         if let Some(done) = item.done {
-                            let _ = done.send(TurnSettle::Withdrawn(
-                                PROMPT_ABORTED_BEFORE_DELIVERY.to_string(),
-                            ));
+                            done.withdraw(PROMPT_ABORTED_BEFORE_DELIVERY);
                         }
                     }
                 }
@@ -361,12 +381,14 @@ impl Worker {
             cancel(&mut core.follow_up);
             clear_withdrawn_progress_note(&core, self.engine.as_ref());
         }
+        let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
         // A withdrawn continuation's pending guard already released at ITS admission,
         // so the withdraw clears nothing (a mirror clear could drop an unrelated guard).
         self.compaction.abort();
         // The in-flight turn's fetch cancels now, not at its next
         // streamed event.
         self.engine.abort_in_flight_turn();
+        self.idle_notify.notify_waiters();
         // An idle withdrawal has no turn-end event to refresh the roster.
         self.push_roster_delta();
     }
@@ -384,13 +406,27 @@ impl Worker {
             }
             Some("background_cell") => {
                 let stopped = self.engine.abort_background_cell();
-                // The report: the idle cancel says whether it stopped a
-                // parked cell, so the frontend can note the outcome
-                // instead of answering success either way.
                 response_success(
                     None,
                     "abort",
                     Some(json!({ "stoppedBackgroundCell": stopped })),
+                )
+            }
+            Some("awaited_bash") => {
+                let stopped = self
+                    .agent_engine
+                    .as_ref()
+                    .map_or(0, |engine| engine.pending_awaited_bash_snapshots());
+                if let Some(engine) = self.agent_engine.as_ref() {
+                    let engine = std::sync::Arc::clone(engine);
+                    tokio::spawn(async move {
+                        engine.abort_awaited_bash_snapshots().await;
+                    });
+                }
+                response_success(
+                    None,
+                    "abort",
+                    Some(json!({ "stoppedAwaitedBash": stopped })),
                 )
             }
             Some(unknown) => response_failure(
@@ -399,6 +435,73 @@ impl Worker {
                 &format!("unknown abort scope: {unknown}"),
                 None,
             ),
+        }
+    }
+
+    async fn handle_restart_kernel(&self, payload: &Value) -> DaemonResponse {
+        if let Err(response) = self.require_created("restart_kernel") {
+            return response;
+        }
+        let mode = payload
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("restore")
+            .to_string();
+        let keep_snapshot = match mode.as_str() {
+            "restore" => true,
+            "reset" => false,
+            other => {
+                return response_failure(
+                    None,
+                    "restart_kernel",
+                    &format!("unknown kernel restart mode: {other}"),
+                    None,
+                );
+            }
+        };
+        match self.engine.restart_kernel(keep_snapshot).await {
+            Ok(outcome) => {
+                if let Some(error) = outcome.discard_error {
+                    // The kernel restarted, but the namespace the user asked to
+                    // discard survived: that deletion failure is never a success.
+                    return response_failure(
+                        None,
+                        "restart_kernel",
+                        &format!("the saved Python namespace could not be deleted: {error}"),
+                        None,
+                    );
+                }
+                response_success(
+                    None,
+                    "restart_kernel",
+                    Some(json!({
+                        "mode": mode,
+                        "hadKernel": outcome.had_kernel,
+                        "hadSnapshot": outcome.had_snapshot,
+                        "snapshotAvailable": outcome.snapshot_available,
+                    })),
+                )
+            }
+            Err(error) => response_failure(None, "restart_kernel", &error.to_string(), None),
+        }
+    }
+
+    /// `kernel_restart_status`: what a restart would act on right now. Read
+    /// only; the UI explains the action instead of guessing at it.
+    async fn handle_kernel_restart_status(&self) -> DaemonResponse {
+        if let Err(response) = self.require_created("kernel_restart_status") {
+            return response;
+        }
+        match self.engine.kernel_restart_status().await {
+            Ok(status) => response_success(
+                None,
+                "kernel_restart_status",
+                Some(json!({
+                    "kernelRunning": status.kernel_running,
+                    "snapshotAvailable": status.snapshot_available,
+                })),
+            ),
+            Err(error) => response_failure(None, "kernel_restart_status", &error.to_string(), None),
         }
     }
 
@@ -742,9 +845,11 @@ impl Worker {
         core.turn_cancelled = true;
         // The same TS `requestAbort()` suspension as the bare `abort`.
         core.queued_input_suspended = true;
+        core.abort_suspended_queue = true;
         drop(core);
-        // And the same eager agent abort.
+        let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
         self.engine.abort_in_flight_turn();
+        self.idle_notify.notify_waiters();
         response_success(None, "abort_and_clear_queue", cleared.data)
     }
 
@@ -825,9 +930,13 @@ impl Worker {
             KillCloseReason::Shutdown => crate::rlm_children::ChildCloseReason::Shutdown,
             KillCloseReason::Replaced => crate::rlm_children::ChildCloseReason::Replaced,
         };
-        if let Err(error) = self.close_rlm_children(child_reason).await {
-            eprintln!("pa-daemon: RLM child close at kill failed: {error:#}");
-        }
+        let children_closed = match self.close_rlm_children(child_reason).await {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("pa-daemon: RLM child close at kill failed: {error:#}");
+                false
+            }
+        };
         // The `archived` entry lands before the turn's aborted row (the abort flag
         // below gates the aborted row), so the file order stays the TS one.
         // The guard rides a block, not an explicit drop: a `drop(core)` does not
@@ -874,6 +983,9 @@ impl Worker {
         // object, so the #235 engine-drop teardown cannot run yet — dispose explicitly.
         if let Some(agent_engine) = &self.agent_engine {
             agent_engine.dispose_kernel().await;
+        }
+        if children_closed {
+            self.remove_minted_board();
         }
         let active_session_id = self.core.lock().unwrap().active_session_id.clone();
         let _ = self.emit_session_closed(&active_session_id, reason.session_closed_reason());
@@ -933,7 +1045,12 @@ impl Worker {
                 return response_failure(None, command, &error.to_string(), None);
             }
         }
-        let summary = self.summary_locked(&core, inputs);
+        let mut summary = self.summary_locked(&core, inputs);
+        let rename_sequence = self
+            .roster_delta_sequence
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        summary.roster_delta_sequence = Some(rename_sequence);
         // TS #2529 `applyStateSessionName`: a rename that changed an
         // existing name leaves the renamed session a displayed transcript
         // notice (" by parent" when the rename arrived from the parent

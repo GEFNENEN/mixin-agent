@@ -25,7 +25,7 @@ use pa_core::session_engine::session_commands::{
 };
 use pa_types::ai::Model;
 
-use crate::auto_compaction::AutoCompactionRun;
+use crate::auto_compaction::{AutoCompactionRun, EmptyReplyCompactionRun};
 use crate::engine::{
     BranchSummaryOutcome, BranchSummaryRequest, BranchSummaryRun, CompactionOutcome,
     CompactionRequest, CompactionRun, EngineEvent, EngineModelSelection, PromptRequest,
@@ -57,7 +57,7 @@ use turn_types::{
     TurnAdmission, TurnOnce, TurnPrompt, TurnResult,
 };
 
-mod model;
+pub(crate) mod model;
 
 pub(crate) use model::saved_session_context_from_parts;
 
@@ -71,6 +71,7 @@ pub(crate) use artifacts::artifact_reference;
 pub use config::AgentEngineConfig;
 pub(crate) use config::AutonomousAdmission;
 pub(crate) use config::CreateSessionResources;
+pub(crate) use config::StalledRunNotice;
 pub use config::SupervisorLinkConfig;
 use config::{GoalRuntimeHandles, ModelResolutionWarning, RestoredSessionModel};
 
@@ -116,6 +117,12 @@ pub struct AgentSessionEngine {
     pub(crate) config: AgentEngineConfig,
     /// The session-scoped ACP MCP store, shared with the core engine's prompt gating.
     pub(crate) mcp: std::sync::Arc<std::sync::Mutex<pa_core::mcp::McpManager>>,
+    /// The last turn error and when it was recorded (operator directive
+    /// 2026-12-06): set when a turn settles with `StopReason::Error`,
+    /// cleared by the next clean assistant reply; the summary surfaces it
+    /// so an inspecting sibling sees why an errored session dropped to
+    /// idle.
+    pub(crate) last_turn_error: std::sync::Mutex<Option<(String, i64)>>,
     pub(crate) late_agent_message_sink:
         std::sync::Mutex<Option<pa_core::LateSentAgentMessageHandler>>,
     /// Whether this run's usage crossed the goal's token budget: the boundary
@@ -155,6 +162,15 @@ pub struct AgentSessionEngine {
     /// The worker's post-drain inbox seam (see `set_inbox_read_hook`).
     pub(crate) inbox_read_hook:
         std::sync::Mutex<Option<pa_core::session_engine::inbox::InboxReadHook>>,
+    /// Wakes `run_turn_once` when `abort_in_flight_turn` fires so aborts
+    /// arriving during `<pickup, AgentStart>` or silent provider waits are
+    /// never dropped even before `Agent::inner.run` is installed.
+    pub(crate) turn_abort_notify: std::sync::Arc<tokio::sync::Notify>,
+    /// Per-session frequency-based inbox router (inline vs pull-mode).
+    pub(crate) inbox_router: std::sync::Arc<pa_core::session_engine::inbox::InboxRouter>,
+    /// The routing settings the latest arrival read; the wake row's delivery
+    /// check reuses them instead of reading settings again.
+    pub(crate) inbox_routing: std::sync::Mutex<pa_core::session_engine::inbox::InboxRoutingConfig>,
     pub(crate) quota_park: std::sync::Arc<std::sync::Mutex<Option<QuotaParkState>>>,
     /// Whether the settled turn parked: the park's pause, not the goal's death.
     pub(crate) quota_parked_this_run: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -167,9 +183,15 @@ pub struct AgentSessionEngine {
         std::sync::Mutex<Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>>,
     /// The worker-owned session file (conversation-log path), set at create.
     session_file: std::sync::Mutex<Option<std::path::PathBuf>>,
+    /// Tree-scoped ephemeral swarm board path for `--no-session` trees.
+    pub(crate) board_path: std::sync::Mutex<Option<std::path::PathBuf>>,
     /// The authoritative model selection: the process fallback, re-bound when
     /// a create carries explicit wire flags.
     selection: std::sync::RwLock<EngineModelSelection>,
+    /// An explicit request output cap for this session (the hidden review
+    /// child's connection-level budget). `None` keeps each model's own
+    /// advertised budget.
+    request_max_tokens: std::sync::RwLock<Option<u64>>,
     /// The restored-from-session decision, scoped to the file it was computed
     /// for: a revived session's saved model (or the fallback message); an
     /// explicit flag wins.
@@ -185,6 +207,10 @@ pub struct AgentSessionEngine {
     /// The resolved effective thinking level, computed once at create so
     /// summary/state polls during a live turn stay side-effect-free.
     effective_thinking: std::sync::RwLock<Option<pa_types::ai::ModelThinkingLevel>>,
+    /// The session's resolved delegation effort (the create flag or the
+    /// settings default): the prompt layer's input and the spawn
+    /// step-down seed. `None` is a session without the knob.
+    subagent_effort: std::sync::RwLock<Option<pa_types::ai::SubagentEffort>>,
     pub(crate) service_tier: std::sync::RwLock<Option<pa_types::ai::ServiceTier>>,
     /// The `transport` setting, read by the built session's stream on every
     /// request that did not pin a transport: seeded from settings at build,
@@ -197,6 +223,10 @@ pub struct AgentSessionEngine {
     core_state: std::sync::Mutex<core_state::CoreSessionState>,
     threshold_yielded: Arc<std::sync::atomic::AtomicBool>,
     threshold_checks_enabled: Arc<std::sync::atomic::AtomicBool>,
+    /// Snapshot `(leaf_id, live_message_count)` recorded when an automatic
+    /// threshold check skipped as `TooShort`; suppresses duplicate checks while
+    /// history is unchanged and clears automatically once the transcript grows.
+    pub(crate) too_short_skip_snapshot: std::sync::Mutex<Option<(Option<String>, usize)>>,
     /// The build gate: at most one `build_session` in flight; the eager build
     /// and the first demand seam meet at one build.
     pub(crate) session_build: tokio::sync::Mutex<()>,
@@ -231,13 +261,17 @@ pub struct AgentSessionEngine {
     /// key serves that provider only (see
     /// [`Self::selection_api_key_for`]).
     pub(crate) selection_api_key_provider: std::sync::RwLock<Option<String>>,
+    /// A session-scoped account override: the catalog key and the provider it
+    /// is bound to. Kept separate from `selection.api_key` so clearing the
+    /// override restores the create-time key instead of erasing it.
+    pub(crate) request_api_key_override: std::sync::RwLock<Option<(String, String)>>,
     /// One shared supervisor-link client: agent messaging and RLM children
     /// multiplex the same connection.
     link: Arc<crate::supervisor_link::SupervisorLink>,
     /// Supervisor-backed RLM children; `None` for standalone workers.
     pub(crate) children: Option<Arc<SupervisorChildSessions>>,
-    /// The in-flight refinement children, keyed by the child's active
-    /// session id for the settle's terminal hook.
+    /// The in-flight refinement children, keyed by the child's stable
+    /// `rlm_child_id` for the settle's terminal hook.
     pub(crate) refine_flights: std::sync::Mutex<
         std::collections::HashMap<String, crate::refine_children::RefineChildFlight>,
     >,
@@ -246,6 +280,16 @@ pub struct AgentSessionEngine {
     /// never interleaves with a running turn's rows.
     pub(crate) pending_refine_outcomes:
         std::sync::Mutex<Vec<crate::refine_children::PendingRefineOutcome>>,
+    /// Count of settled refinement outcomes still owed to the session (parked
+    /// or currently applying/emitting). Incremented when a child parks its
+    /// outcome and decremented only after the runner emits its rows and event
+    /// (or when `abandon_refine_children` drops parked outcomes). The worker's
+    /// idle and quiescence barriers hold while non-zero so a headless run
+    /// never finishes with an unapplied refinement outcome.
+    pub(crate) refine_outcomes_owed: std::sync::atomic::AtomicUsize,
+    /// Worker idle notifier wired alongside `work_notify` so abandoning parked
+    /// refine outcomes wakes quiescence waiters waiting on `refine_outcome_owed`.
+    pub(crate) refine_idle_notify: std::sync::Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
     /// Orders refinement-child admissions (prepare, spawn, flight record,
     /// prompt release) against an abandon.
     pub(crate) refine_spawn_lock: tokio::sync::Mutex<()>,
@@ -257,6 +301,9 @@ pub struct AgentSessionEngine {
     /// build; `None` without a worker pump.
     progress_note_emit:
         std::sync::Mutex<Option<pa_core::session_engine::rlm_host::RlmProgressNoteEmit>>,
+    /// The worker's roster push queue, fired when background work settles
+    /// so the roster refreshes without waiting for a wake turn.
+    roster_push_hook: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     usage_store: std::sync::Mutex<
         Option<std::sync::Arc<dyn pa_core::session_engine::usage_store::UsageStore>>,
     >,
@@ -277,6 +324,16 @@ pub struct AgentSessionEngine {
     /// compaction, held for the queued `followUp` admission.
     pub(crate) held_autonomous_continuation: std::sync::Mutex<Option<String>>,
     pub(crate) autonomous_admission: std::sync::Mutex<Option<AutonomousAdmission>>,
+    /// The stalled-run fallback: a subagent whose automatic empty-reply
+    /// retries all came back empty announces it to the parent instead of
+    /// going idle silently. `None` for a top-level session or a standalone
+    /// worker.
+    pub(crate) stalled_run_notice: std::sync::Mutex<Option<StalledRunNotice>>,
+    /// Whether this engine already announced a stall to its parent. A child
+    /// that keeps coming back empty would otherwise re-announce on every
+    /// parent-driven turn and flood the parent with identical notices; the
+    /// flag clears as soon as the child produces a visible reply again.
+    pub(crate) stalled_run_announced: std::sync::atomic::AtomicBool,
     /// Whether the in-run hook deferred the continuation behind unsettled
     /// RLM descendant work: the settle hook delivers it.
     pub(crate) autonomous_awaits_rlm_work: std::sync::atomic::AtomicBool,
@@ -316,10 +373,16 @@ pub struct AgentSessionEngine {
     /// every model-turn attempt so retries keep serving it; cleared when the
     /// episode settles.
     pub(crate) image_route: std::sync::Mutex<Option<ImageRoute>>,
-    /// The provider-slot writers' fence (`set_model`, the build, the
-    /// failover switch and restore, the image-route apply/clear): the
-    /// last writer leaves the newest target standing.
-    pub(crate) reload_lock: std::sync::Mutex<()>,
+    /// The model-state writers' fence (`set_model`, the build, the
+    /// failover switch and restore, the image-route apply/clear): serializes
+    /// `model_switch_generation` checks with `provider_target`, live agent
+    /// model/thinking, turn-boundary model facts, and in-memory persistence
+    /// writes so the last writer leaves the newest target standing.
+    pub(crate) reload_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
+    /// Monotonic counter bumped on every explicit `switch_model` call:
+    /// provider-failover restore skips when a mid-turn user switch moved
+    /// the session model after the failover snapshot.
+    pub(crate) model_switch_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
 
     /// Turn-boundary runs and the prompt-route `/compact` register their controller here;
     /// [`SessionEngine::abort_auto_compaction`] aborts whatever holds it.

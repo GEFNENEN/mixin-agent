@@ -1005,6 +1005,106 @@ class HarnessStateTest(unittest.TestCase):
                 "persisted",
             )
 
+    def test_project_scope_uses_project_env_store(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_dir = Path(temp_dir) / "project"
+            local_dir = Path(temp_dir) / "local"
+            global_dir = Path(temp_dir) / "global"
+            with patch.dict(
+                os.environ,
+                {
+                    "RLM_PROJECT_HARNESS_STATE_DIR": str(project_dir),
+                    "RLM_HARNESS_STATE_DIR": str(local_dir),
+                    "RLM_GLOBAL_HARNESS_STATE_DIR": str(global_dir),
+                },
+            ):
+                state = HarnessState(in_memory=True)
+                entry = state.create_memory(
+                    "Repo note", "project convention", id="repo_note", scope="project"
+                )
+
+                self.assertEqual(entry.scope, "project")
+                self.assertIsNone(state.get("memory", "repo_note"))
+                self.assertEqual(
+                    state.get("memory", "project:repo_note").content,
+                    "project convention",
+                )
+                project = get_harness_state(scope="project")
+                self.assertEqual(project.file_path, project_dir.resolve() / "harness_state.json")
+                self.assertEqual(project.get("memory", "repo_note").content, "project convention")
+                self.assertEqual(
+                    project.get("memory", "project:repo_note").content,
+                    "project convention",
+                )
+                self.assertFalse(global_dir.exists())
+
+    def test_project_state_object_writes_its_own_store_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_dir = Path(temp_dir) / "project"
+            local_dir = Path(temp_dir) / "local"
+            with patch.dict(
+                os.environ,
+                {
+                    "RLM_PROJECT_HARNESS_STATE_DIR": str(project_dir),
+                    "RLM_HARNESS_STATE_DIR": str(local_dir),
+                    "RLM_GLOBAL_HARNESS_STATE_DIR": str(Path(temp_dir) / "global"),
+                },
+            ):
+                project = get_harness_state(scope="project")
+                entry = project.create_memory("Default", "project by default", id="default")
+
+                self.assertEqual(entry.scope, "project")
+                self.assertEqual(
+                    HarnessState(project_dir / "harness_state.json", scope="project")
+                    .get("memory", "default")
+                    .content,
+                    "project by default",
+                )
+                self.assertFalse((local_dir / "harness_state.json").exists())
+
+    def test_project_scope_requires_project_harness_env(self) -> None:
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("RLM_PROJECT_HARNESS_STATE_DIR", None)
+            with self.assertRaisesRegex(RuntimeError, "RLM_PROJECT_HARNESS_STATE_DIR"):
+                get_harness_state(scope="project")
+
+    def test_scope_and_global_flag_must_agree(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {
+                "RLM_PROJECT_HARNESS_STATE_DIR": str(Path(temp_dir) / "project"),
+                "RLM_GLOBAL_HARNESS_STATE_DIR": str(Path(temp_dir) / "global"),
+                "RLM_HARNESS_STATE_DIR": str(Path(temp_dir) / "local"),
+            },
+        ):
+            state = HarnessState(in_memory=True)
+            with self.assertRaisesRegex(TypeError, "disagree"):
+                state.create_memory("Conflict", "x", scope="project", global_=True)
+            with self.assertRaisesRegex(TypeError, "scope must be"):
+                state.create_memory("Bad", "x", scope="workspace")  # type: ignore[arg-type]
+
+    def test_explicit_scope_wins_over_an_overview_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            os.environ,
+            {
+                "RLM_PROJECT_HARNESS_STATE_DIR": str(Path(temp_dir) / "project"),
+                "RLM_GLOBAL_HARNESS_STATE_DIR": str(Path(temp_dir) / "global"),
+                "RLM_HARNESS_STATE_DIR": str(Path(temp_dir) / "local"),
+            },
+        ):
+            state = HarnessState(in_memory=True)
+            state.create_memory("Local", "local body", id="shared")
+            state.create_memory("Project", "project body", id="shared", scope="project")
+            state.create_memory("Global", "global body", id="shared", scope="global")
+
+            self.assertEqual(state.get("memory", "shared").content, "local body")
+            self.assertEqual(state.get("memory", "project:shared").content, "project body")
+            self.assertEqual(state.get("memory", "global:shared").content, "global body")
+            self.assertEqual(
+                state.get("memory", "project:shared", scope="local").content,
+                "local body",
+            )
+
     def test_in_memory_state_global_flag_uses_default_global_store(self) -> None:
         previous_agent_dir = os.environ.get("PRIME_AGENT_CODING_AGENT_DIR")
         previous_global = os.environ.get("RLM_GLOBAL_HARNESS_STATE_DIR")

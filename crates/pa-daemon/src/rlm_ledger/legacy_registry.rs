@@ -68,6 +68,9 @@ pub struct RlmSubagentDisplayEntry {
     pub status: String,
     #[serde(default)]
     pub created_at: u64,
+    /// True for the review subagent: cleanup uses it after a restart.
+    #[serde(default)]
+    pub review_child: bool,
 }
 
 /// Read one child's display entry; `None` when absent, unreadable, or not

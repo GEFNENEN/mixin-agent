@@ -1,0 +1,34 @@
+name: Install syft
+description: Put the pinned syft release on PATH with retry resilience and SHA-256 verification.
+runs:
+  using: composite
+  steps:
+    - name: Download and verify syft
+      shell: bash
+      run: |
+        set -euo pipefail
+        version=1.51.1
+        install_dir="${RUNNER_TEMP}/syft-${version}"
+        case "$(uname -s)-$(uname -m)" in
+          Linux-x86_64)
+            asset=linux_amd64
+            sha256=8fcb33017a0dc1058298c923c436d19dfa68ae93968e0b423248542e3afb9fc3 ;;
+          Linux-aarch64)
+            asset=linux_arm64
+            sha256=a7fd2b784e6664acd44719270574f6cd8c6864fc2b1700bf9099bd1cccda7d7f ;;
+          *)
+            echo "::error::no pinned syft build for $(uname -s)-$(uname -m)"
+            exit 1 ;;
+        esac
+        mkdir -p "${install_dir}"
+        archive="${install_dir}/syft.tar.gz"
+        url="https://github.com/anchore/syft/releases/download/v${version}/syft_${version}_${asset}.tar.gz"
+        curl --fail --show-error --silent --location \
+          --retry 5 --retry-delay 2 --retry-all-errors \
+          --connect-timeout 15 --max-time 120 \
+          "${url}" --output "${archive}"
+        echo "${sha256}  ${archive}" | sha256sum --check --strict
+        tar -xzf "${archive}" --directory "${install_dir}" syft
+        rm -f "${archive}"
+        "${install_dir}/syft" version
+        echo "${install_dir}" >> "${GITHUB_PATH}"

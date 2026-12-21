@@ -317,6 +317,7 @@ impl AuthStorageBackend for FileAuthStorageBackend {
     /// fetch plus the write: 150 attempts at 100ms; a peer that cannot
     /// take the lock serves the stored credential instead.
     fn refresh_lock(&self, provider: &str) -> Result<Option<RefreshLock>> {
+        self.ensure_parent_dir()?;
         let mut refresh_file = self.auth_path.as_os_str().to_os_string();
         refresh_file.push(".refresh.");
         // The per-provider lock-file key: a short FNV-1a hash, stable and

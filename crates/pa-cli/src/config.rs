@@ -48,7 +48,7 @@ pub const ENV_LEGACY_SESSION_DIR: &str = "PRIME_AGENT_CODING_AGENT_SESSION_DIR";
 
 /// The version compiled into this build, used when no packaged manifest
 /// overrides it.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const VERSION: &str = pa_types::BUILD_VERSION;
 
 /// The product version: the packaged `package.json` manifest next to the
 /// executable wins, falling back to the compiled-in version.

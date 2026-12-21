@@ -86,6 +86,8 @@ pub struct LoadedResources {
     pub prompts: Vec<PromptTemplate>,
     pub agents_files: Vec<ContextFile>,
     pub system_prompt: Option<String>,
+    /// Prepended system-prompt contents, inserted before every other layer.
+    pub prepend_system_prompt: Vec<String>,
     pub append_system_prompt: Vec<String>,
 }
 
@@ -107,6 +109,8 @@ pub struct ResourceLoaderOptions {
     pub no_prompt_templates: bool,
     pub no_context_files: bool,
     pub system_prompt: Option<String>,
+    /// Explicit prepend-system-prompt sources; overrides file discovery.
+    pub prepend_system_prompt: Vec<String>,
     pub append_system_prompt: Vec<String>,
 }
 
@@ -267,6 +271,20 @@ pub fn load_resources(mut options: ResourceLoaderOptions) -> Result<LoadedResour
     });
     resources.system_prompt = system_source.and_then(|source| resolve_prompt_input(&source));
 
+    // Prepend system prompt: explicit sources or discovered file.
+    let prepend_sources: Vec<String> = if options.prepend_system_prompt.is_empty() {
+        discover_prepend_system_prompt_file(&options.cwd, &options.agent_dir)
+            .map(|path| path.to_string_lossy().to_string())
+            .into_iter()
+            .collect()
+    } else {
+        options.prepend_system_prompt.clone()
+    };
+    resources.prepend_system_prompt = prepend_sources
+        .iter()
+        .filter_map(|source| resolve_prompt_input(source))
+        .collect();
+
     // Append system prompt: explicit sources or discovered file.
     let append_sources: Vec<String> = if options.append_system_prompt.is_empty() {
         discover_append_system_prompt_file(&options.cwd, &options.agent_dir)
@@ -335,6 +353,22 @@ pub fn discover_system_prompt_file(cwd: &Path, agent_dir: &Path) -> Option<PathB
     None
 }
 
+/// `cwd/{CONFIG_DIR_NAME}/PREPEND_SYSTEM.md` then `agentDir/PREPEND_SYSTEM.md`.
+#[must_use]
+pub fn discover_prepend_system_prompt_file(cwd: &Path, agent_dir: &Path) -> Option<PathBuf> {
+    let project = cwd
+        .join(crate::settings::CONFIG_DIR_NAME)
+        .join("PREPEND_SYSTEM.md");
+    if project.exists() {
+        return Some(project);
+    }
+    let global = agent_dir.join("PREPEND_SYSTEM.md");
+    if global.exists() {
+        return Some(global);
+    }
+    None
+}
+
 /// `cwd/{CONFIG_DIR_NAME}/APPEND_SYSTEM.md` then `agentDir/APPEND_SYSTEM.md`.
 #[must_use]
 pub fn discover_append_system_prompt_file(cwd: &Path, agent_dir: &Path) -> Option<PathBuf> {
@@ -397,9 +431,47 @@ mod tests {
         );
     }
 
+    struct IsolatedHome {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        previous_home: Option<std::ffi::OsString>,
+        previous_userprofile: Option<std::ffi::OsString>,
+    }
+
+    impl IsolatedHome {
+        fn enter(home: &Path) -> Self {
+            let lock = crate::packages::test_support::ENV_MUTEX
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            fs::create_dir_all(home).unwrap();
+            let previous_home = std::env::var_os("HOME");
+            let previous_userprofile = std::env::var_os("USERPROFILE");
+            std::env::set_var("HOME", home);
+            std::env::set_var("USERPROFILE", home);
+            Self {
+                _lock: lock,
+                previous_home,
+                previous_userprofile,
+            }
+        }
+    }
+
+    impl Drop for IsolatedHome {
+        fn drop(&mut self) {
+            match &self.previous_home {
+                Some(value) => std::env::set_var("HOME", value),
+                None => std::env::remove_var("HOME"),
+            }
+            match &self.previous_userprofile {
+                Some(value) => std::env::set_var("USERPROFILE", value),
+                None => std::env::remove_var("USERPROFILE"),
+            }
+        }
+    }
+
     #[test]
     fn resources_load_end_to_end() {
         let tmp = tempfile::tempdir().unwrap();
+        let _home = IsolatedHome::enter(&tmp.path().join("home"));
         let agent_dir = tmp.path().join("agent");
         let cwd = tmp.path().join("proj");
         fs::create_dir_all(agent_dir.join("skills").join("alpha")).unwrap();
@@ -441,6 +513,7 @@ mod tests {
     #[test]
     fn package_provided_skills_and_prompts_load_into_a_session() {
         let tmp = tempfile::tempdir().unwrap();
+        let _home = IsolatedHome::enter(&tmp.path().join("home"));
         let agent_dir = tmp.path().join("agent");
         let cwd = tmp.path().join("proj");
         fs::create_dir_all(&agent_dir).unwrap();
@@ -487,6 +560,7 @@ mod tests {
     #[test]
     fn project_python_skills_are_markdown_only_before_kernel_bootstrap() {
         let tmp = tempfile::tempdir().unwrap();
+        let _home = IsolatedHome::enter(&tmp.path().join("home"));
         let cwd = tmp.path().join("project");
         let agent_dir = tmp.path().join("agent");
         let project_skill = cwd.join(".prime/agent/skills/project-code");
@@ -555,6 +629,7 @@ mod tests {
     #[test]
     fn project_auto_skills_win_name_collisions_over_user_auto() {
         let tmp = tempfile::tempdir().unwrap();
+        let _home = IsolatedHome::enter(&tmp.path().join("home"));
         let agent_dir = tmp.path().join("agent");
         let cwd = tmp.path().join("proj");
         fs::create_dir_all(agent_dir.join("skills").join("alpha")).unwrap();
@@ -637,9 +712,12 @@ mod tests {
     #[test]
     fn skill_statuses_explain_every_discovered_skill() {
         let tmp = tempfile::tempdir().unwrap();
+        let _home = IsolatedHome::enter(&tmp.path().join("home"));
         let agent_dir = tmp.path().join("agent");
         let bundled = tmp.path().join("bundled");
         let cwd = tmp.path().join("proj");
+        // Stop ancestor `.agents/skills` discovery inside this temp workspace.
+        fs::create_dir_all(cwd.join(".git")).unwrap();
         let project_skills = cwd.join(".prime/agent/skills");
         let user_skills = agent_dir.join("skills");
         let bundled_goal = write_skill_dir(&bundled.join("goal"), &named("goal"), Some("goal"));
@@ -743,6 +821,7 @@ mod tests {
     #[test]
     fn the_global_settings_line_lets_a_user_skill_replace_a_bundled_one() {
         let tmp = tempfile::tempdir().unwrap();
+        let _home = IsolatedHome::enter(&tmp.path().join("home"));
         let agent_dir = tmp.path().join("agent");
         let bundled = tmp.path().join("bundled");
         let cwd = tmp.path().join("proj");

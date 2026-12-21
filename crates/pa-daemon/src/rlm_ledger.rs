@@ -105,6 +105,12 @@ pub struct RlmLedgerEdge {
     /// The Decision API child (`rlm.spawn kind="decision"`): the seeded
     /// roster row and the wakes replay it from the edge.
     pub decision_child: bool,
+    /// The session's explicit delegation effort at spawn time: the wakes
+    /// replay it into the revived child's create config, so a passivated
+    /// child keeps its prompt layer instead of falling back to the
+    /// settings default (records written before the field existed read
+    /// `None`).
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
     /// The one-shot refinement child: only the usage fold reads its edge;
     /// every edge listing skips it, so it never reseeds, revives, or lists.
     pub refine_child: bool,
@@ -192,6 +198,7 @@ pub struct RlmSpawnInput {
     pub factory: Option<RlmFactoryTag>,
     pub decision_child: bool,
     pub refine_child: bool,
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
 }
 
 /// The per-sessions-dir spawn ledger. Reads are guarded by a file stat snapshot; a missing ledger
@@ -257,6 +264,7 @@ fn fold_records(records: Vec<LedgerRecord>, keep: impl Fn(&str) -> bool) -> Repl
                 factory,
                 decision_child,
                 refine_child,
+                subagent_effort,
             } if keep(&child_id) => {
                 let key = edge_key(&child_id, &child);
                 let edge = RlmLedgerEdge {
@@ -270,6 +278,7 @@ fn fold_records(records: Vec<LedgerRecord>, keep: impl Fn(&str) -> bool) -> Repl
                     factory,
                     decision_child,
                     refine_child,
+                    subagent_effort,
                 };
                 if let Some(at) = state.index.get(&key).copied() {
                     state.edges[at] = edge;
@@ -415,6 +424,9 @@ impl RlmSpawnLedger {
         if input.refine_child {
             record["refineChild"] = json!(true);
         }
+        if let Some(effort) = &input.subagent_effort {
+            record["subagentEffort"] = json!(effort.wire_name());
+        }
         self.append_record(&record)
     }
 
@@ -541,6 +553,28 @@ impl RlmSpawnLedger {
             &state.artifact_index,
         );
         resolver.resolve(&recorded.to_string_lossy())
+    }
+
+    /// Resolve several recorded paths through one artifact-index pass. A
+    /// family walk has many endpoints whose files moved or disappeared;
+    /// resolving them separately rebuilds the resolver's directory snapshot
+    /// once per endpoint, which is the dominant cost on Windows.
+    pub(crate) fn resolve_live_paths(
+        &self,
+        recorded: &[PathBuf],
+    ) -> Result<HashMap<PathBuf, Option<PathBuf>>> {
+        self.seed_once()?;
+        let state = self.replay_cached()?;
+        let mut resolver = LivePathResolver::new(
+            self.agent_dir.clone(),
+            self.canonical_sessions_dir.clone(),
+            &state.artifact_index,
+        );
+        let mut live_paths = HashMap::with_capacity(recorded.len());
+        for path in recorded {
+            live_paths.insert(path.clone(), resolver.resolve(&path.to_string_lossy())?);
+        }
+        Ok(live_paths)
     }
 
     /// Seed and replay the ledger ahead of its first reader; a failed

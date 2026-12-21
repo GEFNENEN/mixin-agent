@@ -2,14 +2,33 @@
 //! engine, and settles the result.
 use super::{
     checkpoint_queue_recovery, compact_action_label, consume_shown_inbox_items_locked,
-    create_daemon_event_meta, deliver_inbox_arrival_row_locked, emit_refinement_event_for_session,
-    gather_delivery_batch, json, oneshot, session_snapshot, AssistantSnapshot, DaemonOutbound,
-    EngineEvent, EventPump, Lane, Map, Notify, OutboundFrame, PromptRequest, QueueCheckpoint,
-    QueuedItem, Result, SessionActionSnapshot, SessionCore, SessionEngine, TurnSettle, Value,
-    WorkerRecoveryJournal, ABORTED_TURN_SETTLE_ERROR, INBOX_ARRIVAL_QUEUE_KEY,
+    create_daemon_event_meta, deliver_inbox_arrival_row_for_route_locked,
+    emit_refinement_event_for_session, gather_delivery_batch, json, oneshot, session_snapshot,
+    AssistantSnapshot, DaemonOutbound, EngineEvent, EventPump, Lane, Map, Notify, OutboundFrame,
+    PromptRequest, QueueCheckpoint, QueuedItem, Result, SessionActionSnapshot, SessionCore,
+    SessionEngine, TurnSettle, TurnWaiter, Value, WorkerRecoveryJournal, ABORTED_TURN_SETTLE_ERROR,
+    INBOX_ARRIVAL_QUEUE_KEY,
 };
 
 use std::sync::{Arc, Mutex};
+
+/// Stamp one run's stable turn id onto the transcript rows it emits. The
+/// field is additive wire metadata; older clients ignore it. `TurnEnd`
+/// carries the terminal assistant row itself, so it gets the same stamp as
+/// the row's own `message_end` frame.
+fn stamp_turn_id(event: &mut EngineEvent, turn_id: &str) {
+    let (EngineEvent::UserMessage(message)
+    | EngineEvent::AssistantMessage(message)
+    | EngineEvent::ToolResultMessage(message)
+    | EngineEvent::CustomMessage(message)
+    | EngineEvent::TurnEnd { message, .. }) = event
+    else {
+        return;
+    };
+    if let Some(object) = message.as_object_mut() {
+        object.insert("turnId".to_string(), Value::String(turn_id.to_string()));
+    }
+}
 
 pub(super) struct TurnRunner {
     pub(crate) core: Arc<Mutex<SessionCore>>,
@@ -35,6 +54,8 @@ pub(super) struct TurnRunner {
     /// `inbox_arrivals`) and the engine whose live inbox it consumes from.
     pub(super) inbox_arrivals: pa_core::session_engine::inbox::InboxArrivals,
     pub(super) inbox_engine: Option<std::sync::Weak<crate::agent_engine::AgentSessionEngine>>,
+    /// The active-only review ledger (#72): a batch Fix turn settles here.
+    pub(crate) ledger: std::sync::Arc<crate::review::ledger::LedgerRuntime>,
 }
 
 /// The idle-passivation context on the turn runner: the worker token
@@ -49,17 +70,25 @@ impl TurnRunner {
     pub(super) async fn run(self) {
         loop {
             let engine = self.engine.clone();
-            // The live inbox store, fetched before the core lock (its slot
-            // has its own mutex): a picked arrival row consumes from it.
-            let inbox = self
+            // The live inbox store and routing policy, fetched before the core
+            // lock (the inbox slot and the router have their own mutexes): a
+            // picked arrival row consumes from it.
+            let inbox_engine = self
                 .inbox_engine
                 .as_ref()
-                .and_then(std::sync::Weak::upgrade)
-                .and_then(|engine| engine.inbox());
+                .and_then(std::sync::Weak::upgrade);
+            let inbox = inbox_engine
+                .as_deref()
+                .and_then(crate::agent_engine::AgentSessionEngine::inbox);
+            let allow_inline = inbox_engine
+                .as_deref()
+                .is_none_or(crate::agent_inbox::allow_inline_delivery);
             let mut inbox_hold = None;
             let item: Option<(Lane, Vec<QueuedItem>)> = {
                 let mut core = self.core.lock().unwrap();
                 if core.shutdown_requested {
+                    // A stopping runner starts nothing either.
+                    super::queue::release_start_waiters(&mut core);
                     drop(core);
                     // The shutdown handler waits on the idle notify before
                     // disposing the kernel; the runner's last chance to fire it.
@@ -70,6 +99,9 @@ impl TurnRunner {
                 // compaction is a busy state the resume sites do NOT clear.
                 if core.queued_input_parked(&self.input_pauses) {
                     core.busy = false;
+                    // A parked runner starts nothing: a prompt waiting on its
+                    // run's start answers now, like an admission while parked.
+                    super::queue::release_start_waiters(&mut core);
                     None
                 } else if let Some(due) = core.inbox_wake_hold(tokio::time::Instant::now()) {
                     core.busy = false;
@@ -78,12 +110,12 @@ impl TurnRunner {
                 } else if core.steering.front().is_some() {
                     Some((
                         Lane::Steering,
-                        self.pick(&mut core, Lane::Steering, inbox.as_ref()),
+                        self.pick(&mut core, Lane::Steering, inbox.as_ref(), allow_inline),
                     ))
                 } else if core.follow_up.front().is_some() {
                     Some((
                         Lane::FollowUp,
-                        self.pick(&mut core, Lane::FollowUp, inbox.as_ref()),
+                        self.pick(&mut core, Lane::FollowUp, inbox.as_ref(), allow_inline),
                     ))
                 } else {
                     core.busy = false;
@@ -127,6 +159,11 @@ impl TurnRunner {
                 // the idle notify, so a waiter never sees a session whose
                 // refinement is still parked.
                 self.apply_parked_refine_replies().await;
+                // Entering the idle park can make a previously-armed
+                // `queued_input_suspended` gate observable (suppressed while
+                // `core.busy` was true so follow-ups are only prompted once
+                // `handle_prompt` can actually resume admission).
+                let _ = crate::worker::summary::emit_action_update_fresh(&self.core, &self.events);
                 self.idle_notify.notify_waiters();
                 // A held inbox row (`SessionCore::inbox_wake_hold`) is not
                 // idle: no activity stamp, no kernel release. It wakes the
@@ -192,6 +229,11 @@ impl TurnRunner {
                     outcome,
                 );
             }
+            // The outcome's rows and event are out: release this outcome's
+            // debt. A quiescence waiter holds on this debt, so the clear comes
+            // after the emission, never at the apply's take.
+            self.engine.clear_refine_outcome_owed();
+            self.idle_notify.notify_waiters();
         }
     }
 
@@ -204,6 +246,7 @@ impl TurnRunner {
         core: &mut SessionCore,
         lane: Lane,
         inbox: Option<&std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>>,
+        allow_inline: bool,
     ) -> Vec<QueuedItem> {
         let mut items = gather_delivery_batch(core, lane);
         if let Some(inbox) = inbox {
@@ -211,7 +254,13 @@ impl TurnRunner {
                 .iter_mut()
                 .filter(|item| item.queue_key.as_deref() == Some(INBOX_ARRIVAL_QUEUE_KEY))
             {
-                deliver_inbox_arrival_row_locked(core, item, &self.inbox_arrivals, inbox);
+                deliver_inbox_arrival_row_for_route_locked(
+                    core,
+                    item,
+                    &self.inbox_arrivals,
+                    inbox,
+                    allow_inline,
+                );
             }
         }
         core.running_admission_ids = items
@@ -220,6 +269,7 @@ impl TurnRunner {
             .collect();
         core.busy = true;
         core.abort_requested = false;
+        core.abort_suspended_queue = false;
         core.retry_abort_requested = false;
         core.run_cut_at_tool_boundary = false;
         core.running_tool_calls.clear();
@@ -396,27 +446,20 @@ impl TurnRunner {
     /// delivery, so it is no continuation.
     fn agent_start_frame(&self, first: &QueuedItem) -> Value {
         let mut frame = json!({ "type": "agent_start" });
-        let agent_message_wake = matches!(
-            first.queue_key.as_deref(),
-            Some(INBOX_ARRIVAL_QUEUE_KEY | super::INBOX_REMINDER_QUEUE_KEY)
-        ) && self
+        let inbox = self
             .inbox_engine
             .as_ref()
             .and_then(std::sync::Weak::upgrade)
-            .and_then(|engine| engine.inbox())
-            .is_some_and(|inbox| {
-                inbox
-                    .count()
-                    .2
-                    .contains_key(pa_types::inbox_notice::INBOX_CLASS_AGENT_MESSAGE)
-            });
+            .and_then(|engine| engine.inbox());
         if let Some(client_id) = first
             .admission_id
             .as_deref()
             .and_then(|id| self.prompt_admissions.client_id(id))
         {
             frame["clientAdmissionId"] = json!(client_id);
-        } else if super::continues_session_work(first) && !agent_message_wake {
+        } else if super::continues_session_work(first)
+            && !super::inbox_wake_delivers_agent_message(first, inbox.as_ref())
+        {
             frame["continuation"] = json!(true);
         }
         frame
@@ -433,13 +476,15 @@ impl TurnRunner {
         let Some((first, batched)) = items.split_first() else {
             return;
         };
+        // One stable id per run. The transcript rows carry it, and the
+        // automatic review pins the completed turn by it.
+        let turn_id = format!("turn_{}", uuid::Uuid::new_v4());
         let agent_start = self.agent_start_frame(first);
         self.emit_turn_event(agent_start.clone());
         self.emit_turn_event(json!({ "type": "turn_start" }));
         // The pane reporter's run boundary (TS `agent_start`): working.
         self.herdr.lock().unwrap().run_started();
         engine.on_turn_start();
-
         let prompt_index = {
             let core = self.core.lock().unwrap();
             core.store
@@ -507,12 +552,18 @@ impl TurnRunner {
             .iter()
             .filter_map(|item| item.admission_id.clone())
             .collect();
-        // The done senders leave the items behind (done = None): on
-        // shutdown, the batch's unaccepted tail returns to its lane below.
-        let items_done: Vec<oneshot::Sender<TurnSettle>> = items
-            .iter_mut()
-            .filter_map(|item| item.done.take())
-            .collect();
+        // The waiters leave the items behind (done = None): on shutdown,
+        // the batch's unaccepted tail returns to its lane below. A start
+        // waiter answers now, after this run's `agent_start` went out.
+        let mut items_done: Vec<oneshot::Sender<TurnSettle>> = Vec::new();
+        for waiter in items.iter_mut().filter_map(|item| item.done.take()) {
+            match waiter {
+                TurnWaiter::Settled(done) => items_done.push(done),
+                TurnWaiter::Started(started) => {
+                    let _ = started.send(());
+                }
+            }
+        }
         let turn_outcome = Arc::new(std::sync::Mutex::new(None::<TurnSettle>));
         let turn_outcome_slot = Arc::clone(&turn_outcome);
         // Whether the last `agent_start` on the wire is still unclosed: the
@@ -551,6 +602,9 @@ impl TurnRunner {
         // The accepted prefix must survive an engine panic after persistence.
         let accepted_prefix = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let accepted_prefix_seen = Arc::clone(&accepted_prefix);
+        // The automatic review pins the completed turn by id; the engine
+        // closure owns the original for row stamping.
+        let review_turn_id = turn_id.clone();
         let turn = tokio::task::spawn_blocking(move || {
             // The engine's own terminal `turn_end` frame keeps the
             // trailing `Done` fallback silent.
@@ -614,6 +668,14 @@ impl TurnRunner {
                         | EngineEvent::Done(_)
                         | EngineEvent::DoneAborted
                 );
+                stamp_turn_id(&mut event, &turn_id);
+                // The turn boundary releases RLM child prompt tasks waiting on
+                // it, also when the abort gate below swallows the frame. It
+                // needs no core state, so it runs before SessionCore is locked
+                // to keep the core lock's scope narrow.
+                if matches!(event, EngineEvent::Done(_) | EngineEvent::DoneAborted) {
+                    engine.on_turn_done();
+                }
                 let mut core = core.lock().unwrap();
                 // The run's TRUE end — an `agent_end` with no queued work
                 // taking the next turn — keys both the note clear here and
@@ -630,17 +692,12 @@ impl TurnRunner {
                 // row that cut it stays queued until the runner takes it.
                 if agent_end {
                     core.run_cut_at_tool_boundary =
-                        last_turn_ran_tools && !core.steering.is_empty();
+                        last_turn_ran_tools && super::steering_cuts_run(&core, inbox.as_ref());
                 }
                 let more_queued =
                     agent_end && (!core.steering.is_empty() || !core.follow_up.is_empty());
                 if agent_end && !more_queued {
                     engine.clear_progress_note();
-                }
-                // The turn boundary releases RLM child prompt tasks waiting on
-                // it, also when the abort gate below swallows the frame.
-                if matches!(event, EngineEvent::Done(_) | EngineEvent::DoneAborted) {
-                    engine.on_turn_done();
                 }
                 // Durable model cleanup is independent of visual abort-row
                 // suppression and emits no client-facing frame. An admitted user
@@ -754,8 +811,8 @@ impl TurnRunner {
                         }
                     }
                     // A `message` entry per row (TS's appendMessage path).
-                    EngineEvent::UserMessage(message)
-                    | EngineEvent::AssistantMessage(message)
+                    EngineEvent::AssistantMessage(message)
+                    | EngineEvent::UserMessage(message)
                     | EngineEvent::ToolResultMessage(message) => {
                         if let Some(store) = core.store.as_mut() {
                             let _ = store.persist_entry("message", json!({ "message": message }));
@@ -782,6 +839,7 @@ impl TurnRunner {
                                     "content": message.get("content").cloned().unwrap_or(Value::Null),
                                     "display": message.get("display").cloned().unwrap_or(Value::Bool(true)),
                                     "details": message.get("details").cloned().unwrap_or(Value::Null),
+                                    "turnId": message.get("turnId").cloned().unwrap_or(Value::Null),
                                 }),
                             );
                         }
@@ -849,8 +907,14 @@ impl TurnRunner {
                 }
                 let done_result = match &event {
                     EngineEvent::Done(result) => {
-                        if result.is_ok() {
-                            core.turn_completed = true;
+                        match result {
+                            Ok(()) => {
+                                core.turn_completed = true;
+                                core.last_turn_error = None;
+                            }
+                            Err(error) => {
+                                core.last_turn_error = Some(error.clone());
+                            }
                         }
                         pa_core::session_engine::compaction_trace::trace(
                             "turn.done_emitted",
@@ -865,7 +929,10 @@ impl TurnRunner {
                     }
                     // The aborted settle carries its classification
                     // structurally, not through the error text.
-                    EngineEvent::DoneAborted => Some(TurnSettle::Aborted),
+                    EngineEvent::DoneAborted => {
+                        core.last_turn_error = None;
+                        Some(TurnSettle::Aborted)
+                    }
                     _ => None,
                 };
                 // The retry loop decides only after a failed run ended, so
@@ -936,6 +1003,7 @@ impl TurnRunner {
                                 stream_kind.unwrap_or_default(),
                                 delta,
                                 sequence,
+                                &events,
                             ) {
                                 return false;
                             }
@@ -1000,15 +1068,23 @@ impl TurnRunner {
                         "type": "goal_update",
                         "goal": goal,
                     })],
-                    EngineEvent::RefineComplete { result } => vec![json!({
-                        "type": "refine_complete",
-                        "result": result,
-                    })],
-                    EngineEvent::RefineFailed { error, source } => vec![json!({
-                        "type": "refine_failed",
-                        "error": error,
-                        "source": source.as_str(),
-                    })],
+                    EngineEvent::RefineComplete { result } => {
+                        core.last_user_refine_error = None;
+                        vec![json!({
+                            "type": "refine_complete",
+                            "result": result,
+                        })]
+                    }
+                    EngineEvent::RefineFailed { error, source } => {
+                        if source == pa_core::session_engine::refine::RefinementSource::User {
+                            core.last_user_refine_error = Some(error.clone());
+                        }
+                        vec![json!({
+                            "type": "refine_failed",
+                            "error": error,
+                            "source": source.as_str(),
+                        })]
+                    }
                     // The loop's run-boundary frames (TS `agent_start`/
                     // `agent_end`): the run's whole message set rides
                     // `agent_end` (one frame per agent run — retried and
@@ -1271,7 +1347,15 @@ impl TurnRunner {
                 }
             }
             // An arrival row the turn never accepted leaves its shown items waiting.
-            core.inbox_shown_unaccepted.clear();
+            let inbox_for_clear = self
+                .inbox_engine
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .and_then(|engine| engine.inbox());
+            crate::worker::queue::clear_unaccepted_shown_inbox_items_locked(
+                &mut core,
+                inbox_for_clear.as_ref(),
+            );
             let more_queued = !core.steering.is_empty() || !core.follow_up.is_empty();
             // Publish the note clear and idle transition atomically to
             // roster readers, which capture core then the engine note.
@@ -1353,11 +1437,15 @@ impl TurnRunner {
         // The turn is fully unwound: the waiting prompt now resolves, so
         // a client's next request always observes the idle session.
         let settled_outcome = turn_outcome.lock().unwrap().take();
+        let review_turn_completed = matches!(settled_outcome.as_ref(), Some(TurnSettle::Completed));
         if let Some(result) = settled_outcome {
             for done in items_done {
                 let _ = done.send(result.clone());
             }
         }
+        // An opt-in automatic review of this completed turn. The settle only
+        // spawns; queued input skips it.
+        self.start_automatic_review(review_turn_completed, more_queued, &review_turn_id);
         // The compact-trigger round services off the settle as a
         // background task: the queued next prompt's admission never waits
         // on it. The round is the refinement child's spawn — fire-and-wake;

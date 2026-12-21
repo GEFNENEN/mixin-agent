@@ -20,6 +20,10 @@ const CALLBACK_PATH: &str = "/auth/callback";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallbackCode {
     pub code: String,
+    /// The client registration a dynamic-registration callback names (the
+    /// `Sign in with ChatGPT` flow issues one on first sign-in). Fixed-client
+    /// flows ignore it.
+    pub client_id: Option<String>,
 }
 
 /// Settled once per login; the first settle wins.
@@ -195,7 +199,12 @@ async fn serve_callback(mut stream: tokio::net::TcpStream, shared: &CallbackShar
     }
     match code {
         Some(code) if !code.is_empty() => {
-            shared.settle(Some(CallbackCode { code })).await;
+            shared
+                .settle(Some(CallbackCode {
+                    code,
+                    client_id: query_param(query, "client_id").filter(|value| !value.is_empty()),
+                }))
+                .await;
             let _ = write_response(
                 &mut stream,
                 "200 OK",
@@ -383,7 +392,9 @@ mod tests {
         stream.flush().await.expect("the fragment flushes");
         tokio::time::sleep(Duration::from_millis(20)).await;
         stream
-            .write_all(b"back?code=split-code&state=the-state HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .write_all(
+                b"back?code=split-code&state=the-state&client_id=issued-client HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            )
             .await
             .expect("the rest of the request writes");
         let code = tokio::time::timeout(Duration::from_secs(2), server.wait_for_code())
@@ -391,6 +402,7 @@ mod tests {
             .expect("the split request settles")
             .expect("the code settles");
         assert_eq!(code.code, "split-code");
+        assert_eq!(code.client_id.as_deref(), Some("issued-client"));
     }
 
     #[tokio::test]
@@ -405,7 +417,8 @@ mod tests {
         assert_eq!(
             server.wait_for_code().await,
             Some(CallbackCode {
-                code: "the-code".to_string()
+                code: "the-code".to_string(),
+                client_id: None,
             })
         );
     }

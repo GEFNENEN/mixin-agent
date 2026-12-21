@@ -4,12 +4,14 @@
 
 pub mod browser;
 pub mod fs;
+mod identity;
 pub mod lock_dir;
 pub mod perms;
 pub mod process;
 pub mod shell;
 
 pub use fs::fsync;
+pub use identity::{file_change_time, file_identity, FileIdentity};
 pub use lock_dir::{lock_exclusive, try_lock_exclusive, unlock_file, LockDir};
 pub use perms::{file_mode, is_executable, restrict_dir, restrict_file, set_private_mode};
 pub use process::{

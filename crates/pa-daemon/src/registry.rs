@@ -19,6 +19,7 @@ pub(crate) struct WorkerRequest {
     pub(crate) request_id: String,
     pub(crate) command_type: String,
     pub(crate) payload: Value,
+    pub(crate) committed: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
 /// The worker's reply to one routed request: the typed response tree, or
@@ -196,6 +197,10 @@ pub(crate) struct ResidentWorker {
     /// receive one (an older adopted worker would treat it as the full
     /// queue-suspending abort).
     pub(crate) background_cell_abort_capable: AtomicBool,
+    /// The last full session summary served for `list`/`get_state`, with
+    /// runtime fields refreshed by later roster deltas. Served when the
+    /// worker is too busy to answer a fresh summary inside the list budget.
+    pub(crate) summary_cache: std::sync::Mutex<Option<Value>>,
     /// The last-good heartbeats catalog answer, tagged with its generation: served when the worker
     /// is too busy for a fresh list (fresh only while current).
     pub(crate) heartbeat_snapshot: Mutex<Option<WorkerHeartbeatSnapshot>>,
@@ -273,6 +278,7 @@ impl ResidentWorker {
             monitor_epoch: AtomicU64::new(0),
             peer_transport_capable: AtomicBool::new(false),
             background_cell_abort_capable: AtomicBool::new(false),
+            summary_cache: std::sync::Mutex::new(None),
             heartbeat_snapshot: Mutex::new(None),
             cron_snapshot: Mutex::new(None),
             heartbeat_snapshot_generation: AtomicU64::new(0),
@@ -423,6 +429,48 @@ impl ResidentWorker {
             .unwrap_or_default()
             .to_string();
         (descriptor.root_active_session_id.clone(), file_stem, name)
+    }
+
+    /// Replace the `list/get_state` summary used when a live pull misses its
+    /// budget. The streaming payload and diagnostics are not list fields;
+    /// `sessionActions` stays because the `list` rows carry it.
+    pub(crate) fn cache_summary(&self, summary: &Value) {
+        let mut summary = summary.clone();
+        if let Some(object) = summary.as_object_mut() {
+            object.remove("streamingMessage");
+            object.remove("diagnostics");
+        }
+        *self
+            .summary_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(summary);
+    }
+
+    /// The cached summary, if one was ever served for this worker.
+    pub(crate) fn cached_summary(&self) -> Option<Value> {
+        self.summary_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Apply a worker's slim roster delta to the cached summary: activity,
+    /// stream flags, and every other live field stay current while the
+    /// cached actions survive until the next full pull.
+    pub(crate) fn merge_summary_overlay(&self, overlay: &Value) {
+        let mut cached = self
+            .summary_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(cached) = cached.as_mut() else {
+            return;
+        };
+        let (Value::Object(target), Value::Object(source)) = (cached, overlay) else {
+            return;
+        };
+        for (key, value) in source {
+            target.insert(key.clone(), value.clone());
+        }
     }
 
     /// Store a catalog read as the last-good heartbeat snapshot,

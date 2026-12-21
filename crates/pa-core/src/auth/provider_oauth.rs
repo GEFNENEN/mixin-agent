@@ -1,12 +1,13 @@
-//! The built-in subscription providers' OAuth integration: the stored `openai-codex`, `anthropic`,
-//! `github-copilot`, and `xai` credentials refresh at their token endpoints when they expire; every
-//! other provider serves its access token until expiry.
+//! The built-in subscription providers' OAuth integration: the stored `openai-codex`, `openai`
+//! (`Sign in with ChatGPT`), `anthropic`, `github-copilot`, and `xai` credentials refresh at their
+//! token endpoints when they expire; every other provider serves its access token until expiry.
 
 use std::sync::Arc;
 
 use pa_ai::oauth::{
-    refresh_anthropic_token, refresh_github_copilot_token, refresh_openai_codex_token,
-    refresh_xai_token, CodexHttp, ProviderHttp, ReqwestCodexHttp, ReqwestProviderHttp,
+    refresh_anthropic_token, refresh_github_copilot_token, refresh_openai_chatgpt_token,
+    refresh_openai_codex_token, refresh_xai_token, CodexHttp, ProviderHttp, ReqwestCodexHttp,
+    ReqwestProviderHttp, OPENAI_CHATGPT_AUTH_ISSUER, OPENAI_CHATGPT_RESOURCE,
 };
 
 use crate::auth::types::{AuthCredential, AuthStorageData};
@@ -14,6 +15,9 @@ use crate::auth::types::{AuthCredential, AuthStorageData};
 /// The Codex Subscription provider id (a wire identifier; branding
 /// never renames a provider id).
 pub const OPENAI_CODEX_PROVIDER_ID: &str = "openai-codex";
+/// The `OpenAI` provider id. Its `openai` credential slot carries either an API
+/// key or the `Sign in with ChatGPT` (plan token sharing) OAuth credential.
+pub const OPENAI_PROVIDER_ID: &str = "openai";
 /// The Anthropic (Claude Pro/Max) subscription provider id.
 pub const ANTHROPIC_PROVIDER_ID: &str = "anthropic";
 pub const GITHUB_COPILOT_PROVIDER_ID: &str = "github-copilot";
@@ -68,6 +72,7 @@ impl ProviderOAuth {
         let AuthCredential::Oauth {
             refresh: Some(refresh_token),
             enterprise_url,
+            client_id,
             ..
         } = credential
         else {
@@ -77,6 +82,7 @@ impl ProviderOAuth {
         let provider_http = Arc::clone(&self.provider_http);
         let refresh_token = refresh_token.clone();
         let enterprise_url = enterprise_url.clone();
+        let client_id = client_id.clone();
         let provider_id = provider_id.to_string();
         std::thread::Builder::new()
             .name("provider-oauth-refresh".to_string())
@@ -86,6 +92,26 @@ impl ProviderOAuth {
                     .build()
                     .map_err(|error| error.to_string())?;
                 match provider_id.as_str() {
+                    OPENAI_PROVIDER_ID => {
+                        let credentials = runtime.block_on(refresh_openai_chatgpt_token(
+                            http.as_ref(),
+                            &refresh_token,
+                            client_id.as_deref().unwrap_or_default(),
+                        ))?;
+                        Ok(AuthCredential::Oauth {
+                            access: credentials.access,
+                            refresh: Some(credentials.refresh),
+                            expires: credentials.expires,
+                            account_id: None,
+                            enterprise_url: None,
+                            endpoint: None,
+                            token_endpoint: None,
+                            client_id: Some(credentials.client_id),
+                            resource: Some(OPENAI_CHATGPT_RESOURCE.to_string()),
+                            issuer: Some(OPENAI_CHATGPT_AUTH_ISSUER.to_string()),
+                            audience_mode: None,
+                        })
+                    }
                     OPENAI_CODEX_PROVIDER_ID => {
                         let credentials = runtime
                             .block_on(refresh_openai_codex_token(http.as_ref(), &refresh_token))?;
@@ -161,7 +187,7 @@ impl ProviderOAuth {
                             audience_mode: None,
                         })
                     }
-                    // The match arms cover the four subscription ids;
+                    // The match arms cover the refreshable subscription ids;
                     // `refresh` never dispatches another.
                     _ => Err("no token refresh for this provider".to_string()),
                 }
@@ -188,6 +214,7 @@ impl crate::auth::OAuthIntegration for ProviderOAuth {
         if !matches!(
             provider_id,
             OPENAI_CODEX_PROVIDER_ID
+                | OPENAI_PROVIDER_ID
                 | ANTHROPIC_PROVIDER_ID
                 | GITHUB_COPILOT_PROVIDER_ID
                 | XAI_PROVIDER_ID
@@ -263,6 +290,22 @@ mod tests {
         )
     }
 
+    fn expired_chatgpt_credential() -> AuthCredential {
+        AuthCredential::Oauth {
+            access: "stale-chatgpt".to_string(),
+            refresh: Some("chatgpt-old".to_string()),
+            expires: 1,
+            account_id: None,
+            enterprise_url: None,
+            endpoint: None,
+            token_endpoint: Some("https://auth.openai.com/api/accounts/oauth/token".to_string()),
+            client_id: Some("client_saved".to_string()),
+            resource: Some("https://api.openai.com/v1".to_string()),
+            issuer: Some("https://auth.openai.com".to_string()),
+            audience_mode: None,
+        }
+    }
+
     fn expired_codex_credential() -> AuthCredential {
         AuthCredential::Oauth {
             access: "stale-access".to_string(),
@@ -321,6 +364,18 @@ mod tests {
                 body: serde_json::json!({
                     "access_token": account_jwt("acct-2"),
                     "refresh_token": "r-new",
+                    "expires_in": 3600,
+                })
+                .to_string(),
+            },
+        );
+        codex.insert(
+            "https://auth.openai.com/api/accounts/oauth/token".to_string(),
+            CodexHttpResponse {
+                status: 200,
+                body: serde_json::json!({
+                    "access_token": "chatgpt-access",
+                    "refresh_token": "chatgpt-refresh",
                     "expires_in": 3600,
                 })
                 .to_string(),
@@ -400,6 +455,30 @@ mod tests {
         assert_eq!(refresh.as_deref(), Some("r-new"));
         assert!(expires > 1, "the fresh expiry landed");
         assert_eq!(account_id.as_deref(), Some("acct-2"));
+    }
+
+    #[test]
+    fn an_expired_chatgpt_credential_refreshes_and_keeps_the_client_id() {
+        let mut auth = storage_with_credential(OPENAI_PROVIDER_ID, &expired_chatgpt_credential());
+        let api_key = auth
+            .get_api_key(OPENAI_PROVIDER_ID)
+            .expect("the refreshed access token resolves");
+        assert_eq!(api_key, "chatgpt-access");
+        let stored = auth.get_all().credential(OPENAI_PROVIDER_ID).unwrap();
+        let AuthCredential::Oauth {
+            refresh,
+            expires,
+            client_id,
+            resource,
+            ..
+        } = stored
+        else {
+            panic!("the stored credential is OAuth");
+        };
+        assert_eq!(refresh.as_deref(), Some("chatgpt-refresh"));
+        assert!(expires > 1, "the fresh expiry landed");
+        assert_eq!(client_id.as_deref(), Some("client_saved"));
+        assert_eq!(resource.as_deref(), Some("https://api.openai.com/v1"));
     }
 
     #[test]

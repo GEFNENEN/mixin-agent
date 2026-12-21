@@ -3,10 +3,23 @@
 //! next token and diagnostics carry their own formatting, none of which a
 //! stock derive-based parser can express.
 
-use pa_types::ai::ModelThinkingLevel;
+use pa_types::ai::{ModelThinkingLevel, SubagentEffort};
 
 /// Supported reasoning-effort levels.
 pub const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Supported subagent-effort levels (`--subagent-effort`).
+pub const SUBAGENT_EFFORT_LEVELS: [&str; 4] = ["off", "low", "medium", "high"];
+
+pub fn parse_subagent_effort(value: &str) -> Option<SubagentEffort> {
+    match value {
+        "off" => Some(SubagentEffort::Off),
+        "low" => Some(SubagentEffort::Low),
+        "medium" => Some(SubagentEffort::Medium),
+        "high" => Some(SubagentEffort::High),
+        _ => None,
+    }
+}
 
 pub fn parse_thinking_level(value: &str) -> Option<ModelThinkingLevel> {
     match value {
@@ -24,7 +37,11 @@ pub fn parse_thinking_level(value: &str) -> Option<ModelThinkingLevel> {
 /// Value flags whose free-form text may legitimately start with a dash.
 const FREEFORM_VALUE_FLAGS: [&str; 2] = ["--goal", "--autonomous-gate"];
 /// Prompt value flags whose text may look like a long option (YAML frontmatter).
-const PROMPT_VALUE_FLAGS: [&str; 2] = ["--system-prompt", "--append-system-prompt"];
+const PROMPT_VALUE_FLAGS: [&str; 3] = [
+    "--system-prompt",
+    "--prepend-system-prompt",
+    "--append-system-prompt",
+];
 
 /// Marker argv token that re-enables internal runtime-only flags
 /// (`--export`, `--list-models`) after the public command rewrite.
@@ -151,8 +168,10 @@ pub struct Args {
     pub api_key: Option<String>,
     pub cwd: Option<String>,
     pub system_prompt: Option<String>,
+    pub prepend_system_prompt: Vec<String>,
     pub append_system_prompt: Vec<String>,
     pub thinking: Option<ModelThinkingLevel>,
+    pub subagent_effort: Option<SubagentEffort>,
     pub continue_: bool,
     /// `true` when `--resume` was given without a selector.
     pub resume_bare: bool,
@@ -319,6 +338,10 @@ pub fn parse_args(args: &[String]) -> Args {
             "--api-key" => result.api_key = Some(require_value!(arg)),
             "--cwd" => result.cwd = Some(require_value!(arg)),
             "--system-prompt" => result.system_prompt = Some(require_value!(arg)),
+            "--prepend-system-prompt" => {
+                let value = require_value!(arg);
+                result.prepend_system_prompt.push(value);
+            }
             "--append-system-prompt" => {
                 let value = require_value!(arg);
                 result.append_system_prompt.push(value);
@@ -334,6 +357,17 @@ pub fn parse_args(args: &[String]) -> Args {
                     result.diagnostics.push(Diagnostic::error(format!(
                         "Invalid thinking level \"{level}\". Valid values: {}",
                         THINKING_LEVELS.join(", ")
+                    )));
+                }
+            }
+            "--subagent-effort" => {
+                let effort = require_value!(arg);
+                if let Some(effort) = parse_subagent_effort(&effort) {
+                    result.subagent_effort = Some(effort);
+                } else {
+                    result.diagnostics.push(Diagnostic::error(format!(
+                        "Invalid subagent effort \"{effort}\". Valid values: {}",
+                        SUBAGENT_EFFORT_LEVELS.join(", ")
                     )));
                 }
             }
@@ -558,6 +592,32 @@ mod tests {
     }
 
     #[test]
+    fn subagent_effort_flag_parses_every_level() {
+        for (value, expected) in [
+            ("off", SubagentEffort::Off),
+            ("low", SubagentEffort::Low),
+            ("medium", SubagentEffort::Medium),
+            ("high", SubagentEffort::High),
+        ] {
+            let parsed = parse(&["--subagent-effort", value]);
+            assert_eq!(parsed.subagent_effort, Some(expected));
+            assert!(parsed.diagnostics.is_empty());
+        }
+    }
+
+    #[test]
+    fn subagent_effort_flag_rejects_unknown_values() {
+        let parsed = parse(&["--subagent-effort", "turbo"]);
+        assert_eq!(parsed.subagent_effort, None);
+        assert_eq!(
+            last_error(&parsed),
+            "Invalid subagent effort \"turbo\". Valid values: off, low, medium, high"
+        );
+        let parsed = parse(&["--subagent-effort"]);
+        assert_eq!(last_error(&parsed), "--subagent-effort requires a value");
+    }
+
+    #[test]
     fn print_consumes_next_message() {
         let parsed = parse(&["-p", "hello", "world"]);
         assert!(parsed.print);
@@ -572,6 +632,20 @@ mod tests {
         assert!(parse(&["--resume="]).resume_bare);
         // A selector starting with - or @ stays bare.
         assert!(parse(&["-r", "-x"]).resume_bare);
+    }
+
+    #[test]
+    fn prepend_system_prompt_is_repeatable_and_accepts_yaml_text() {
+        let parsed = parse(&[
+            "--prepend-system-prompt",
+            "---\nfirst: true",
+            "--prepend-system-prompt",
+            "SECOND",
+        ]);
+        assert_eq!(
+            parsed.prepend_system_prompt,
+            vec!["---\nfirst: true", "SECOND"]
+        );
     }
 
     #[test]

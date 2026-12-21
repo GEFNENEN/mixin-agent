@@ -13,12 +13,11 @@
 # the filename is invisible to users; the command they type is what
 # changed.
 #
-# SOURCE: the R2-backed release channel (this repo file is the source the
-# release workflow uploads to the bucket as install.sh / install-beta.sh;
-# the channel pointers and manifests it reads - latest.json / beta.json,
-# the tarballs, SHA256SUMS - all come from the same download base). The
-# workflow-artifact bootstrap channel is retired; the user path never
-# touches GitHub.
+# SOURCE: the fork's GitHub Releases channel (this repo file is the source
+# the release workflow uploads as the release's install.sh asset; the
+# channel pointer and manifest it reads - stable / latest.json - are
+# assets on the latest release, and the tarballs + SHA256SUMS live on the
+# v<version> release, all under the same download base).
 #
 # THE TYPESCRIPT TAKEOVER (this script is also the uninstall path for the
 # TS product — one installer owns the keyword's lifecycle):
@@ -112,11 +111,10 @@
 # falls under the store.
 #
 # Config (env with defaults):
-#   PRIME_AGENT_DOWNLOAD_BASE_URL  the R2-backed download base (default:
-#                                  the official domain, the same base the
-#                                  release pipeline renders into the
-#                                  published copy of this script)
-#   PRIME_AGENT_RELEASE_CHANNEL   stable | beta (default: stable)
+#   PRIME_AGENT_DOWNLOAD_BASE_URL  the download base: the GitHub repo URL
+#                                  (default: https://github.com/GEFNENEN/mixin-agent;
+#                                  the release workflow uploads this script
+#                                  as the release's install.sh asset)
 #   PRIME_AGENT_VERSION           pin an exact version instead of reading
 #                                  the channel pointer
 #   PRIME_AGENT_RUST_PREFIX       install prefix (default: ~/.local; the
@@ -124,14 +122,14 @@
 #                                  the payload at $PREFIX/share/prime-agent/)
 #   PRIME_AGENT_UV_BIN_DIR         uv install dir (default: ~/.local/bin)
 #
-# THE CHANNEL (the R2 form, the TS install.sh parity): the script reads
-# the channel pointer (<base>/stable or <base>/beta) for the version,
-# reads the channel manifest (<base>/latest.json or <base>/beta.json) for
-# this platform's artifact row, fetches the tarball + SHA256SUMS from
-# <base>/releases/v<version>/, and verifies the checksum before
-# extraction. NO GITHUB SURFACE anywhere in the user path: no gh, no
-# GITHUB_TOKEN, no workflow-artifact API — the download base is the
-# R2-backed domain, and everything the installer reads comes from it.
+# THE CHANNEL (GitHub Releases form): the script reads the channel pointer
+# (<base>/releases/latest/download/stable) for the version, reads the
+# channel manifest (<base>/releases/latest/download/latest.json) for this
+# platform's artifact row, fetches the tarball +
+# SHA256SUMS from <base>/releases/download/v<version>/, and verifies the
+# checksum before extraction. NO API/TOKEN SURFACE anywhere in the user
+# path: no gh, no GITHUB_TOKEN — every read is an anonymous release-asset
+# download from the same download base.
 #
 # Usage: install-rust.sh [--update] — both entry points install the
 # channel's current version; the script is idempotent (a re-run replaces
@@ -153,15 +151,12 @@
 # prerequisite and exits.
 set -eu
 
-# The publish-rendered defaults: the release pipeline copies this script
-# to <base>/install.sh with DOWNLOAD_BASE_URL_DEFAULT set to
-# vars.R2_PUBLIC_BASE_URL, and to <base>/install-beta.sh with the channel
-# default set to beta — the repo-file default IS the official domain, so
-# the raw repo copy installs out of the box too.
-DOWNLOAD_BASE_URL_DEFAULT="https://pub-728493de92a943e2a9b2d17b4719f318.r2.dev"
-RELEASE_CHANNEL_DEFAULT="stable"
+# The channel default: the fork's GitHub Releases channel (the repo copy of
+# this script is uploaded as the release's install.sh asset). The fork
+# publishes the stable channel only.
+DOWNLOAD_BASE_URL_DEFAULT="https://github.com/GEFNENEN/mixin-agent"
 BASE_URL="${PRIME_AGENT_DOWNLOAD_BASE_URL:-$DOWNLOAD_BASE_URL_DEFAULT}"
-CHANNEL="${PRIME_AGENT_RELEASE_CHANNEL:-$RELEASE_CHANNEL_DEFAULT}"
+CHANNEL="stable"
 PREFIX="${PRIME_AGENT_RUST_PREFIX:-$HOME/.local}"
 
 die() { echo "install-rust.sh: $1" >&2; exit 1; }
@@ -194,7 +189,7 @@ Options:
               (share/prime-agent.old.*); the replaced version is kept in
               its place, so a second --rollback undoes the first
   --archive <path>
-              install a local prime-agent-<version>-<platform>.tar.gz
+              install a local mixin-agent-<version>-<platform>.tar.gz
               release archive instead of downloading from the channel
 Output:
   stderr      the title, one line per step, warnings with the command that
@@ -205,9 +200,8 @@ Output:
               leaves it closed
 
 Environment:
-  PRIME_AGENT_DOWNLOAD_BASE_URL  the R2-backed download base (the official
-                                 domain by default)
-  PRIME_AGENT_RELEASE_CHANNEL    stable | beta (stable by default)
+  PRIME_AGENT_DOWNLOAD_BASE_URL  the download base: the GitHub repo URL
+                                 (https://github.com/GEFNENEN/mixin-agent by default)
   PRIME_AGENT_VERSION            pin an exact version (skips the channel
                                  pointer read; the manifest + SHA256SUMS
                                  checks still run)
@@ -842,17 +836,12 @@ compiled against glibc 2.35 (Ubuntu 22.04) and will not start here"
 fi
 say "platform: ${CHANNEL_PLATFORM}"
 
-# --- the R2 channel (the user path never touches GitHub) --------------------
-# THE CHANNEL RESOLUTION (the TS install.sh parity): the channel pointer
-# file gives the version, the channel manifest gives this platform's
-# artifact row, and the versioned release prefix serves the tarball +
-# SHA256SUMS. No gh, no GITHUB_TOKEN, no workflow-artifact API — the
-# download base is the R2-backed domain and everything comes from it.
-case "$CHANNEL" in
-  stable) CHANNEL_MANIFEST="latest.json" ;;
-  beta) CHANNEL_MANIFEST="beta.json" ;;
-  *) die "unknown release channel: ${CHANNEL} (stable or beta)" ;;
-esac
+# --- the channel (GitHub Releases assets) -----------------------------------
+# THE CHANNEL RESOLUTION: the channel pointer file gives the version, the
+# channel manifest gives this platform's artifact row, and the versioned
+# release serves the tarball + SHA256SUMS — all anonymous asset downloads
+# under the download base (no gh, no GITHUB_TOKEN, no API).
+CHANNEL_MANIFEST="latest.json"
 # THE HTTPS RULE: a plaintext download base would let a network attacker
 # swap the payload the checksum then "verifies" into place. The one escape
 # hatch is the explicitly-named knob for a local channel or e2e run
@@ -876,7 +865,7 @@ BASE_URL="${BASE_URL%/}"
 
 # The channel pointer's one-line body (empty when the read fails).
 read_channel_version() {
-  if fetch "${BASE_URL}/${CHANNEL}" "$dl/channel-pointer" 30; then
+  if fetch "${BASE_URL}/releases/latest/download/${CHANNEL}" "$dl/channel-pointer" 30; then
     tr -d '[:space:]' < "$dl/channel-pointer"
   fi
 }
@@ -908,7 +897,7 @@ else
 fi
 case "$VERSION" in
   ""|v)
-    die "could not resolve the latest ${CHANNEL} version from ${BASE_URL}/${CHANNEL}
+    die "could not resolve the latest ${CHANNEL} version from ${BASE_URL}/releases/latest/download/${CHANNEL}
 (set PRIME_AGENT_VERSION to pin an exact version, or check the network)"
     ;;
   *[!0-9A-Za-z.-]*)
@@ -933,10 +922,10 @@ elif [ "$MODE" = archive ]; then
   [ -f "$ARCHIVE" ] || die "the release archive ${ARCHIVE} does not exist"
   archive_name="${ARCHIVE##*/}"
   case "$archive_name" in
-    prime-agent-?*-"${CHANNEL_PLATFORM}".tar.gz) ;;
-    *) die "${archive_name} is not a ${CHANNEL_PLATFORM} release archive (expected prime-agent-<version>-${CHANNEL_PLATFORM}.tar.gz)" ;;
+    mixin-agent-?*-"${CHANNEL_PLATFORM}".tar.gz) ;;
+    *) die "${archive_name} is not a ${CHANNEL_PLATFORM} release archive (expected mixin-agent-<version>-${CHANNEL_PLATFORM}.tar.gz)" ;;
   esac
-  VERSION="${archive_name#prime-agent-}"
+  VERSION="${archive_name#mixin-agent-}"
   VERSION="${VERSION%-"${CHANNEL_PLATFORM}".tar.gz}"
   # A leading v is the pin's accepted spelling too (`--rollback`'s marker
   # versions carry none; the exact payload match below compares the bare
@@ -1211,14 +1200,22 @@ if [ -n "$uv_bin" ]; then
   # an inherited value would make the find look only in a custom root
   # while the install (cleared) lands in the default one — the
   # just-installed interpreter would never be found.
-  UVPY="$(env -u UV_PYTHON_INSTALL_DIR "$uv_bin" python find --system 3.11 2>/dev/null || true)"
+  # --no-config is load-bearing on EVERY uv call for the same reason the
+  # kernel bootstrap passes it (kernel/bootstrap/venv.rs): uv otherwise
+  # discovers uv.toml/pyproject.toml from the cwd and its ancestors, so
+  # a config planted in a directory the run happens to start from — a
+  # shared temp directory, or an untrusted repository checkout — steers
+  # this resolution: a malformed one silently drops the resolution to
+  # the system python3, and python-downloads-json-url hands the planter
+  # the very interpreter this installer then executes.
+  UVPY="$(env -u UV_PYTHON_INSTALL_DIR "$uv_bin" --no-config python find --system 3.11 2>/dev/null || true)"
   if [ -z "$UVPY" ]; then
     if [ "$python_step" = no ]; then
       step_start "Setting up Python (one-time)"
       python_step="yes"
     fi
-    if env -u UV_PYTHON_INSTALL_DIR "$uv_bin" python install 3.11 >/dev/null 2>&1; then
-      UVPY="$(env -u UV_PYTHON_INSTALL_DIR "$uv_bin" python find --system 3.11 2>/dev/null || true)"
+    if env -u UV_PYTHON_INSTALL_DIR "$uv_bin" --no-config python install 3.11 >/dev/null 2>&1; then
+      UVPY="$(env -u UV_PYTHON_INSTALL_DIR "$uv_bin" --no-config python find --system 3.11 2>/dev/null || true)"
     fi
   fi
 fi
@@ -1257,7 +1254,7 @@ fi
 if [ "$WINDOWS" = "yes" ]; then
   PRESERVED_STORE="$(physical_path "${HOME}/.prime/agent")"
 else
-  PRESERVED_STORE="$("$UVPY" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${HOME}/.prime/agent")"
+  PRESERVED_STORE="$("$UVPY" -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${HOME}/.prime/agent")"
 fi
 guard_preserved() {
   for guarded_path in "$@"; do
@@ -1316,7 +1313,7 @@ esac
 if [ "$WINDOWS" = "yes" ]; then
   PREFIX="$(physical_path "$PREFIX")X"
 else
-  PREFIX="$("$UVPY" -c 'import os, sys; print(os.path.realpath(sys.argv[1]) + "X")' "$PREFIX")"
+  PREFIX="$("$UVPY" -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]) + "X")' "$PREFIX")"
 fi
 PREFIX="${PREFIX%X}"
 # The rollback's generations record is newline-delimited (one path per
@@ -1345,7 +1342,7 @@ for install_root in "${PREFIX}/share" "${PREFIX}/bin"; do
   if [ "$WINDOWS" = "yes" ]; then
     guard_preserved "$(physical_path "$install_root")"
   else
-    guard_preserved "$("$UVPY" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$install_root")"
+    guard_preserved "$("$UVPY" -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$install_root")"
   fi
 done
 
@@ -1470,13 +1467,13 @@ if [ "$MODE" = channel ]; then
 # (the probe-py pattern: macOS ships bash 3.2 as /bin/sh, and its
 # POSIX-mode parser cannot close a $( ) that spans a heredoc body).
 if [ "$VERSION_PINNED" = "yes" ]; then
-  asset_name="prime-agent-${VERSION}-${CHANNEL_PLATFORM}.tar.gz"
+  asset_name="mixin-agent-${VERSION}-${CHANNEL_PLATFORM}.tar.gz"
   manifest_sha=""
 else
 manifest_attempt=1
 while :; do
-  fetch "${BASE_URL}/${CHANNEL_MANIFEST}" "$dl/${CHANNEL_MANIFEST}" 30 \
-    || die "could not read the ${CHANNEL} channel manifest: ${BASE_URL}/${CHANNEL_MANIFEST} (3 attempts)"
+  fetch "${BASE_URL}/releases/latest/download/${CHANNEL_MANIFEST}" "$dl/${CHANNEL_MANIFEST}" 30 \
+    || die "could not read the ${CHANNEL} channel manifest: ${BASE_URL}/releases/latest/download/${CHANNEL_MANIFEST} (3 attempts)"
   row_py="$dl/channel_row.py"
   cat > "$row_py" <<'ROW_PY'
 import json, sys
@@ -1486,7 +1483,7 @@ manifest_version = manifest.get("version", "")
 if manifest_version.lstrip("v") != version.lstrip("v"):
     sys.exit(f"manifest version {manifest_version} != channel version {version}")
 rows = manifest.get("binaries_v2") or manifest.get("binaries") or []
-expected = f"prime-agent-{version.lstrip('v')}-{platform}.tar.gz"
+expected = f"mixin-agent-{version.lstrip('v')}-{platform}.tar.gz"
 for row in rows:
     if row.get("platform") != platform:
         continue
@@ -1497,8 +1494,8 @@ for row in rows:
 else:
     sys.exit(f"no artifact row for platform {platform} in the channel manifest")
 ROW_PY
-  row_json="$("$UVPY" "$row_py" "$dl/${CHANNEL_MANIFEST}" "$VERSION" "$CHANNEL_PLATFORM")" \
-    || { manifest_err="$("$UVPY" "$row_py" "$dl/${CHANNEL_MANIFEST}" "$VERSION" "$CHANNEL_PLATFORM" 2>&1 | head -n 1)"
+  row_json="$("$UVPY" -I "$row_py" "$dl/${CHANNEL_MANIFEST}" "$VERSION" "$CHANNEL_PLATFORM")" \
+    || { manifest_err="$("$UVPY" -I "$row_py" "$dl/${CHANNEL_MANIFEST}" "$VERSION" "$CHANNEL_PLATFORM" 2>&1 | head -n 1)"
          manifest_attempt=$((manifest_attempt + 1))
          if [ "$manifest_attempt" -le 2 ] && printf '%s' "$manifest_err" | grep -q '!= channel version'; then
            # THE CONSISTENCY-WINDOW RETRY: the manifest flipped before the
@@ -1506,13 +1503,13 @@ ROW_PY
            # PAIR once before refusing.
            sleep 1
            VERSION="$(read_channel_version)"
-           [ -n "$VERSION" ] || die "could not resolve the latest ${CHANNEL} version from ${BASE_URL}/${CHANNEL}"
+           [ -n "$VERSION" ] || die "could not resolve the latest ${CHANNEL} version from ${BASE_URL}/releases/latest/download/${CHANNEL}"
            say "installing prime-agent ${VERSION} from the ${CHANNEL} channel (${CHANNEL_PLATFORM})"
            continue
          fi
-         die "the ${CHANNEL} channel manifest is not usable: ${BASE_URL}/${CHANNEL_MANIFEST} (${manifest_err})"; }
-  asset_name="$(printf '%s' "$row_json" | "$UVPY" -c 'import json,sys; print(json.load(sys.stdin)["file"])')"
-  manifest_sha="$(printf '%s' "$row_json" | "$UVPY" -c 'import json,sys; print(json.load(sys.stdin)["sha256"])')"
+         die "the ${CHANNEL} channel manifest is not usable: ${BASE_URL}/releases/latest/download/${CHANNEL_MANIFEST} (${manifest_err})"; }
+  asset_name="$(printf '%s' "$row_json" | "$UVPY" -I -c 'import json,sys; print(json.load(sys.stdin)["file"])')"
+  manifest_sha="$(printf '%s' "$row_json" | "$UVPY" -I -c 'import json,sys; print(json.load(sys.stdin)["sha256"])')"
   case "$manifest_sha" in
     ""|?|??|*[!0-9a-f]*) die "the channel manifest's sha256 for ${asset_name} is malformed" ;;
   esac
@@ -1521,7 +1518,7 @@ done
 fi
 
 # --- the tarball + SHA256SUMS from the versioned release prefix -------------
-RELEASE_PREFIX="releases/v${VERSION#v}"
+RELEASE_PREFIX="releases/download/v${VERSION#v}"
 step_start "Downloading"
 fetch "${BASE_URL}/${RELEASE_PREFIX}/${asset_name}" "$dl/${asset_name}" 1800 bar \
   || die "could not download ${BASE_URL}/${RELEASE_PREFIX}/${asset_name} (3 attempts${fetch_error:+, last error: $fetch_error}; check the network and re-run)"
@@ -2185,7 +2182,7 @@ stop_daemon_candidate() {
     step_start "Checking for a running daemon"
     probe_ui_file=""
     if [ -n "$ui_pid" ]; then probe_ui_file="$ui_active"; fi
-    verdict="$(PRIME_AGENT_INSTALL_UI_FILE="$probe_ui_file" "$UVPY" "$probe_py" "--kind=${candidate_kind}" "--force=${FORCE}" "--restart-with=${install_probe_launcher}" "$socket_path" 4>&2 2>/dev/null)" || verdict="probe-error"
+    verdict="$(PRIME_AGENT_INSTALL_UI_FILE="$probe_ui_file" "$UVPY" -I "$probe_py" "--kind=${candidate_kind}" "--force=${FORCE}" "--restart-with=${install_probe_launcher}" "$socket_path" 4>&2 2>/dev/null)" || verdict="probe-error"
   else
     verdict="absent"
   fi
@@ -2497,6 +2494,18 @@ case "$reported_version" in
     # stamp, not the built commit.
     stamp="${reported_version#"$VERSION"-continuous.}"
     if ! printf '%s\n' "$stamp" | grep -qE '^[0-9a-f]{40}$'; then
+      rm -rf "$stage"
+      die "the archive names ${VERSION} but its payload reports ${reported_version}; rename the archive or publish it under its real version"
+    fi
+    ;;
+  "$VERSION"+*)
+    # Semver build metadata carries no precedence: a local build's compile-time
+    # fallback stamp (`<version>+m.dev`, pa-types BUILD_VERSION) is the same
+    # version as the bare archive name. The metadata must still be well-formed
+    # semver (dot-separated [0-9A-Za-z-] identifiers), so a malformed tail is
+    # refused like any other name/payload mismatch.
+    metadata="${reported_version#"$VERSION"+}"
+    if ! printf '%s\n' "$metadata" | grep -qE '^[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$'; then
       rm -rf "$stage"
       die "the archive names ${VERSION} but its payload reports ${reported_version}; rename the archive or publish it under its real version"
     fi
@@ -3063,7 +3072,7 @@ fi
 # list (the same whitespace ruling).
 rust_leftover="no"
 verify_stopped_socket() {
-  if [ "$("$UVPY" "$probe_py" --listening "$1" 2>/dev/null)" = "up" ]; then
+  if [ "$("$UVPY" -I "$probe_py" --listening "$1" 2>/dev/null)" = "up" ]; then
     if [ "$2" = "yes" ]; then
       rust_leftover="yes"
     fi
@@ -3095,7 +3104,7 @@ fi
 if [ "$WINDOWS" != "yes" ] && [ "${PRIME_AGENT_PRESERVE_NPM_BRIDGE:-0}" != 1 ] && command -v npm >/dev/null 2>&1; then
   npm_root="$(npm root -g 2>/dev/null || true)"
   if [ -n "$npm_root" ] && [ -f "${npm_root}/prime-agent/package.json" ]; then
-    ts_version="$("$UVPY" -c 'import json, sys
+    ts_version="$("$UVPY" -I -c 'import json, sys
 try:
     package = json.load(open(sys.argv[1]))
     if package.get("name") == "prime-agent" and package.get("primeAgentRustBridge") is not True:

@@ -11,10 +11,13 @@ use serde::Deserialize;
 
 pub const MODEL_PROMPTS_TOML: &str = include_str!("layers/model_prompts.toml");
 
-const MODEL_PROMPT_FILES: &[(&str, &str)] = &[(
-    "bash-over-subprocess.md",
-    include_str!("layers/bash-over-subprocess.md"),
-)];
+const MODEL_PROMPT_FILES: &[(&str, &str)] = &[
+    (
+        "bash-over-subprocess.md",
+        include_str!("layers/bash-over-subprocess.md"),
+    ),
+    ("neon-async-v2.md", include_str!("layers/neon-async-v2.md")),
+];
 
 const USER_MODEL_PROMPTS_TOML: &str = "model-prompts.toml";
 
@@ -621,6 +624,43 @@ files = ["shared.md", "user-only.md"]
                 .errors
                 .iter()
                 .any(|error| error.contains("expected a regular file")));
+        }
+    }
+
+    #[test]
+    fn shipped_always_await_bash_applies_only_to_glm_5_3() {
+        let dir = tempfile::tempdir().unwrap();
+        for selector in ["prime-inference/internal/glm-5.3-fast", "z-ai/glm-5.3:high"] {
+            let resolution = load_model_prompts(Some(selector), dir.path());
+            assert!(resolution.errors.is_empty());
+            let extras = resolution
+                .extras
+                .expect("glm-5.3* should get shipped prompts");
+            assert!(extras.contains("r = await bash("));
+            assert!(!extras.contains("in a later `ipython` call"));
+        }
+        for selector in [
+            "prime-inference/internal/deepseek-v4.1-flash",
+            "prime-inference/anthropic/claude-opus-5.5",
+        ] {
+            let resolution = load_model_prompts(Some(selector), dir.path());
+            assert!(resolution.errors.is_empty());
+            assert!(
+                resolution.extras.is_none(),
+                "{selector} must not get shipped model prompts"
+            );
+        }
+        for selector in [
+            "prime-inference/google/gemini-4-neon",
+            "google/gemini-4-neon:high",
+        ] {
+            let resolution = load_model_prompts(Some(selector), dir.path());
+            assert!(resolution.errors.is_empty());
+            let extras = resolution
+                .extras
+                .expect("gemini-4-neon* should get neon-async-v2.md");
+            assert!(extras.contains("# Background jobs vs single-reply completion"));
+            assert!(!extras.contains("Never run shell commands through `subprocess`"));
         }
     }
 }

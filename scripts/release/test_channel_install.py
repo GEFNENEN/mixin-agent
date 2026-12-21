@@ -29,9 +29,11 @@ def main() -> int:
             root = Path(temporary)
             feed = root / "feed"
             publish_archive(feed, args.archive)
-            shutil.copyfile(args.installer, feed / "install.sh")
-            (feed / "stable").write_text(version + "\n")
-            (feed / "latest.json").write_text(json.dumps({"version": version, "binaries": [
+            latest = feed / "releases" / "latest" / "download"
+            latest.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(args.installer, latest / "install.sh")
+            (latest / "stable").write_text(version + "\n")
+            (latest / "latest.json").write_text(json.dumps({"version": version, "binaries_v2": [
                 {"platform": platform, "file": args.archive.name, "sha256": digest(args.archive)}]}))
             with release_server(feed) as base:
                 env = isolated_environment(root / "user", base)

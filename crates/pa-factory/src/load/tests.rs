@@ -682,6 +682,46 @@ fn params_are_refused_not_dropped() {
 }
 
 #[test]
+fn convert_refuses_invalid_joins_and_unloadable_specs_before_writing() {
+    let state =
+        |id: &str, entry: bool| json!({"id": id, "entry": entry, "subagent": {"prompt": "P."}});
+    let refusal = |spec: Value| convert_spec(&spec, &meta("a")).unwrap_err().join("\n");
+
+    // The round-trip load reports a plain edge into a join, in either order.
+    for transitions in [
+        json!([{"from": ["a", "b"], "to": "d"}, {"from": "c", "to": "d"}]),
+        json!([{"from": "c", "to": "d"}, {"from": ["a", "b"], "to": "d"}]),
+    ] {
+        let spec = json!({
+            "states": [state("a", true), state("b", true), state("c", true), state("d", false)],
+            "transitions": transitions,
+        });
+        assert!(refusal(spec).contains("d joins a, b; add c to its join list or route elsewhere"));
+    }
+
+    let one_member_join = json!({
+        "states": [state("a", true), state("b", false)],
+        "transitions": [{"from": ["a"], "to": "b"}],
+    });
+    assert!(refusal(one_member_join).contains("a join waits for two or more states"));
+
+    let empty_join = json!({
+        "states": [state("a", true), state("b", false)],
+        "transitions": [{"from": [], "to": "b"}],
+    });
+    assert_eq!(
+        convert_spec(&empty_join, &meta("a")).unwrap_err(),
+        ["the join ending at state \"b\" has no members"]
+    );
+
+    let no_entry = json!({
+        "states": [state("a", false), state("b", false)],
+        "transitions": [{"from": "a", "to": "b"}],
+    });
+    assert!(refusal(no_entry).contains("no entry state"));
+}
+
+#[test]
 fn guards_are_refused_with_the_guard_spelled_out() {
     let errors = convert_spec(&bundled_seed("pr-manager"), &meta("pr-manager")).unwrap_err();
     assert_eq!(

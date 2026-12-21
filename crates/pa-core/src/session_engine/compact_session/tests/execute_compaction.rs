@@ -364,6 +364,7 @@ async fn execute_compaction_attaches_harness_digest_snapshot() {
     let inputs = super::super::harness_digest::HarnessDigestInputs {
         context: super::super::harness_digest::HarnessDigestContext {
             global_dir: global_dir.clone(),
+            project_dir: None,
             local_dir: Some(local_dir.clone()),
             include_ipython: true,
             include_shell_examples: true,
@@ -451,6 +452,7 @@ async fn execute_compaction_attaches_harness_digest_snapshot() {
     let inputs = super::super::harness_digest::HarnessDigestInputs {
         context: super::super::harness_digest::HarnessDigestContext {
             global_dir,
+            project_dir: None,
             local_dir: Some(local_dir.clone()),
             include_ipython: true,
             include_shell_examples: true,

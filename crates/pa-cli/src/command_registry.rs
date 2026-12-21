@@ -133,6 +133,26 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         "--json  Print JSON",
     ]),
     CommandSpec::new(
+        &["clean-kernel-state"],
+        "clean-kernel-state [--days <n>] [--dry-run] [--json]",
+        "Delete stale kernel-state snapshot files from session artifacts",
+    )
+    .description(
+        "Removes kernel-state.dill, kernel-state.json, and leftover kernel-state.*.tmp \
+files older than the threshold (default: 1 day) from <agent-dir>/session-artifacts. \
+Sessions, transcripts, scheduled jobs, and directories are never touched; a session \
+restored after its snapshot was removed starts with an empty kernel namespace.",
+    )
+    .options(&[
+        "--days <n>  Age threshold in days (default: 1; 0 matches every snapshot)",
+        "--dry-run   List the files that would be removed without deleting them",
+        "--json      Print JSON",
+    ])
+    .examples(&[
+        "clean-kernel-state --dry-run",
+        "clean-kernel-state --days 7",
+    ]),
+    CommandSpec::new(
         &["incident"],
         "incident [--since <time>] [--until <time>] [--session <id>]",
         "Reconstruct a daemon incident from its logs",
@@ -171,7 +191,7 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         "mcp add <name> --url <url> [--bearer-token-env-var <env>|--oauth] [--force]",
         "Add an HTTP or stdio MCP server",
     )
-    .description("For stdio, use: mcp add <name> [--cwd <dir>] [--env CHILD=SOURCE] -- <command> [args...]"),
+    .description("For stdio, use: mcp add <name> [--cwd <dir>] [--env CHILD=SOURCE] [--env-value CHILD=VALUE] -- <command> [args...]"),
     CommandSpec::new(&["mcp", "list"], "mcp list", "List user MCP servers"),
     CommandSpec::new(&["mcp", "get"], "mcp get <name>", "Show a user MCP server"),
     CommandSpec::new(&["mcp", "remove"], "mcp remove <name>", "Remove a user MCP server"),
@@ -205,36 +225,46 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
     ),
     CommandSpec::new(
         &["update"],
-        "update [--check] [--nightly|--stable]",
+        "update [--check]",
         "Update to the latest version (sessions preserved)",
     )
     .options(&[
-        "--check  Print the update channel's latest release vs the running version, without installing",
-        "--force     Reinstall the latest build of the channel",
+        "--check  Print the latest release vs the running version, without installing",
+        "--force     Reinstall the latest build",
         "--rollback  Restore the previous version the last update kept",
-        "--nightly   Switch updates to the nightly channel (the latest main build)",
-        "--stable    Return updates to the stable channel",
         "--archive <path>  Install a local release archive",
         "--source <url>     The https:// origin recorded as the release's install source (managed installs; required there with --archive)",
     ])
     .description(
-        "`prime-agent update` fetches the update channel's installer (stable: \
-         https://app.primeintellect.ai/prime-agent/install.sh; nightly: install-beta.sh from the \
-         release download base — never a GitHub raw or workflow URL) and runs it, which installs \
-         the latest Prime Agent build; your sessions and configuration (~/.prime/agent) are never \
-         touched. Restart prime-agent after the update to run the new build.",
+        "`prime-agent update` fetches the release's installer \
+         (https://github.com/GEFNENEN/mixin-agent/releases/latest/download/install.sh) \
+         and runs it, which installs the latest Prime Agent build; your sessions and \
+         configuration (~/.prime/agent) are never touched. Restart prime-agent after \
+         the update to run the new build.",
     ),
     CommandSpec::new(&["model"], "model list [search]", "Inspect available models"),
     CommandSpec::new(&["model", "list"], "model list [search]", "List available models"),
     CommandSpec::new(
         &["session"],
-        "session export <file> [output]",
+        "session <export|clean>",
         "Manage saved sessions",
     ),
     CommandSpec::new(
         &["session", "export"],
         "session export <file> [output]",
         "Export a saved session to HTML",
+    ),
+    CommandSpec::new(
+        &["session", "clean"],
+        "session clean [--dry-run] [--include-named] [--min-age-hours N] [--json]",
+        "Delete saved sessions that never received a prompt",
+    )
+    .description(
+        "A launch that closes before the first prompt leaves a bootstrap-only \
+session file behind. This removes those and keeps everything else: any session \
+with a message or a slash-command record survives, as does a named session \
+(unless --include-named) and anything newer than --min-age-hours (default 1). \
+--dry-run prints the plan without deleting.",
     ),
     CommandSpec::new(&["config"], "config", "Configure package resources"),
     CommandSpec::new(
@@ -386,6 +416,10 @@ const TOP_LEVEL_OPTION_GROUPS: &[OptionGroup] = &[
                 "--thinking <level>",
                 "Set reasoning: off, minimal, low, medium, high, xhigh, max",
             ),
+            (
+                "--subagent-effort <level>",
+                "Set subagent delegation: off, low, medium, high",
+            ),
         ],
     },
     OptionGroup {
@@ -439,6 +473,10 @@ const TOP_LEVEL_OPTION_GROUPS: &[OptionGroup] = &[
             (
                 "--system-prompt <text>",
                 "Replace the default system prompt",
+            ),
+            (
+                "--prepend-system-prompt <text>",
+                "Prepend to the system prompt (repeatable)",
             ),
             (
                 "--append-system-prompt <text>",

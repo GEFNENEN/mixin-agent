@@ -21,7 +21,7 @@ use pa_core::cron::{
 };
 
 use crate::protocol::{response_failure, response_success, DaemonResponse};
-use crate::worker::{admit_inbox_notice_locked, Lane, QueuedItem, SessionCore, Worker};
+use crate::worker::{admit_inbox_notice_locked_with_route, Lane, QueuedItem, SessionCore, Worker};
 
 /// How long a fire waits for its turn to settle before answering the scheduler with a skip (a stuck
 /// turn must not pin the dispatch lane forever).
@@ -127,6 +127,7 @@ impl QueueHooks {
         if !crate::agent_inbox::inbox_enabled(&engine.cwd(), &seam.agent_dir) {
             return None;
         }
+        let allow_inline = crate::agent_inbox::record_arrival_allow_inline(&engine);
         let inbox = engine.inbox()?;
         let closed_engine = Arc::clone(&engine);
         let closed = move || closed_engine.session_is_closed();
@@ -149,7 +150,7 @@ impl QueueHooks {
                 &live,
                 crate::util::now_ms(),
             );
-            let fields = pa_core::session_engine::inbox::heartbeat_notice_fields(&live.id, &row)?;
+            let fields = pa_core::session_engine::inbox::heartbeat_notice_fields(&row)?;
             // One waiting fire per job: the newest replaces the older, and
             // the arrival batch drops it so the notice never counts it. A
             // store retired since the capture skips the fire: its waiting
@@ -169,6 +170,7 @@ impl QueueHooks {
             // (`resumeIfIdle: true`): a fire on a post-abort/post-compact
             // session is a resume site (the runner refuses suspended lanes).
             core.queued_input_suspended = false;
+            core.abort_suspended_queue = false;
             // A heartbeat rides its delivery-mode lane; the wake row keeps it.
             let lane = if matches!(live.delivery_mode, Some(DeliveryMode::FollowUp)) {
                 Lane::FollowUp
@@ -176,12 +178,13 @@ impl QueueHooks {
                 Lane::Steering
             };
             // A fired heartbeat is a scheduled turn: it wakes at once.
-            admit_inbox_notice_locked(
+            admit_inbox_notice_locked_with_route(
                 &mut core,
                 &inbox,
                 &seam.arrivals,
                 fields,
                 std::time::Duration::ZERO,
+                allow_inline,
                 lane,
                 closed,
                 Some(engine.as_ref()),
@@ -236,7 +239,14 @@ impl AgentCronSchedulerHooks for QueueHooks {
         }
         let (done_tx, done_rx) = oneshot::channel();
         let heartbeat = is_heartbeat_cron_job(job);
-        let queue_key = heartbeat.then(|| format!("heartbeat:{}", job.id));
+        // Every fire carries an addressable key: `heartbeat:<id>` keeps its
+        // replace-on-refire meaning, and a plain cron job gets `scheduled:<id>`
+        // so a timed-out fire can withdraw exactly its own queued row.
+        let queue_key = Some(if heartbeat {
+            format!("heartbeat:{}", job.id)
+        } else {
+            format!("scheduled:{}", job.id)
+        });
         // A heartbeat rides its delivery-mode lane; a plain cron job queues on the follow-up lane.
         let rides_steering =
             heartbeat && !matches!(job.delivery_mode, Some(DeliveryMode::FollowUp));
@@ -251,6 +261,7 @@ impl AgentCronSchedulerHooks for QueueHooks {
             // TS cron fires resume the suspension before admission (`resumeIfIdle: true`): a
             // fire on a post-abort/post-compact session is a resume site.
             core.queued_input_suspended = false;
+            core.abort_suspended_queue = false;
             // The TS `heartbeat:<id>` queue key: a later fire replaces the queued one instead of
             // stacking.
             if let Some(key) = &queue_key {
@@ -296,8 +307,8 @@ impl AgentCronSchedulerHooks for QueueHooks {
                     agent_message: None,
                     admission_id: None,
                     images: Vec::new(),
-                    queue_key,
-                    done: Some(done_tx),
+                    queue_key: queue_key.clone(),
+                    done: Some(crate::worker::TurnWaiter::Settled(done_tx)),
                     queue_visible: true,
                     policy: crate::worker::TurnPolicy::Injected,
                     forced_batch: false,
@@ -338,8 +349,38 @@ impl AgentCronSchedulerHooks for QueueHooks {
             // The queued item was consumed without a settle handshake (its waiter dropped):
             // the fire ran as far as the queue could deliver it.
             Ok(Err(_)) => Ok(None),
-            // The settle window expired: the fire did not run.
-            Err(_) => Ok(Some("skipped")),
+            // The settle window expired: withdraw the fire's own queued row before
+            // answering. A row still parked in a lane never reached the model, so the
+            // skip is real and the prompt cannot run once the busy turn ends. A fire
+            // already dequeued into a running turn is not in a lane anymore: nothing is
+            // withdrawn and the outcome stays unset, so the record never claims a skip
+            // that can still run.
+            Err(_) => {
+                let withdrawn = queue_key.as_deref().is_some_and(|key| {
+                    let mut core = self
+                        .core
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let before = core.steering.len() + core.follow_up.len();
+                    core.steering
+                        .retain(|item| item.queue_key.as_deref() != Some(key));
+                    core.follow_up
+                        .retain(|item| item.queue_key.as_deref() != Some(key));
+                    before != core.steering.len() + core.follow_up.len()
+                });
+                if withdrawn {
+                    crate::worker::checkpoint_queue_recovery(
+                        &self.recovery,
+                        &self.core,
+                        crate::worker::QueueCheckpoint::Settle {
+                            operation: "scheduled_fire_withdrawn",
+                        },
+                    );
+                    Ok(Some("skipped"))
+                } else {
+                    Ok(None)
+                }
+            }
         }
     }
 }

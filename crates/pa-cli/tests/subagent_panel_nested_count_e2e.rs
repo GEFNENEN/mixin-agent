@@ -211,6 +211,7 @@ fn children_host(
         session_id: Some(parent.session_id.clone()),
         session_file: Some(parent.session_file.clone()),
         thinking: None,
+        subagent_effort: None,
         child_script: Some(script.to_string_lossy().to_string()),
         refine_child: false,
     });
@@ -223,10 +224,12 @@ fn spawn_request(name: &str, prompt: &str) -> RlmSpawnRequest {
         name: Some(name.to_string()),
         model: None,
         thinking: None,
+        subagent_effort: None,
         cwd: None,
         kind: RlmSpawnKind::Subagent,
         spawned_by_request_id: None,
         factory: None,
+        max_output_tokens: None,
     }
 }
 

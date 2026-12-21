@@ -140,6 +140,7 @@ async fn digest_session(provider: Arc<ScriptedProvider>) -> (AgentSession, tempf
     let tmp = tempfile::tempdir().unwrap();
     let harness = crate::session_engine::harness_digest::HarnessDigestContext {
         global_dir: tmp.path().join("harness"),
+        project_dir: None,
         local_dir: None,
         include_ipython: false,
         include_shell_examples: false,
@@ -271,6 +272,7 @@ async fn resume_dedupes_by_state_fingerprint_and_appends_stale_digest_update() {
     crate::refinement::save_harness_state(&harness_dir, &state).unwrap();
     let harness = crate::session_engine::harness_digest::HarnessDigestContext {
         global_dir: harness_dir.clone(),
+        project_dir: None,
         local_dir: None,
         include_ipython: false,
         include_shell_examples: false,
@@ -433,7 +435,7 @@ fn user_text(message: &pa_agent::types::Message) -> String {
             .iter()
             .filter_map(|part| match part {
                 pa_agent::types::UserPart::Text(text) => Some(text.text.clone()),
-                pa_agent::types::UserPart::Image(_) => None,
+                pa_agent::types::UserPart::Image(_) | pa_agent::types::UserPart::Video(_) => None,
             })
             .collect::<Vec<_>>()
             .join(" "),
@@ -1846,4 +1848,169 @@ async fn a_resolved_model_bill_survives_its_callers_cancellation() {
         .map(|entry| entry["data"].clone())
         .collect();
     assert_eq!(rows, vec![serde_json::to_value(bill).unwrap()]);
+}
+
+/// The configured `turnHook` reaches the real request path: the admitted
+/// turn's first LLM call carries the hook's `additionalContext` appended
+/// to the system prompt.
+#[tokio::test]
+async fn an_admitted_turn_runs_the_turn_hook_into_the_system_prompt() {
+    let provider = Arc::new(ScriptedProvider::new(test_model()));
+    provider.push_text_turn("hello from the model");
+    let command = {
+        #[cfg(windows)]
+        {
+            // The hook command runs through the platform shell (bash when
+            // Git Bash resolves, `cmd.exe` otherwise).
+            let payload = r#"{"hookSpecificOutput":{"additionalContext":"HOOKED"}}"#;
+            let is_bash = crate::platform::get_shell_config(None)
+                .is_ok_and(|config| config.shell.to_ascii_lowercase().contains("bash"));
+            if is_bash {
+                format!("printf '%s' '{payload}'")
+            } else {
+                format!("echo {payload}")
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            r#"printf '%s' '{"hookSpecificOutput":{"additionalContext":"HOOKED"}}'"#.to_string()
+        }
+    };
+    let hook = crate::session_engine::turn_hook::TurnHook::from_settings(Some(
+        &crate::settings::TurnHookSettings {
+            command: Some(command),
+            timeout_ms: None,
+        },
+    ))
+    .expect("the test hook builds");
+    let options = AgentOptions {
+        initial_state: AgentInitialState {
+            system_prompt: Some("BASE PROMPT".to_string()),
+            model: Some(test_model()),
+            ..Default::default()
+        },
+        stream_fn: Some(provider.stream_fn()),
+        transform_context: Some(hook.wrap_transform(Arc::new(|messages, _signal| {
+            Box::pin(async move { Ok(messages) })
+        }))),
+        get_system_prompt: Some(hook.resolver("BASE PROMPT")),
+        ..Default::default()
+    };
+    let agent = Agent::new(options);
+    let tmp = tempfile::tempdir().unwrap();
+    let session = SessionManager::in_memory(tmp.path());
+    let mut engine = AgentSession::new(Arc::new(agent), session, vec![])
+        .await
+        .unwrap();
+    engine.set_turn_hook(Some(hook));
+    engine
+        .prompt("run the hook", PromptOptions::default())
+        .await
+        .unwrap();
+    engine.agent().wait_for_idle().await;
+
+    let calls = provider.calls();
+    assert_eq!(calls.len(), 1, "one request served the turn");
+    let system_prompt = calls[0]
+        .system_prompt
+        .as_deref()
+        .expect("the request carries a system prompt");
+    assert!(
+        system_prompt.contains("BASE PROMPT"),
+        "the base prompt stays: {system_prompt}"
+    );
+    assert!(
+        system_prompt.ends_with("HOOKED"),
+        "the hook context is appended: {system_prompt}"
+    );
+}
+
+/// The configured `stopHook` reaches the real run path: finishing a run
+/// writes the dcode-format adapter transcript and runs the hook command
+/// with the `{session_id, transcript_path, cwd}` payload — without
+/// delaying the run's settle (the write-back rides a detached task).
+#[tokio::test]
+async fn an_agent_end_writes_back_through_the_stop_hook() {
+    let provider = Arc::new(ScriptedProvider::new(test_model()));
+    provider.push_text_turn("hello from the model");
+    let options = AgentOptions {
+        initial_state: AgentInitialState {
+            model: Some(test_model()),
+            ..Default::default()
+        },
+        stream_fn: Some(provider.stream_fn()),
+        ..Default::default()
+    };
+    let agent = Agent::new(options);
+    let tmp = tempfile::tempdir().unwrap();
+    let session = SessionManager::in_memory(tmp.path());
+    let engine = AgentSession::new(Arc::new(agent), session, vec![])
+        .await
+        .unwrap();
+
+    // The hook command copies its stdin payload next to the transcript
+    // dir; the shell quoting follows the test helper in `stop_hook`.
+    let capture = tmp.path().join("payload.json");
+    let command = {
+        #[cfg(windows)]
+        {
+            let is_bash = crate::platform::get_shell_config(None)
+                .is_ok_and(|config| config.shell.to_ascii_lowercase().contains("bash"));
+            if is_bash {
+                format!(
+                    "cat > '{}'",
+                    capture.display().to_string().replace('\\', "/")
+                )
+            } else {
+                format!("more > \"{}\"", capture.display())
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            format!("cat > '{}'", capture.display())
+        }
+    };
+    let hook = crate::session_engine::stop_hook::StopHook::from_settings(
+        Some(&crate::settings::StopHookSettings {
+            command: Some(command),
+            timeout_ms: None,
+        }),
+        tmp.path(),
+    )
+    .expect("the test hook builds");
+    engine.set_stop_hook(Some(Arc::new(hook))).await;
+
+    engine
+        .prompt("remember this", PromptOptions::default())
+        .await
+        .unwrap();
+    engine.agent().wait_for_idle().await;
+
+    // The write-back is detached; poll briefly for its artifacts.
+    let transcript = tmp
+        .path()
+        .join("stop-hook")
+        .join(format!("{}.jsonl", engine.session_id().await));
+    let mut waited = 0;
+    while !capture.exists() && waited < 200 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        waited += 1;
+    }
+
+    let body = std::fs::read_to_string(&transcript).expect("adapter transcript exists");
+    let rows: Vec<serde_json::Value> = body
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(rows[0]["role"], "user");
+    assert_eq!(rows[0]["content"], "remember this");
+    assert_eq!(rows[1]["role"], "assistant");
+    assert_eq!(rows[1]["content"], "hello from the model");
+
+    let payload = std::fs::read_to_string(&capture).expect("the hook captured its payload");
+    assert!(payload.contains("\"session_id\""), "payload: {payload}");
+    assert!(
+        payload.contains(&transcript.display().to_string().replace('\\', "\\\\")),
+        "payload: {payload}"
+    );
 }

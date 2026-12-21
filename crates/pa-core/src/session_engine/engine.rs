@@ -10,11 +10,12 @@ use pa_agent::stream::StreamFn;
 use pa_agent::types::{Model, ThinkingLevel};
 use pa_types::ai::PYTHON_TOOL_NAME;
 
+use crate::kernel::provisioner::{KernelRestartMode, KernelRestartOutcome, KernelRestartStatus};
 use crate::resources::{load_resources, ResourceLoaderOptions};
 use crate::session::manager::SessionManager;
 use crate::skills::PromptTemplate;
 
-use super::{AgentSession, PromptOptions, PromptOutcome};
+use super::{turn_hook::TurnHook, AgentSession, PromptOptions, PromptOutcome};
 
 /// The background MCP settle's per-server open bound (the kernel's
 /// `mcp_status` listing opens each not-yet-connected server bounded per
@@ -29,9 +30,14 @@ pub struct SessionEngineConfig {
     pub agent_dir: PathBuf,
     pub model: Option<Model>,
     pub thinking_level: Option<ThinkingLevel>,
+    /// Explicit delegation effort: the prompt layer and the spawn
+    /// inheritance seed. `None` keeps the session without the knob.
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
     pub stream_fn: Option<StreamFn>,
     pub tools: Vec<Arc<dyn pa_agent::types::AgentTool>>,
     pub custom_system_prompt: Option<String>,
+    /// Explicit prepend-system-prompt sources from the host; overrides file discovery.
+    pub prepend_system_prompt: Vec<String>,
     /// Explicit append-system-prompt sources from the host; overrides file discovery.
     pub prompt_guidelines: Vec<String>,
     /// In-memory when None.
@@ -130,6 +136,8 @@ pub struct SessionEngineConfig {
     /// request ids on the wire).
     pub semantic_edges: Option<super::semantic_edges::SemanticEdgeIdentity>,
     pub on_late_sent_agent_message: Option<crate::tools::ipython::LateSentAgentMessageHandler>,
+    /// Invoked after every successful local `rlm.board.post` to wake `@mentioned` resident children.
+    pub board_post_hook: Option<super::swarm_board::BoardPostHook>,
 }
 
 pub struct SessionEngine {
@@ -177,10 +185,11 @@ pub struct SessionEngine {
 /// model, captured at creation: the creation and every model switch build
 /// through [`SystemPromptInputs::build`], so only the model-dependent parts
 /// (the image-input line, the per-model prompt extras) change.
+#[allow(clippy::struct_excessive_bools)] // the session-kind flags mirror the prompt options
 struct SystemPromptInputs {
     settings: crate::settings::SettingsManager,
-    /// Only the prompt fields: the replacement prompt, the appended
-    /// prompt, and the AGENTS.md context files.
+    /// Only the prompt fields: the prepended prompt, the replacement
+    /// prompt, the appended prompt, and the AGENTS.md context files.
     resources: crate::resources::LoadedResources,
     skills: Vec<crate::skills::Skill>,
     selected_tools: Vec<String>,
@@ -191,7 +200,15 @@ struct SystemPromptInputs {
     factory_child: Option<crate::prompts::FactoryChild>,
     refine_child: bool,
     daemonless: bool,
+    /// Whether the `python_repl` cell wait budget is armed for this session
+    /// (a completion lane exists): over-budget cells auto-background and
+    /// their completion notice wakes the session.
+    cell_wait_budget: bool,
     can_spawn: bool,
+    /// Explicit delegation effort (`subagentEffort`): the prompt layer that
+    /// states how readily this session spawns subagents. `None` adds no
+    /// layer at all.
+    subagent_effort: Option<pa_types::ai::SubagentEffort>,
     agent_dir: PathBuf,
 }
 
@@ -217,7 +234,9 @@ impl SystemPromptInputs {
                 factory_child: self.factory_child,
                 refine_child: self.refine_child,
                 daemonless: self.daemonless,
+                cell_wait_budget: self.cell_wait_budget,
                 can_spawn: self.can_spawn,
+                subagent_effort: self.subagent_effort,
             },
         );
         (system_prompt, model_prompts.errors)
@@ -257,18 +276,16 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     let mut session_manager = config
         .session_manager
         .unwrap_or_else(|| SessionManager::in_memory(&cwd));
-    let conversation_log = {
-        let session = &session_manager;
-        session
-            .get_session_file()
-            .map(|path| path.display().to_string())
-            .or_else(|| {
-                config
-                    .conversation_log_path
-                    .as_ref()
-                    .map(|path| path.display().to_string())
-            })
-    };
+    let active_conversation_log = session_manager
+        .get_session_file()
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| config.conversation_log_path.clone());
+    let prompt_conversation_log_path = active_conversation_log.as_deref().map(|active| {
+        crate::session::manager::resolve_fork_origin_log_path(active, session_manager.get_header())
+    });
+    let conversation_log = prompt_conversation_log_path
+        .as_ref()
+        .map(|path| path.display().to_string());
     let (settings, trace_consent) =
         crate::agent_traces::ContinuousTraceUpload::load_settings(&cwd, &config.agent_dir);
     // Resolve the kernel shell once, before any side effects: an invalid
@@ -278,6 +295,10 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         settings.settings().shell_path.as_deref(),
     )?
     .map(std::path::PathBuf::from);
+    // Stable project identity for the project-scoped harness. The marker lives
+    // in the git common dir (or the root alias for a non-git folder), so the
+    // store survives a folder rename/move instead of following the path.
+    let project_scope = crate::refinement::resolve_project_scope(&config.agent_dir, &cwd).await;
     // TS injects the prefix only when truthy (an empty string stays unset).
     let kernel_command_prefix = settings
         .settings()
@@ -319,6 +340,8 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             usage_store: config.usage_store.clone(),
             progress_note_emit: config.progress_note_emit.clone(),
             inbox: config.inbox.clone(),
+            board_log_path: config.conversation_log_path.clone(),
+            board_post_hook: config.board_post_hook.clone(),
         },
         config.queued_goal_context_purge.clone(),
         config.cron_store.clone(),
@@ -352,7 +375,13 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // Captured before `settings` moves into the resource loader: the
     // default cell time limit (default 60s, `0` disables).
     let python_cell_timeout_ms = settings.get_python_cell_timeout_ms();
+    let bash_await_timeout_ms = settings.get_bash_await_timeout_ms();
     let web_search_provider = settings.get_web_search_provider();
+    // per-turn prompt hook (`turnHook`) the admitted-turn transform runs.
+    let turn_hook_settings = settings.settings().turn_hook.clone();
+    // Captured before `settings` moves into the resource loader: the
+    // agent-end write-back hook (`stopHook`) the run listener runs.
+    let stop_hook_settings = settings.settings().stop_hook.clone();
     let (mcp_skill_overrides, generic_mcp_servers, built_manager) =
         mcp_gating(&settings, config.agent_dir.clone()).await?;
     let mcp_manager = config
@@ -372,6 +401,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         no_prompt_templates: false,
         no_context_files: false,
         system_prompt: config.custom_system_prompt.clone(),
+        prepend_system_prompt: config.prepend_system_prompt.clone(),
         append_system_prompt: config.prompt_guidelines.clone(),
         ..Default::default()
     })?;
@@ -568,12 +598,26 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         .await
         .map_err(|join| anyhow::anyhow!("websearch key resolve join failed: {join}"))?
     };
-    // The cell wait budget: daemon-backed sessions arm the settings default
-    // (60s, `0` disables); a cell that outlives it auto-backgrounds (it keeps
-    // running; its completion lands in the inbox). Daemonless sessions keep
-    // `await bash()` unbounded by design (#3523), so no budget arms there.
-    let cell_timeout_ms =
-        super::runtime_wiring::arm_cell_timeout_ms(config.daemonless, python_cell_timeout_ms);
+    // The background-cell lane: the embedding's own sink (the daemon worker
+    // admits the completion through its notice seam), or — for a daemonless
+    // embedding that registered the in-process notice lane (the print host's
+    // wake) — the same steering sink the bash completions ride, defaulted
+    // here (T-0328) so an auto-backgrounded cell's [cell-done] notice
+    // reaches the model instead of vanishing with no worker to admit it.
+    let on_background_cell = config.on_background_cell.clone().or_else(|| {
+        config.bash_notice_wake.as_ref().map(|wake| {
+            super::bash_notices::in_process_background_cell_sink(wake, &bash_notice_agent)
+        })
+    });
+    // The cell wait budget arms exactly when that lane exists: a cell that
+    // outlives it auto-backgrounds (it keeps running; its completion lands
+    // in the inbox or as a steered notice row). Daemonless embeddings with
+    // no lane at all keep #3523's unbounded cell — detaching there would
+    // drop the completion.
+    let cell_timeout_ms = super::runtime_wiring::arm_cell_timeout_ms(
+        on_background_cell.as_ref(),
+        python_cell_timeout_ms,
+    );
     // The session's cell wake: an embedding-supplied one (the daemon worker
     // fires it on user/inbox arrivals), else a private never-fired one.
     let cell_wake = config.cell_wake.clone().unwrap_or_default();
@@ -587,9 +631,11 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         kernel_command_prefix,
         websearch_env,
         session_artifact_dir,
+        Some(&project_scope),
         cell_timeout_ms,
-        cell_wake,
-        config.on_background_cell.clone(),
+        bash_await_timeout_ms,
+        cell_wake.clone(),
+        on_background_cell,
         on_restore,
         config.on_background_work_settled.clone(),
         on_unavailable_skills,
@@ -598,6 +644,9 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         config.daemonless,
         config.refine_child,
     );
+    let spin_detector: crate::tools::busy_wait::BusyWaitSpinDetectorHandle = std::sync::Arc::new(
+        std::sync::Mutex::new(crate::tools::busy_wait::BusyWaitSpinDetector::new()),
+    );
     let mut tools = config.tools.clone();
     if !tools.iter().any(|tool| tool.name() == PYTHON_TOOL_NAME) {
         let definition = crate::tools::ipython::create_ipython_tool_definition(
@@ -605,6 +654,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             super::runtime_wiring::ipython_tool_options(
                 provisioner.clone(),
                 config.on_late_sent_agent_message.clone(),
+                Some(std::sync::Arc::clone(&spin_detector)),
             ),
         );
         tools.push(Arc::new(
@@ -651,6 +701,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         resources: crate::resources::LoadedResources {
             agents_files: resources.agents_files.clone(),
             system_prompt: resources.system_prompt.clone(),
+            prepend_system_prompt: resources.prepend_system_prompt.clone(),
             append_system_prompt: resources.append_system_prompt.clone(),
             ..Default::default()
         },
@@ -675,7 +726,11 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         ),
         refine_child: config.refine_child,
         daemonless: config.daemonless,
+        // The daemonless cell-wait line must match the wiring: the
+        // budget arms only where a completion lane exists.
+        cell_wait_budget: cell_timeout_ms.is_some_and(|ms| ms > 0),
         can_spawn: config.rlm_subagent_host.is_some(),
+        subagent_effort: config.subagent_effort,
         agent_dir: config.agent_dir.clone(),
     };
     let (system_prompt, model_prompt_errors) = system_prompt_inputs.build(&model_info);
@@ -698,6 +753,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
     // the interfaces the digest may reference.
     let digest_context = super::harness_digest::HarnessDigestContext {
         global_dir: crate::refinement::get_global_harness_state_dir(&config.agent_dir),
+        project_dir: Some(project_scope.harness_dir.clone()),
         local_dir: local_harness_dir,
         include_ipython: active_tool_names
             .iter()
@@ -720,6 +776,23 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         let has_service_tier_entry = session.has_service_tier();
         (messages, has_thinking_entry, has_service_tier_entry)
     };
+    if let (Some(active_log), Some(origin_log)) = (
+        active_conversation_log.as_deref(),
+        prompt_conversation_log_path.as_deref(),
+    ) {
+        if active_log != origin_log {
+            let has_notice = {
+                let session = wiring.session.lock().await;
+                super::fork_notice::has_notice_on_active_branch(&session, active_log)
+            };
+            if !has_notice {
+                boot_notice_rows
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(super::fork_notice::notice_message(active_log, origin_log));
+            }
+        }
+    }
     // Skill problems report once, when a root session starts fresh: a
     // revived session or a child of the same cwd would repeat them.
     if !skill_problems.is_empty()
@@ -809,6 +882,19 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         }
         None => timing_stream_fn,
     };
+    // The configured per-turn prompt hook (`turnHook` settings): its
+    // resolver rides the loop's `get_system_prompt` seam and its command
+    // runs from the admitted turn's first context transform.
+    let turn_hook = TurnHook::from_settings(turn_hook_settings.as_ref());
+    let instrumented_transform = super::request_timing::instrument_transform_context(
+        std::sync::Arc::clone(&request_timing_wiring),
+        super::request_timing::pass_through_transform(),
+    );
+    let transform_context = match turn_hook.as_ref() {
+        Some(hook) => hook.wrap_transform(instrumented_transform),
+        None => instrumented_transform,
+    };
+    let get_system_prompt = turn_hook.as_ref().map(|hook| hook.resolver(&system_prompt));
     let agent = Agent::new(AgentOptions {
         // Every request in the session carries this identity: providers key prompt caching
         // (`prompt_cache_key`), session headers, and WebSocket/`previous_response_id` reuse on it
@@ -830,11 +916,10 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             super::refinement_gate::convert_to_llm(refinement_settings.reopen()),
         )),
         // The Rust engine wires no transform, so the instrumented seam
-        // wraps a pass-through that marks the turn's dispatch moment.
-        transform_context: Some(super::request_timing::instrument_transform_context(
-            std::sync::Arc::clone(&request_timing_wiring),
-            super::request_timing::pass_through_transform(),
-        )),
+        // wraps a pass-through that marks the turn's dispatch moment; the
+        // turn hook's runner (when configured) wraps outside it.
+        transform_context: Some(transform_context),
+        get_system_prompt,
         should_stop_after_turn: {
             let steering = config.queued_steering_probe.take();
             let boundary = config.should_stop_after_turn.take();
@@ -855,10 +940,36 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         should_stop_before_turn: config.queued_steering_probe.clone(),
         steering_mode: config.steering_mode,
         follow_up_mode: config.follow_up_mode,
+        on_run_start: {
+            let spin_detector = std::sync::Arc::clone(&spin_detector);
+            Some(std::sync::Arc::new(move || {
+                spin_detector
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .reset();
+            }))
+        },
         ..Default::default()
     });
 
     let agent = Arc::new(agent);
+    {
+        let spin_detector = std::sync::Arc::clone(&spin_detector);
+        agent
+            .subscribe(move |event, _signal| {
+                let spin_detector = std::sync::Arc::clone(&spin_detector);
+                Box::pin(async move {
+                    if crate::tools::busy_wait::should_reset_spin_detector(&event) {
+                        spin_detector
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .reset();
+                    }
+                    Ok(())
+                })
+            })
+            .await;
+    }
     // The in-process bash-notice sinks bind their agent late: their
     // handlers registered before the agent existed.
     *bash_notice_agent
@@ -910,6 +1021,11 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
             .digest_pending
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
+    session.set_turn_hook(turn_hook);
+    let stop_hook =
+        super::stop_hook::StopHook::from_settings(stop_hook_settings.as_ref(), &config.agent_dir)
+            .map(std::sync::Arc::new);
+    session.set_stop_hook(stop_hook).await;
     // Every compaction path reads the session's resolved compaction
     // settings (TS `getCompactionSettings`): `/compact` matches the
     // `compact.*` turn-boundary tool's `keepRecentTokens`/`reserveTokens`.
@@ -1043,6 +1159,7 @@ pub async fn create_session(mut config: SessionEngineConfig) -> anyhow::Result<S
         super::factory_host::FactoryHost::new(super::factory_host::FactoryHostConfig {
             agent_dir: config.agent_dir.clone(),
             global_harness_dir: crate::refinement::get_global_harness_state_dir(&config.agent_dir),
+            project_harness_dir: Some(project_scope.harness_dir.clone()),
             local_harness_dir: factory_local_harness_dir,
             session_model: factory_session_model,
             allowed_models: factory_allowed_models,
@@ -1109,6 +1226,28 @@ impl SessionEngine {
             .upgrade()
             .and_then(|provisioner| provisioner.manager())
             .is_some_and(|manager| manager.has_background_work())
+    }
+
+    /// Whether the session's kernel has live backgrounded Python cells:
+    /// detached cells whose terminal outcome is not yet admitted (the
+    /// provisioner-level count, so a replacement manager cannot hide an
+    /// older pending notice). Unlike [`Self::has_background_bash`],
+    /// lingering background `bash()` handles do not count — the
+    /// daemonless print drive must not stay open for a detached process
+    /// the model left behind when it finished, while a cell that is
+    /// still running keeps holding it.
+    #[must_use]
+    pub fn has_background_cells(&self) -> bool {
+        self.kernel_provisioner_weak()
+            .upgrade()
+            .is_some_and(|provisioner| provisioner.pending_detached_completions() > 0)
+    }
+
+    #[must_use]
+    pub fn has_awaited_bash_snapshots(&self) -> bool {
+        self.kernel_provisioner_weak()
+            .upgrade()
+            .is_some_and(|provisioner| provisioner.pending_awaited_bash_snapshots() > 0)
     }
 
     /// Expand a `/skill:<name>` submission into its `<skill>` block for
@@ -1195,6 +1334,42 @@ impl SessionEngine {
                 drain_host_requests: true,
             }))
             .await;
+    }
+
+    /// Restart the kernel for an explicit user action. `keep_snapshot` keeps
+    /// the last saved namespace for the next boot; `false` drops it and arms
+    /// an empty next boot. The outcome names what the next boot can restore
+    /// and any failed discard, and every call appends one audit row.
+    pub async fn restart_kernel(&self, keep_snapshot: bool) -> KernelRestartOutcome {
+        let mode = if keep_snapshot {
+            KernelRestartMode::Restore
+        } else {
+            KernelRestartMode::Reset
+        };
+        let outcome = self.provisioner.restart_kernel(keep_snapshot).await;
+        // One durable audit row per restart. A failed write is logged and
+        // never fails the restart itself: the kernel is already torn down.
+        let data = super::kernel_restart_audit::audit_data(mode, &outcome);
+        let (_, error) = self
+            .session
+            .shared_persistence()
+            .lock()
+            .await
+            .append_custom_entry_retained(
+                super::kernel_restart_audit::KERNEL_RESTART_AUDIT_CUSTOM_TYPE,
+                Some(data),
+            );
+        if let Some(error) = error {
+            tracing::warn!(%error, "the kernel restart audit row could not be written");
+        }
+        outcome
+    }
+
+    /// What a restart would act on now: a live kernel process and a complete
+    /// saved namespace, without changing either.
+    #[must_use]
+    pub fn kernel_restart_status(&self) -> KernelRestartStatus {
+        self.provisioner.restart_status()
     }
 
     /// One factory activity over this session's live kernel: the `/factory`
@@ -1286,6 +1461,9 @@ mod tests;
 
 #[cfg(test)]
 mod append_system_tests;
+
+#[cfg(test)]
+mod prepend_system_tests;
 
 #[cfg(test)]
 mod billed_row_tests;

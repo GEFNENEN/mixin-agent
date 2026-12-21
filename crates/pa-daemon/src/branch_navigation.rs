@@ -567,6 +567,33 @@ fn custom_message_text(entry: &SessionEntry) -> Option<String> {
 }
 
 impl Worker {
+    /// `fork_prepare`: branch the session file but leave this worker and its
+    /// kernel untouched. The caller opens the returned path as a separate
+    /// resident session, so the source session keeps running.
+    pub(crate) async fn handle_fork_prepare(&self, payload: &Value) -> DaemonResponse {
+        let _queued_work = self.hold_queued_work_pause("fork_prepare");
+        let (forked, selected_text) = match self.tree_navigation.prepare_fork(payload).await {
+            Ok(prepared) => prepared,
+            Err(response) => return response,
+        };
+        if forked.path.as_os_str().is_empty() {
+            return response_failure(
+                None,
+                "fork_prepare",
+                "Cannot create a separate fork for an in-memory session",
+                None,
+            );
+        }
+        let mut data = json!({
+            "sessionPath": forked.path.to_string_lossy(),
+            "cwd": forked.header.cwd,
+        });
+        if let Some(selected_text) = selected_text {
+            data["selectedText"] = json!(selected_text);
+        }
+        response_success(None, "fork_prepare", Some(data))
+    }
+
     /// `fork` (TS `AgentSessionRuntime.fork`): a whole-runtime replacement — prepare the
     /// fork file, retire the live runtime, swap the store, prewarm the replacement.
     /// Tree moves (`navigate_tree`) never run this teardown.
@@ -595,6 +622,7 @@ impl Worker {
                 // source branch.
                 self.refresh_replaced_session_state().await;
                 self.reseed_service_tier_for_replacement();
+                self.bind_review();
                 if let Err(error) = self.bind_scheduled_jobs().await {
                     return response_failure(None, "fork", &error.to_string(), None);
                 }

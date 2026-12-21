@@ -7,9 +7,11 @@ functions are thin typed wrappers over the generic host bridge
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from rlm import host_request
+
+HarnessScope = Literal["local", "project", "global"]
 
 
 async def status() -> dict[str, Any]:
@@ -25,6 +27,8 @@ async def status() -> dict[str, Any]:
 async def run(
     instructions: str | None = None,
     global_: bool = False,
+    *,
+    scope: HarnessScope | None = None,
 ) -> dict[str, Any]:
     """Schedule continual harness refinement.
 
@@ -33,7 +37,8 @@ async def run(
     you automatically. Returns `{"scheduled": True}`, or
     `{"scheduled": False, "reason": ...}` when refinement cannot start.
     Optional `instructions` focus the refinement on a specific observation.
-    Set `global_=True` to target the global (cross-session) harness store;
+    Set `scope="project"` to target this repository's cross-session store,
+    or `scope="global"` (or the legacy `global_=True`) for every project;
     omit for local (session-scoped) refinement.
     """
     if instructions is not None and not isinstance(instructions, str):
@@ -42,7 +47,13 @@ async def run(
         )
     if not isinstance(global_, bool):
         raise TypeError(f"global_ must be bool, got {type(global_).__name__}")
+    if scope is not None and scope not in ("local", "project", "global"):
+        raise TypeError(f"scope must be 'local', 'project', or 'global', got {scope!r}")
+    if global_ and scope not in (None, "global"):
+        raise TypeError("scope and global_ disagree")
     payload: dict[str, Any] = {}
+    if scope is not None:
+        payload["scope"] = scope
     if instructions is not None:
         payload["instructions"] = instructions
     if global_:

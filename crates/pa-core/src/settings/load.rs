@@ -13,10 +13,10 @@ const KNOWN_FIELDS: &[&str] = &[
     "defaultProvider",
     "defaultModel",
     "subagentDefaultModel",
-    "updateChannel",
     "recentModels",
     "auxiliaryModel",
     "defaultThinkingLevel",
+    "defaultSubagentEffort",
     "defaultServiceTier",
     "rlmMaxDepth",
     "idleEvictionMinutes",
@@ -65,6 +65,10 @@ const KNOWN_FIELDS: &[&str] = &[
     "sessionDir",
     "requestTiming",
     "pythonCellTimeoutMs",
+    "mcpCallTimeoutMs",
+    "turnHook",
+    "stopHook",
+    "updateGuard",
 ];
 
 /// Extract each known field independently; ignore fields whose JSON type does not match the Rust
@@ -153,11 +157,37 @@ mod tests {
     }
 
     #[test]
+    fn default_subagent_effort_parses_and_wrong_types_load_as_none() {
+        let value: Value = serde_json::json!({
+            "defaultSubagentEffort": "high",
+            "defaultThinkingLevel": "low"
+        });
+        let settings = from_value_lenient(&value);
+        assert_eq!(
+            settings.default_subagent_effort,
+            Some(pa_types::ai::SubagentEffort::High)
+        );
+        let wrong_typed: Value = serde_json::json!({ "defaultSubagentEffort": 42 });
+        let settings = from_value_lenient(&wrong_typed);
+        assert_eq!(settings.default_subagent_effort, None);
+        assert!(
+            !settings.extra.contains_key("defaultSubagentEffort"),
+            "a wrong-typed known field never rides extra into a save"
+        );
+    }
+
+    #[test]
     fn clean_document_strict_parses() {
         let value: Value = serde_json::json!({ "theme": "prime", "rlmMaxDepth": 4 });
         let settings = from_value_lenient(&value);
         assert_eq!(settings.theme.as_deref(), Some("prime"));
         assert_eq!(settings.rlm_max_depth, Some(4));
+    }
+
+    #[test]
+    fn mcp_call_timeout_parses_from_the_camel_case_key() {
+        let settings = from_value_lenient(&serde_json::json!({ "mcpCallTimeoutMs": 660_000 }));
+        assert_eq!(settings.mcp_call_timeout_ms, Some(660_000));
     }
 
     #[test]
@@ -189,5 +219,90 @@ mod tests {
         );
         let settings = from_value_lenient(&serde_json::json!({ "requestTiming": true }));
         assert_eq!(settings.request_timing, Some(true));
+    }
+
+    /// The `turnHook` key parses into its typed shape and a wrong-typed
+    /// value behaves as unset.
+    #[test]
+    fn turn_hook_loads_typed_and_wrong_typed_values_drop() {
+        let settings = from_value_lenient(&serde_json::json!({
+            "turnHook": { "command": "node hook.js", "timeoutMs": 5 }
+        }));
+        let hook = settings.turn_hook.expect("typed turnHook loads");
+        assert_eq!(hook.command.as_deref(), Some("node hook.js"));
+        assert_eq!(hook.timeout_ms, Some(5));
+
+        let settings = from_value_lenient(&serde_json::json!({ "turnHook": "node hook.js" }));
+        assert!(settings.turn_hook.is_none());
+        assert!(
+            settings.extra.get("turnHook").is_none(),
+            "the wrong-typed known field drops out entirely: {:?}",
+            settings.extra
+        );
+    }
+
+    /// The `stopHook` key parses into its typed shape and a wrong-typed
+    /// value behaves as unset.
+    #[test]
+    fn stop_hook_loads_typed_and_wrong_typed_values_drop() {
+        let settings = from_value_lenient(&serde_json::json!({
+            "stopHook": { "command": "node stop.js", "timeoutMs": 5 }
+        }));
+        let hook = settings.stop_hook.expect("typed stopHook loads");
+        assert_eq!(hook.command.as_deref(), Some("node stop.js"));
+        assert_eq!(hook.timeout_ms, Some(5));
+
+        let settings = from_value_lenient(&serde_json::json!({ "stopHook": "node stop.js" }));
+        assert!(settings.stop_hook.is_none());
+        assert!(
+            settings.extra.get("stopHook").is_none(),
+            "the wrong-typed known field drops out entirely: {:?}",
+            settings.extra
+        );
+    }
+
+    /// The `updateGuard` key parses into its typed shape, a wrong-typed
+    /// value behaves as unset, and the refusal logic follows the key.
+    #[test]
+    fn update_guard_loads_typed_and_refuses_until_released() {
+        let settings = from_value_lenient(&serde_json::json!({
+            "updateGuard": { "hold": true, "message": "local patches: do not update" }
+        }));
+        let guard = settings.update_guard.expect("typed updateGuard loads");
+        assert_eq!(guard.hold, Some(true));
+        assert_eq!(
+            guard.refusal().as_deref(),
+            Some("local patches: do not update")
+        );
+
+        let held = from_value_lenient(&serde_json::json!({ "updateGuard": {} }))
+            .update_guard
+            .expect("bare updateGuard loads");
+        assert!(
+            held.refusal()
+                .is_some_and(|text| text.contains("updateGuard")),
+            "an unset hold still holds and names the key"
+        );
+
+        let released = from_value_lenient(&serde_json::json!({ "updateGuard": { "hold": false } }))
+            .update_guard
+            .expect("released updateGuard loads");
+        assert_eq!(released.refusal(), None);
+
+        let blank = from_value_lenient(&serde_json::json!({ "updateGuard": { "message": "  " } }))
+            .update_guard
+            .expect("blank message updateGuard loads");
+        assert!(
+            blank.refusal().is_some_and(|text| !text.trim().is_empty()),
+            "a blank message falls back to the built-in text"
+        );
+
+        let settings = from_value_lenient(&serde_json::json!({ "updateGuard": "on" }));
+        assert!(settings.update_guard.is_none());
+        assert!(
+            settings.extra.get("updateGuard").is_none(),
+            "the wrong-typed known field drops out entirely: {:?}",
+            settings.extra
+        );
     }
 }

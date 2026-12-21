@@ -19,7 +19,7 @@ use serde_json::Value;
 pub const DAEMON_COMMAND_ENVELOPE_MIN_PROTOCOL_VERSION: u64 = DAEMON_PROTOCOL_VERSION;
 /// Compiled product-version fallback for library embedders. Packaged CLI
 /// processes initialize the reported version through [`configure_app_version`].
-pub const DAEMON_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DAEMON_APP_VERSION: &str = pa_types::BUILD_VERSION;
 
 static PRODUCT_VERSION: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 
@@ -54,6 +54,8 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "roster_subscribe",
     "roster_unsubscribe",
     "list_saved_sessions",
+    "session_storage",
+    "cleanup_saved_sessions",
     "create",
     "attach",
     "reattach",
@@ -77,6 +79,8 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "agent_messages_resume",
     "agent_messages_clear",
     "abort",
+    "restart_kernel",
+    "kernel_restart_status",
     "abort_and_send_queued",
     "start_side_question",
     "abort_side_question",
@@ -85,6 +89,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "abort_bash",
     "cancel_rlm_child",
     "delete_rlm_subagent",
+    "cleanup_rlm_subagents",
     "wait_for_idle",
     "wait_for_headless_completion",
     "get_session_header",
@@ -92,9 +97,21 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "get_connection_state",
     "get_messages",
     "get_rlm_children",
+    "get_swarm_board",
+    "get_semantic_edges",
     "get_session_stats",
     "get_context_tree",
     "get_commands",
+    "harness_refinements",
+    "review_get_state",
+    "review_audit_now",
+    "review_cancel",
+    "review_set_stance",
+    "review_delete",
+    "review_cleanup_sessions",
+    "review_update_session",
+    "review_get_settings",
+    "review_update_settings",
     "get_resource_snapshot",
     "replace_acp_mcp_servers",
     "get_model_catalog",
@@ -113,6 +130,9 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "heartbeat_get",
     "heartbeat_set",
     "heartbeat_update",
+    "get_opencode_go_state",
+    "set_opencode_go_account",
+    "switch_opencode_go_account",
     "set_model",
     "cycle_model",
     "set_thinking_level",
@@ -133,6 +153,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "new_session",
     "switch_session",
     "fork",
+    "fork_prepare",
     "navigate_tree",
     "import_jsonl",
     "export_html",
@@ -159,6 +180,7 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "worker_register",
     "worker_roster_delta",
     "worker_usage",
+    "worker_child_outcome",
     "get_worker_peer_transport",
     "commit_update_restart",
     "update_restore_status",
@@ -171,6 +193,13 @@ pub const KNOWN_COMMAND_TYPES: &[&str] = &[
     "kill_persistent_shell",
     "get_session_messages",
     "search_session_content",
+    "start_provider_signin",
+    "get_provider_signin_status",
+    "submit_provider_signin_code",
+    "cancel_provider_signin",
+    "get_provider_auth_state",
+    "get_provider_usage",
+    "logout_provider",
 ];
 
 /// Parsed client command envelope.
@@ -356,8 +385,14 @@ pub fn default_server_capabilities() -> Vec<DaemonServerCapability> {
                 "acp_mcp_servers",
                 "abort_and_send_queued",
                 "background_cell_abort",
+                "kernel_restart",
+                "awaited_bash_abort",
                 "agent_roster",
                 "direct_peer_transport",
+                "opencode_go_accounts",
+                "native_review_ledger",
+                "provider_signin",
+                "provider_usage",
             ]
             .iter()
             .map(std::string::ToString::to_string),
@@ -660,6 +695,12 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::Abort {
             active_session_id, ..
         }
+        | DaemonCommand::RestartKernel {
+            active_session_id, ..
+        }
+        | DaemonCommand::KernelRestartStatus {
+            active_session_id, ..
+        }
         | DaemonCommand::AbortAndSendQueued {
             active_session_id, ..
         }
@@ -715,6 +756,12 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
             active_session_id, ..
         }
         | DaemonCommand::GetRlmChildren {
+            active_session_id, ..
+        }
+        | DaemonCommand::GetSwarmBoard {
+            active_session_id, ..
+        }
+        | DaemonCommand::GetSemanticEdges {
             active_session_id, ..
         }
         | DaemonCommand::GetSessionStats {
@@ -780,6 +827,12 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::HeartbeatUpdate {
             active_session_id, ..
         }
+        | DaemonCommand::GetOpencodeGoState {
+            active_session_id, ..
+        }
+        | DaemonCommand::SwitchOpencodeGoAccount {
+            active_session_id, ..
+        }
         | DaemonCommand::SetModel {
             active_session_id, ..
         }
@@ -843,6 +896,9 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::Fork {
             active_session_id, ..
         }
+        | DaemonCommand::ForkPrepare {
+            active_session_id, ..
+        }
         | DaemonCommand::NavigateTree {
             active_session_id, ..
         }
@@ -893,6 +949,33 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         }
         | DaemonCommand::WorkerRegister {
             active_session_id, ..
+        }
+        | DaemonCommand::HarnessRefinements {
+            active_session_id, ..
+        }
+        | DaemonCommand::ReviewGetState {
+            active_session_id, ..
+        }
+        | DaemonCommand::ReviewAuditNow {
+            active_session_id, ..
+        }
+        | DaemonCommand::ReviewCancel {
+            active_session_id, ..
+        }
+        | DaemonCommand::ReviewSetStance {
+            active_session_id, ..
+        }
+        | DaemonCommand::ReviewDelete {
+            active_session_id, ..
+        }
+        | DaemonCommand::ReviewCleanupSessions {
+            active_session_id, ..
+        }
+        | DaemonCommand::ReviewUpdateSession {
+            active_session_id, ..
+        }
+        | DaemonCommand::CleanupRlmSubagents {
+            active_session_id, ..
         } => Some(active_session_id),
         DaemonCommand::ListSavedSessions {
             active_session_id, ..
@@ -932,6 +1015,7 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::WorkerIdlePassivation { .. }
         | DaemonCommand::WorkerRosterDelta { .. }
         | DaemonCommand::WorkerUsage { .. }
+        | DaemonCommand::WorkerChildOutcome { .. }
         | DaemonCommand::RosterUnsubscribe { .. }
         | DaemonCommand::Create { .. }
         | DaemonCommand::SendMessage { .. }
@@ -939,10 +1023,22 @@ pub fn command_active_session_id(command: &DaemonCommand) -> Option<&str> {
         | DaemonCommand::PrepareUpdateRestart { .. }
         | DaemonCommand::CommitUpdateRestart { .. }
         | DaemonCommand::UpdateRestoreStatus { .. }
+        | DaemonCommand::SessionStorage { .. }
+        | DaemonCommand::CleanupSavedSessions { .. }
         | DaemonCommand::ListPersistentShells { .. }
         | DaemonCommand::SearchSessionContent { .. }
         | DaemonCommand::TailPersistentShell { .. }
         | DaemonCommand::KillPersistentShell { .. }
+        | DaemonCommand::SetOpencodeGoAccount { .. }
+        | DaemonCommand::GetProviderAuthState { .. }
+        | DaemonCommand::GetProviderUsage { .. }
+        | DaemonCommand::LogoutProvider { .. }
+        | DaemonCommand::StartProviderSignin { .. }
+        | DaemonCommand::GetProviderSigninStatus { .. }
+        | DaemonCommand::SubmitProviderSigninCode { .. }
+        | DaemonCommand::CancelProviderSignin { .. }
+        | DaemonCommand::ReviewGetSettings { .. }
+        | DaemonCommand::ReviewUpdateSettings { .. }
         | DaemonCommand::Restart { .. }
         | DaemonCommand::Shutdown { .. } => None,
     }
@@ -953,6 +1049,8 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
     match command {
         DaemonCommand::List { .. } => "list",
         DaemonCommand::ListSavedSessions { .. } => "list_saved_sessions",
+        DaemonCommand::SessionStorage { .. } => "session_storage",
+        DaemonCommand::CleanupSavedSessions { .. } => "cleanup_saved_sessions",
         DaemonCommand::ListAgentPeers { .. } => "list_agent_peers",
         DaemonCommand::GetDirectWorkerTransport { .. } => "get_direct_worker_transport",
         DaemonCommand::GetWorkerPeerTransport { .. } => "get_worker_peer_transport",
@@ -960,6 +1058,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::WorkerIdlePassivation { .. } => "worker_idle_passivation",
         DaemonCommand::WorkerRosterDelta { .. } => "worker_roster_delta",
         DaemonCommand::WorkerUsage { .. } => "worker_usage",
+        DaemonCommand::WorkerChildOutcome { .. } => "worker_child_outcome",
         DaemonCommand::RosterUnsubscribe { .. } => "roster_unsubscribe",
         DaemonCommand::Create { .. } => "create",
         DaemonCommand::Attach { .. } => "attach",
@@ -984,6 +1083,8 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::AgentMessagesResume { .. } => "agent_messages_resume",
         DaemonCommand::AgentMessagesClear { .. } => "agent_messages_clear",
         DaemonCommand::Abort { .. } => "abort",
+        DaemonCommand::RestartKernel { .. } => "restart_kernel",
+        DaemonCommand::KernelRestartStatus { .. } => "kernel_restart_status",
         DaemonCommand::AbortAndSendQueued { .. } => "abort_and_send_queued",
         DaemonCommand::StartSideQuestion { .. } => "start_side_question",
         DaemonCommand::AbortSideQuestion { .. } => "abort_side_question",
@@ -999,6 +1100,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::CancelRlmChild { .. } => "cancel_rlm_child",
         DaemonCommand::FactoryActivity { .. } => "factory_activity",
         DaemonCommand::DeleteRlmSubagent { .. } => "delete_rlm_subagent",
+        DaemonCommand::CleanupRlmSubagents { .. } => "cleanup_rlm_subagents",
         DaemonCommand::WaitForIdle { .. } => "wait_for_idle",
         DaemonCommand::WaitForHeadlessCompletion { .. } => "wait_for_headless_completion",
         DaemonCommand::GetSessionHeader { .. } => "get_session_header",
@@ -1007,9 +1109,21 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::GetMessages { .. } => "get_messages",
         DaemonCommand::GetSessionMessages { .. } => "get_session_messages",
         DaemonCommand::GetRlmChildren { .. } => "get_rlm_children",
+        DaemonCommand::GetSwarmBoard { .. } => "get_swarm_board",
+        DaemonCommand::GetSemanticEdges { .. } => "get_semantic_edges",
         DaemonCommand::GetSessionStats { .. } => "get_session_stats",
         DaemonCommand::GetContextTree { .. } => "get_context_tree",
         DaemonCommand::GetCommands { .. } => "get_commands",
+        DaemonCommand::HarnessRefinements { .. } => "harness_refinements",
+        DaemonCommand::ReviewGetState { .. } => "review_get_state",
+        DaemonCommand::ReviewAuditNow { .. } => "review_audit_now",
+        DaemonCommand::ReviewCancel { .. } => "review_cancel",
+        DaemonCommand::ReviewSetStance { .. } => "review_set_stance",
+        DaemonCommand::ReviewDelete { .. } => "review_delete",
+        DaemonCommand::ReviewCleanupSessions { .. } => "review_cleanup_sessions",
+        DaemonCommand::ReviewUpdateSession { .. } => "review_update_session",
+        DaemonCommand::ReviewGetSettings { .. } => "review_get_settings",
+        DaemonCommand::ReviewUpdateSettings { .. } => "review_update_settings",
         DaemonCommand::GetResourceSnapshot { .. } => "get_resource_snapshot",
         DaemonCommand::GetMcpConnections { .. } => "get_mcp_connections",
         DaemonCommand::SetMcpStaticToken { .. } => "set_mcp_static_token",
@@ -1031,6 +1145,16 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::HeartbeatGet { .. } => "heartbeat_get",
         DaemonCommand::HeartbeatSet { .. } => "heartbeat_set",
         DaemonCommand::HeartbeatUpdate { .. } => "heartbeat_update",
+        DaemonCommand::GetOpencodeGoState { .. } => "get_opencode_go_state",
+        DaemonCommand::SetOpencodeGoAccount { .. } => "set_opencode_go_account",
+        DaemonCommand::SwitchOpencodeGoAccount { .. } => "switch_opencode_go_account",
+        DaemonCommand::StartProviderSignin { .. } => "start_provider_signin",
+        DaemonCommand::GetProviderSigninStatus { .. } => "get_provider_signin_status",
+        DaemonCommand::SubmitProviderSigninCode { .. } => "submit_provider_signin_code",
+        DaemonCommand::CancelProviderSignin { .. } => "cancel_provider_signin",
+        DaemonCommand::GetProviderAuthState { .. } => "get_provider_auth_state",
+        DaemonCommand::GetProviderUsage { .. } => "get_provider_usage",
+        DaemonCommand::LogoutProvider { .. } => "logout_provider",
         DaemonCommand::SetModel { .. } => "set_model",
         DaemonCommand::CycleModel { .. } => "cycle_model",
         DaemonCommand::SetThinkingLevel { .. } => "set_thinking_level",
@@ -1052,6 +1176,7 @@ pub fn command_type_name(command: &DaemonCommand) -> &'static str {
         DaemonCommand::NewSession { .. } => "new_session",
         DaemonCommand::SwitchSession { .. } => "switch_session",
         DaemonCommand::Fork { .. } => "fork",
+        DaemonCommand::ForkPrepare { .. } => "fork_prepare",
         DaemonCommand::NavigateTree { .. } => "navigate_tree",
         DaemonCommand::ImportJsonl { .. } => "import_jsonl",
         DaemonCommand::ExportHtml { .. } => "export_html",
@@ -1111,6 +1236,27 @@ mod tests {
     }
 
     #[test]
+    fn kernel_restart_status_is_a_session_read() {
+        let line = serde_json::json!({
+            "type": "command",
+            "id": "c1",
+            "protocol": current_protocol_info(),
+            "command": {"type": "kernel_restart_status", "activeSessionId": "session"},
+        })
+        .to_string();
+        let parsed = parse_daemon_command_line(&line).unwrap();
+        assert_eq!(command_type_name(&parsed.command), "kernel_restart_status");
+        assert_eq!(command_active_session_id(&parsed.command), Some("session"));
+        assert!(pa_types::daemon::is_session_plane_daemon_command(
+            "kernel_restart_status"
+        ));
+        assert!(!pa_types::daemon::is_daemon_mutating_command(
+            "kernel_restart_status"
+        ));
+        assert!(KNOWN_COMMAND_TYPES.contains(&"kernel_restart_status"));
+    }
+
+    #[test]
     fn factory_activity_commands_are_session_scoped() {
         for (command, action, run_id, spec_id, timeout_ms) in [
             (
@@ -1163,6 +1309,77 @@ mod tests {
             }
         }
         assert!(default_server_capabilities().contains(&"factory_activity".to_string()));
+    }
+
+    #[test]
+    fn provider_usage_is_connection_scoped_read_only_and_capability_gated() {
+        let line = serde_json::json!({
+            "type": "command",
+            "id": "c1",
+            "protocol": current_protocol_info(),
+            "command": {
+                "type": "get_provider_usage",
+                "provider": "opencode-go",
+                "refresh": true,
+                "activeSessionId": "session-override",
+            },
+        })
+        .to_string();
+        let parsed = parse_daemon_command_line(&line).unwrap();
+        assert_eq!(command_active_session_id(&parsed.command), None);
+        assert_eq!(command_type_name(&parsed.command), "get_provider_usage");
+        assert!(KNOWN_COMMAND_TYPES.contains(&"get_provider_usage"));
+        assert!(!pa_types::daemon::is_session_plane_daemon_command(
+            "get_provider_usage"
+        ));
+        assert!(!pa_types::daemon::is_daemon_mutating_command(
+            "get_provider_usage"
+        ));
+        assert!(default_server_capabilities().contains(&"provider_usage".to_string()));
+    }
+
+    #[test]
+    fn provider_signin_commands_are_control_plane_and_status_is_read_only() {
+        let commands = [
+            (
+                serde_json::json!({"type":"start_provider_signin","provider":"openai"}),
+                "start_provider_signin",
+            ),
+            (
+                serde_json::json!({"type":"get_provider_signin_status","attemptId":"a1"}),
+                "get_provider_signin_status",
+            ),
+            (
+                serde_json::json!({"type":"submit_provider_signin_code","attemptId":"a1","code":"pasted"}),
+                "submit_provider_signin_code",
+            ),
+            (
+                serde_json::json!({"type":"cancel_provider_signin","attemptId":"a1"}),
+                "cancel_provider_signin",
+            ),
+        ];
+        for (command, kind) in commands {
+            let line = serde_json::json!({
+                "type": "command",
+                "id": "c1",
+                "protocol": current_protocol_info(),
+                "command": command,
+            })
+            .to_string();
+            let parsed = parse_daemon_command_line(&line).unwrap();
+            assert_eq!(command_active_session_id(&parsed.command), None);
+            assert!(!pa_types::daemon::is_session_plane_daemon_command(kind));
+        }
+        assert!(!pa_types::daemon::is_daemon_mutating_command(
+            "get_provider_signin_status"
+        ));
+        for kind in [
+            "start_provider_signin",
+            "submit_provider_signin_code",
+            "cancel_provider_signin",
+        ] {
+            assert!(pa_types::daemon::is_daemon_mutating_command(kind));
+        }
     }
 
     #[test]

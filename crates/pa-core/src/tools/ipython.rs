@@ -10,7 +10,10 @@ use std::sync::Arc;
 
 use serde_json::json;
 
+use crate::kernel::provisioner::{KernelRestartMode, KernelRestartNote};
 use crate::settings::types::DEFAULT_PYTHON_CELL_TIMEOUT_MS;
+
+use crate::tools::busy_wait::{self, SpinAction};
 
 mod diff;
 use crate::tools::tool_definition::{
@@ -39,6 +42,7 @@ pub struct KernelErrorInfo {
 pub struct KernelAttachment {
     pub mime_type: String,
     pub data: String,
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -126,18 +130,19 @@ pub fn sent_agent_message_json(
     value
 }
 
-pub type StreamFn<'a> = Option<&'a (dyn Fn(&str, &'static str) + Send + Sync)>;
+pub type StreamHandler = Arc<dyn Fn(&str, &'static str) + Send + Sync>;
+pub type StreamFn = Option<StreamHandler>;
 
 pub type LateSentAgentMessageHandler =
     std::sync::Arc<dyn Fn(&str, crate::kernel::shared::KernelSentAgentMessage) + Send + Sync>;
 
-pub struct KernelExecuteOptions<'a> {
+pub struct KernelExecuteOptions {
     pub signal: Option<AbortSignal>,
     /// The model's per-call `timeout`, clamped to the allowed range; `None`
     /// keeps the session's default limit.
     pub timeout_ms: Option<u64>,
     /// Streams cell output while the cell runs.
-    pub on_stream: StreamFn<'a>,
+    pub on_stream: StreamFn,
     pub on_late_sent_agent_message: Option<crate::kernel::shared::LateSentAgentMessageCallback>,
 }
 
@@ -146,7 +151,7 @@ type ExecuteCellFuture = Pin<Box<dyn Future<Output = anyhow::Result<ExecuteResul
 /// A running kernel able to execute code cells.
 pub trait KernelExecutor: Send + Sync {
     /// Execute one cell in the persistent kernel.
-    fn execute(&self, code: &str, options: KernelExecuteOptions<'_>) -> ExecuteCellFuture;
+    fn execute(&self, code: &str, options: KernelExecuteOptions) -> ExecuteCellFuture;
 }
 
 /// Startup progress handler (TS: `KernelBootstrapProgressHandler`).
@@ -171,11 +176,29 @@ pub trait IpythonKernelProvisioner: Send + Sync {
     /// Stop the backgrounded cell `cell_id` and resolve once it settled or
     /// its kernel was retired for ignoring the interrupt.
     fn stop_cell(&self, cell_id: &str) -> Pin<Box<dyn Future<Output = CellStop> + Send>>;
-    /// Whether the kernel this provisioner serves restarted because a
-    /// forced stop retired its predecessor (a cell that ignored its stop
-    /// interrupt); reading takes the note, so exactly one foreground
-    /// result reports the restart.
-    fn take_kernel_restart_note(&self) -> bool {
+    /// The restart the kernel this provisioner serves went through — an
+    /// explicit restart that tore a running kernel down, or a forced stop
+    /// that retired its predecessor. Reading takes the note, so exactly one
+    /// foreground result reports the restart.
+    fn take_kernel_restart_note(&self) -> Option<KernelRestartNote> {
+        None
+    }
+
+    /// The session's own cell time limit in milliseconds, when it arms one
+    /// (`pythonCellTimeoutMs`; `None`: no session budget applies). The tool
+    /// raises a cell's `timeout` ceiling to it, so a per-call request can reach
+    /// the budget the user authorized but never exceed it. Implementations
+    /// return the limit they arm their cells with; the default reports no
+    /// budget, keeping the tool's built-in ceiling.
+    ///
+    /// This is the ceiling only: whether the kernel arms anything at all is the
+    /// provisioner's own decision, so a session that disarms its limit (`0`) may
+    /// still drop a per-call `timeout` while this reports `None`.
+    fn cell_timeout_budget_ms(&self) -> Option<u64> {
+        None
+    }
+
+    fn has_background_work(&self) -> bool {
         false
     }
 }
@@ -191,22 +214,47 @@ pub enum CellStop {
     KernelRetired,
 }
 
-pub fn kernel_restart_notice() -> &'static str {
-    "<ipython_kernel_reset>\nThe Python kernel was restarted after a previous interrupted cell kept running. Variables, imports, async tasks, and open resources from before the restart are no longer available; recreate them before using them.\n</ipython_kernel_reset>"
+/// The model-facing restart note: name the mode and the snapshot truth, then
+/// what the kernel loss means for the namespace.
+pub fn kernel_restart_notice(note: KernelRestartNote) -> String {
+    let outcome = match note.mode {
+        KernelRestartMode::Restore if note.snapshot_available => {
+            "The Python kernel was restarted; the last saved namespace was available for this boot."
+        }
+        KernelRestartMode::Restore => {
+            "The Python kernel was restarted and started empty; no saved namespace was available."
+        }
+        KernelRestartMode::Reset if note.had_snapshot && note.discard_failed => {
+            "The Python kernel was reset and started empty; the saved namespace could not be deleted and is blocked from reviving."
+        }
+        KernelRestartMode::Reset if note.had_snapshot => {
+            "The Python kernel was reset and started empty; the saved namespace was discarded."
+        }
+        KernelRestartMode::Reset => {
+            "The Python kernel was reset and started empty; no saved namespace existed to discard."
+        }
+    };
+    let lost = match note.mode {
+        KernelRestartMode::Reset => {
+            "Variables, imports, async tasks, and open resources from before the restart are gone."
+        }
+        KernelRestartMode::Restore => {
+            "Variables, imports, async tasks, and open resources from before the restart may be gone; recreate them before using them."
+        }
+    };
+    format!("<ipython_kernel_reset>\n{outcome} {lost}\n</ipython_kernel_reset>")
 }
 
 // Tool definition
 
-/// The image-mime attachments of one settled cell, in order: the
-/// background completion notice turns them into content blocks (the
-/// foreground tool result does the same for its image blocks).
+/// Turn supported kernel media attachments into content blocks (images then
+/// videos), shared by both the foreground tool result and the background
+/// completion notice so the two lanes stay in lockstep.
 #[must_use]
-pub fn image_attachments(result: &ExecuteResult) -> Vec<&KernelAttachment> {
-    result
-        .attachments
-        .iter()
-        .filter(|a| IMAGE_MIME_TYPES.contains(&a.mime_type.as_str()))
-        .collect()
+pub fn media_blocks_from_attachments(attachments: &[KernelAttachment]) -> Vec<ToolContentBlock> {
+    let mut blocks = image_blocks_from_attachments(attachments);
+    blocks.extend(video_blocks_from_attachments(attachments));
+    blocks
 }
 
 /// Turn kernel image attachments into image blocks; non-images are dropped.
@@ -323,6 +371,24 @@ pub fn settled_cell_details(details: &mut serde_json::Value, result: &ExecuteRes
             })
             .collect::<Vec<_>>());
     }
+    if !result.attachments.is_empty() {
+        details["attachments"] = json!(result
+            .attachments
+            .iter()
+            .map(|attachment| {
+                let mut row = serde_json::Map::new();
+                row.insert("mimeType".to_string(), json!(attachment.mime_type));
+                if let Some(path) = &attachment.path {
+                    row.insert("path".to_string(), json!(path));
+                }
+                row.insert(
+                    "bytes".to_string(),
+                    json!(base64_byte_length(&attachment.data)),
+                );
+                serde_json::Value::Object(row)
+            })
+            .collect::<Vec<_>>());
+    }
     if !result.sent_agent_messages.is_empty() {
         details["sentAgentMessages"] = json!(result
             .sent_agent_messages
@@ -330,6 +396,52 @@ pub fn settled_cell_details(details: &mut serde_json::Value, result: &ExecuteRes
             .map(sent_agent_message_json)
             .collect::<Vec<_>>());
     }
+}
+
+/// Decoded byte length of a base64 payload, without materializing it.
+fn base64_byte_length(data: &str) -> u64 {
+    let padding = if data.ends_with("==") {
+        2
+    } else {
+        u64::from(data.ends_with('='))
+    };
+    (data.len() as u64 * 3 / 4).saturating_sub(padding)
+}
+
+/// Append `chunk` to `buffer` while keeping at most the trailing `max_chars`
+/// Unicode scalar values so live tool-update snapshots stay bounded.
+fn append_stream_tail(buffer: &mut String, chunk: &str, max_chars: usize) {
+    if max_chars == 0 {
+        buffer.clear();
+        return;
+    }
+    buffer.push_str(chunk);
+    let total_chars = buffer.chars().count();
+    if total_chars > max_chars {
+        let drop_chars = total_chars - max_chars;
+        if let Some((byte_idx, _)) = buffer.char_indices().nth(drop_chars) {
+            buffer.drain(..byte_idx);
+        }
+    }
+}
+
+/// Build an `on_stream` callback that accumulates output chunks into a
+/// tail-capped buffer and emits each cumulative snapshot via `on_update`.
+fn cumulative_stream_handler(on_update: OnUpdate, max_chars: usize) -> StreamHandler {
+    let accumulated = std::sync::Mutex::new(String::new());
+    Arc::new(move |chunk: &str, _stream: &'static str| {
+        let snapshot = {
+            let mut buffer = accumulated
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            append_stream_tail(&mut buffer, chunk, max_chars);
+            buffer.clone()
+        };
+        on_update(ToolUpdate {
+            content: vec![ToolContentBlock::text(snapshot)],
+            details: Some(json!({ "status": "ok" })),
+        });
+    })
 }
 
 /// The model-facing note for a call that returned early while its cell keeps
@@ -375,14 +487,14 @@ async fn execute_cell(
     provisioner: &dyn IpythonKernelProvisioner,
     report_startup_progress: BootstrapProgressHandler,
     code: &str,
-    execute: KernelExecuteOptions<'_>,
-) -> anyhow::Result<(ExecuteResult, bool)> {
+    execute: KernelExecuteOptions,
+) -> anyhow::Result<(ExecuteResult, Option<KernelRestartNote>)> {
     let manager = provisioner
         .ensure(Some(report_startup_progress), execute.signal.clone())
         .await?;
     let result = manager.execute(code, execute).await?;
-    // A forced-stop retirement (an ignored cancel interrupt) revived a fresh
-    // kernel under this call: the note rides this foreground result, once.
+    // An explicit restart (or a forced-stop retirement) revived a fresh kernel
+    // under this call: the note rides this foreground result, once.
     Ok((result, provisioner.take_kernel_restart_note()))
 }
 
@@ -390,9 +502,10 @@ pub struct IpythonToolOptions {
     /// Shared provisioner owning the kernel lifecycle.
     pub provisioner: Arc<dyn IpythonKernelProvisioner>,
     pub on_late_sent_agent_message: Option<LateSentAgentMessageHandler>,
+    pub spin_detector: Option<busy_wait::BusyWaitSpinDetectorHandle>,
 }
 
-pub fn ipython_tool_schema() -> serde_json::Value {
+pub fn ipython_tool_schema(timeout_ceiling_s: u64) -> serde_json::Value {
     json!({
         "type": "object",
         "required": ["code"],
@@ -404,7 +517,7 @@ pub fn ipython_tool_schema() -> serde_json::Value {
             "timeout": {
                 "type": "integer",
                 "description": format!(
-                    "Seconds this call waits before auto-backgrounding a still-running cell (default {} unless the user configured otherwise, max {PYTHON_REPL_TIMEOUT_MAX_S}). The cell keeps running and its completion notice arrives in the inbox, or as a full session row when it carries rich output.",
+                    "Seconds this call waits before auto-backgrounding a still-running cell (default {} unless the user configured otherwise, max {timeout_ceiling_s}). The cell keeps running and its completion notice arrives in the inbox, or as a full session row when it carries rich output.",
                     DEFAULT_PYTHON_CELL_TIMEOUT_MS / 1000
                 )
             },
@@ -416,18 +529,36 @@ pub fn ipython_tool_schema() -> serde_json::Value {
     })
 }
 
-/// The largest per-call `timeout` the model may pass, in seconds.
+/// The largest per-call `timeout` the model may pass when the session arms no
+/// larger limit, in seconds.
 pub const PYTHON_REPL_TIMEOUT_MAX_S: u64 = 180;
 
-/// The model's `timeout` argument as a cell limit in milliseconds, clamped to
-/// 1..=[`PYTHON_REPL_TIMEOUT_MAX_S`] seconds.
-fn timeout_arg_ms(params: &serde_json::Value) -> Option<u64> {
-    let seconds = params.get("timeout")?.as_f64()?;
-    Some((seconds as u64).clamp(1, PYTHON_REPL_TIMEOUT_MAX_S) * 1000)
+/// The ceiling a cell's `timeout` is clamped to, in milliseconds: the session's
+/// own cell limit (`pythonCellTimeoutMs`) when it is larger than the built-in
+/// one. The model can reach the budget the user authorized and never exceed it.
+fn timeout_ceiling_ms(session_budget_ms: Option<u64>) -> u64 {
+    let builtin_ceiling_ms = PYTHON_REPL_TIMEOUT_MAX_S * 1000;
+    session_budget_ms
+        .filter(|budget_ms| *budget_ms > 0)
+        .map_or(builtin_ceiling_ms, |budget_ms| {
+            budget_ms.max(builtin_ceiling_ms)
+        })
 }
 
+/// The model's `timeout` argument as a cell limit in milliseconds, clamped to
+/// 1 s..=[`timeout_ceiling_ms`].
+fn timeout_arg_ms(params: &serde_json::Value, session_budget_ms: Option<u64>) -> Option<u64> {
+    let seconds = params.get("timeout")?.as_f64()?;
+    Some(
+        (seconds as u64)
+            .saturating_mul(1000)
+            .clamp(1000, timeout_ceiling_ms(session_budget_ms)),
+    )
+}
+
+#[must_use]
 pub fn ipython_tool_description() -> &'static str {
-    "Execute Python code in a persistent Python REPL. Top-level `await` is supported. Variables, imports, and loaded data persist across calls, and are revived on a best-effort basis when a session is resumed (objects that cannot be serialized are dropped and reported). Run shell commands with `bash('cmd')` / `await bash('cmd')`. Project imports, tests, scripts, CLIs, and dependency checks should run through the target project's own environment."
+    "Execute Python code in a persistent Python REPL. Top-level `await` is supported. Variables, imports, and loaded data persist across calls, and are revived on a best-effort basis when a session is resumed (objects that cannot be serialized are dropped and reported). Long-running cells, awaiting a handle, and waits (`await asyncio.sleep(...)` or `time.sleep(...)`) keep the turn open; prefer `await asyncio.sleep(...)` over blocking `time.sleep(...)` and prefer awaiting handles or completion notices for background work. Run shell commands with `bash('cmd')` / `await bash('cmd')`. Project imports, tests, scripts, CLIs, and dependency checks should run through the target project's own environment."
 }
 
 #[tracing::instrument(
@@ -456,15 +587,12 @@ pub async fn execute_ipython(
         })
     };
 
-    // Stream cell output chunks as in-flight updates (TS onStream).
-    let stream_update = |chunk: &str, _stream: &'static str| {
-        if let Some(on_update) = &on_update {
-            on_update(ToolUpdate {
-                content: vec![ToolContentBlock::text(chunk.to_string())],
-                details: Some(json!({ "status": "ok" })),
-            });
-        }
-    };
+    // Stream cumulative cell output snapshots as in-flight updates so
+    // replacing consumers (ACP tool_call_update and TUI tool cards) show the
+    // full output so far rather than only the latest chunk.
+    let stream_update: StreamFn = on_update.clone().map(|on_update| {
+        cumulative_stream_handler(on_update, crate::kernel::shared::DEFAULT_MAX_OUTPUT_CHARS)
+    });
 
     let result = execute_cell(
         options.provisioner.as_ref(),
@@ -473,7 +601,7 @@ pub async fn execute_ipython(
         KernelExecuteOptions {
             signal,
             timeout_ms,
-            on_stream: Some(&stream_update),
+            on_stream: stream_update,
             on_late_sent_agent_message,
         },
     )
@@ -481,28 +609,37 @@ pub async fn execute_ipython(
 
     // The full context chain, not just the outermost layer: a bare top-level
     // message hides the actual cause of kernel failures.
-    let (r, kernel_restarted) = result.map_err(|err| anyhow::anyhow!("{err:#}"))?;
+    let (r, kernel_restart) = result.map_err(|err| anyhow::anyhow!("{err:#}"))?;
+    let kernel_restarted = kernel_restart.is_some();
 
     let mut text = format_execute_text(&r, r.background_output.as_deref());
-    if kernel_restarted {
+    if let Some(note) = kernel_restart {
+        let notice = kernel_restart_notice(note);
         text = if text.is_empty() {
-            kernel_restart_notice().to_string()
+            notice
         } else {
-            format!("{}\n\n{}", kernel_restart_notice(), text)
+            format!("{notice}\n\n{text}")
         };
     }
     // The sanctioned turn-end confirmation: short, and it lands in the
     // transcript for replay of the ended turn.
+    let spin_action = observe_spin(options, code);
     if r.ended_turn {
         let separator = if text.is_empty() { "" } else { "\n" };
         let _ = write!(text, "{separator}turn ended");
     }
+    let spin_note = match spin_action {
+        SpinAction::None => "",
+        SpinAction::Warn => busy_wait::SPIN_WARNING_MESSAGE,
+        SpinAction::EndTurn => busy_wait::SPIN_END_TURN_MESSAGE,
+    };
+    if !spin_note.is_empty() {
+        let separator = if text.is_empty() { "" } else { "\n" };
+        let _ = write!(text, "{separator}{spin_note}");
+    }
 
-    let image_blocks = image_blocks_from_attachments(&r.attachments);
-    let video_blocks = video_blocks_from_attachments(&r.attachments);
     let mut content = vec![ToolContentBlock::text(text)];
-    content.extend(image_blocks);
-    content.extend(video_blocks);
+    content.extend(media_blocks_from_attachments(&r.attachments));
 
     let status = match r.status {
         ExecuteStatus::Ok => "ok",
@@ -513,6 +650,14 @@ pub async fn execute_ipython(
         "status": status,
         "kernelRestarted": kernel_restarted,
     });
+    if let Some(note) = kernel_restart {
+        details["kernelRestart"] = json!({
+            "mode": note.mode.as_str(),
+            // A note exists only when a running kernel was torn down.
+            "hadKernel": true,
+            "hadSnapshot": note.had_snapshot,
+        });
+    }
     if let Some(duration) = r.duration_ms {
         details["durationMs"] = json!(duration);
     }
@@ -539,14 +684,29 @@ pub async fn execute_ipython(
         content,
         details: Some(details),
         is_error: r.status == ExecuteStatus::Error || r.status == ExecuteStatus::Aborted,
-        terminate: r.ended_turn.then_some(true),
+        terminate: (r.ended_turn || spin_action == SpinAction::EndTurn).then_some(true),
     })
+}
+
+fn observe_spin(options: &IpythonToolOptions, code: &str) -> busy_wait::SpinAction {
+    let Some(detector) = options.spin_detector.as_ref() else {
+        return SpinAction::None;
+    };
+    let has_bg_work = options.provisioner.has_background_work();
+    let mut detector = detector
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    detector.observe(code, has_bg_work)
 }
 
 /// The `python_repl` tool definition: exact name, schema, and description.
 #[must_use]
 pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -> ToolDefinition {
     let options = Arc::new(options);
+    // The ceiling is fixed for the session's life (the kernel provisioner
+    // carries the session's own cell limit), so the schema advertises the same
+    // bound the executor clamps to.
+    let timeout_ceiling_s = timeout_ceiling_ms(options.provisioner.cell_timeout_budget_ms()) / 1000;
     let execute: crate::tools::tool_definition::ExecuteFn = {
         let options = options;
         Arc::new(move |tool_call_id, params, signal, on_update| {
@@ -564,7 +724,14 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("python_repl tool requires a code string"))?
                     .to_string();
-                let stop_note = match params.get("stop_cell").and_then(serde_json::Value::as_str) {
+                let stop_cell_id = match params.get("stop_cell") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(cell_id)) => {
+                        (!cell_id.trim().is_empty()).then_some(cell_id.as_str())
+                    }
+                    Some(_) => anyhow::bail!("python_repl stop_cell must be a string"),
+                };
+                let stop_note = match stop_cell_id {
                     None => None,
                     Some(cell_id) => Some(match options.provisioner.stop_cell(cell_id).await {
                         CellStop::NotRunning => anyhow::bail!(
@@ -579,7 +746,7 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
                 let result = execute_ipython(
                     &options,
                     &code,
-                    timeout_arg_ms(&params),
+                    timeout_arg_ms(&params, options.provisioner.cell_timeout_budget_ms()),
                     signal,
                     on_update,
                     on_late_sent_agent_message,
@@ -609,7 +776,7 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
                 .to_string(),
         // The kernel is single-threaded; calls must not run in parallel.
         execution_mode: Some(ExecutionMode::Sequential),
-        parameters: ipython_tool_schema(),
+        parameters: ipython_tool_schema(timeout_ceiling_s),
         prepare_arguments: None,
         execute,
     }
@@ -619,13 +786,62 @@ pub fn create_ipython_tool_definition(_cwd: &str, options: IpythonToolOptions) -
 mod tests {
     use super::*;
 
+    fn restart_note(
+        mode: KernelRestartMode,
+        had_snapshot: bool,
+        snapshot_available: bool,
+        discard_failed: bool,
+    ) -> KernelRestartNote {
+        KernelRestartNote {
+            mode,
+            had_snapshot,
+            snapshot_available,
+            discard_failed,
+        }
+    }
+
+    #[test]
+    fn restart_notice_names_the_mode_and_snapshot_truth() {
+        let reset_with_snapshot =
+            kernel_restart_notice(restart_note(KernelRestartMode::Reset, true, false, false));
+        assert!(reset_with_snapshot.contains("the saved namespace was discarded"));
+        assert!(reset_with_snapshot.contains("from before the restart are gone"));
+
+        let reset_without_snapshot =
+            kernel_restart_notice(restart_note(KernelRestartMode::Reset, false, false, false));
+        assert!(reset_without_snapshot.contains("no saved namespace existed to discard"));
+        assert!(!reset_without_snapshot.contains("was discarded"));
+
+        let restore =
+            kernel_restart_notice(restart_note(KernelRestartMode::Restore, false, true, false));
+        assert!(restore.contains("the last saved namespace was available for this boot"));
+        assert!(!restore.contains("started empty"));
+
+        let restore_empty = kernel_restart_notice(restart_note(
+            KernelRestartMode::Restore,
+            false,
+            false,
+            false,
+        ));
+        assert!(restore_empty.contains("started empty"));
+        assert!(restore_empty.contains("no saved namespace was available"));
+    }
+
+    #[test]
+    fn a_failed_discard_is_not_reported_as_discarded() {
+        let notice =
+            kernel_restart_notice(restart_note(KernelRestartMode::Reset, true, false, true));
+        assert!(notice.contains("could not be deleted"));
+        assert!(!notice.contains("was discarded"));
+    }
+
     #[test]
     fn timeout_arg_is_clamped_to_the_allowed_range() {
-        assert_eq!(timeout_arg_ms(&json!({ "code": "" })), None);
-        assert_eq!(timeout_arg_ms(&json!({ "timeout": 5 })), Some(5_000));
-        assert_eq!(timeout_arg_ms(&json!({ "timeout": 0 })), Some(1_000));
+        assert_eq!(timeout_arg_ms(&json!({ "code": "" }), None), None);
+        assert_eq!(timeout_arg_ms(&json!({ "timeout": 5 }), None), Some(5_000));
+        assert_eq!(timeout_arg_ms(&json!({ "timeout": 0 }), None), Some(1_000));
         assert_eq!(
-            timeout_arg_ms(&json!({ "timeout": 3600 })),
+            timeout_arg_ms(&json!({ "timeout": 3600 }), None),
             Some(PYTHON_REPL_TIMEOUT_MAX_S * 1000)
         );
     }
@@ -635,6 +851,7 @@ mod tests {
         let attachment = |mime_type: &str| KernelAttachment {
             mime_type: mime_type.to_string(),
             data: "QQ==".to_string(),
+            path: None,
         };
         assert_eq!(
             video_blocks_from_attachments(&[
@@ -653,6 +870,35 @@ mod tests {
                     mime_type: "video/webm".to_string(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn timeout_arg_ceiling_follows_a_larger_session_budget() {
+        // A session budget below the built-in ceiling never lowers the model's
+        // own range: 180 s stays requestable.
+        assert_eq!(
+            timeout_arg_ms(&json!({ "timeout": 3600 }), Some(60_000)),
+            Some(PYTHON_REPL_TIMEOUT_MAX_S * 1000)
+        );
+        // A larger authorized budget is what the model may reach, and no more.
+        assert_eq!(
+            timeout_arg_ms(&json!({ "timeout": 700 }), Some(700_000)),
+            Some(700_000)
+        );
+        assert_eq!(
+            timeout_arg_ms(&json!({ "timeout": 900 }), Some(700_000)),
+            Some(700_000)
+        );
+        // `0` is the explicit disable, not a ceiling.
+        assert_eq!(
+            timeout_arg_ms(&json!({ "timeout": 3600 }), Some(0)),
+            Some(PYTHON_REPL_TIMEOUT_MAX_S * 1000)
+        );
+        // A sub-second request stays at the 1 s floor.
+        assert_eq!(
+            timeout_arg_ms(&json!({ "timeout": 0 }), Some(700_000)),
+            Some(1_000)
         );
     }
 
@@ -713,6 +959,268 @@ mod tests {
                 "deliveryStatus": "queued",
                 "target": { "activeSessionId": "a1", "sessionId": "s1" },
             })
+        );
+    }
+
+    #[test]
+    fn settled_cell_details_records_image_and_video_attachments() {
+        let mut details = json!({ "status": "ok" });
+        let result = ExecuteResult {
+            attachments: vec![
+                KernelAttachment {
+                    mime_type: "image/png".to_string(),
+                    data: "AAAA".to_string(),
+                    path: Some("/tmp/plot.png".to_string()),
+                },
+                KernelAttachment {
+                    mime_type: "video/mp4".to_string(),
+                    data: "BBBBBBBB".to_string(),
+                    path: None,
+                },
+            ],
+            ..ExecuteResult::default()
+        };
+        settled_cell_details(&mut details, &result);
+        assert_eq!(
+            details["attachments"],
+            json!([
+                { "mimeType": "image/png", "path": "/tmp/plot.png", "bytes": 3 },
+                { "mimeType": "video/mp4", "bytes": 6 },
+            ])
+        );
+    }
+
+    #[test]
+    fn cumulative_stream_handler_accumulates_and_tail_caps_utf8_snapshots() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let on_update: OnUpdate = Arc::new({
+            let seen = Arc::clone(&seen);
+            move |update: ToolUpdate| {
+                let text = update
+                    .content
+                    .into_iter()
+                    .find_map(|block| match block {
+                        ToolContentBlock::Text { text } => Some(text),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                seen.lock().unwrap().push(text);
+            }
+        });
+
+        let handler = cumulative_stream_handler(on_update, 8);
+        handler("ab", "stdout");
+        handler("cdé", "stdout");
+        handler("12345", "stderr");
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                "ab".to_string(),
+                "abcdé".to_string(),
+                "cdé12345".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_cell_empty_whitespace_or_null_is_ignored_while_non_empty_unknown_and_non_string_fail(
+    ) {
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingKernel {
+            events: Arc<Mutex<Vec<String>>>,
+        }
+        impl KernelExecutor for RecordingKernel {
+            fn execute(&self, code: &str, _options: KernelExecuteOptions) -> ExecuteCellFuture {
+                self.events.lock().unwrap().push(format!("execute:{code}"));
+                Box::pin(async {
+                    Ok(ExecuteResult {
+                        stdout: "ok".to_string(),
+                        ..Default::default()
+                    })
+                })
+            }
+        }
+        struct IdleRecordingProvisioner {
+            events: Arc<Mutex<Vec<String>>>,
+        }
+        impl IpythonKernelProvisioner for IdleRecordingProvisioner {
+            fn ensure(
+                &self,
+                _on_progress: Option<BootstrapProgressHandler>,
+                _signal: Option<crate::tools::tool_definition::AbortSignal>,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<Box<dyn KernelExecutor>>> + Send>>
+            {
+                let kernel: Box<dyn KernelExecutor> = Box::new(RecordingKernel {
+                    events: Arc::clone(&self.events),
+                });
+                Box::pin(async move { Ok(kernel) })
+            }
+            fn kill(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                Box::pin(async {})
+            }
+            fn stop_cell(&self, cell_id: &str) -> Pin<Box<dyn Future<Output = CellStop> + Send>> {
+                self.events.lock().unwrap().push(format!("stop:{cell_id}"));
+                Box::pin(async { CellStop::NotRunning })
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let options = IpythonToolOptions {
+            provisioner: Arc::new(IdleRecordingProvisioner {
+                events: Arc::clone(&events),
+            }),
+            on_late_sent_agent_message: None,
+            spin_detector: None,
+        };
+        let definition = create_ipython_tool_definition("", options);
+
+        for (label, value) in [
+            ("empty", json!("")),
+            ("whitespace", json!("   \t ")),
+            ("null", serde_json::Value::Null),
+        ] {
+            let result = (definition.execute)(
+                label,
+                json!({ "code": format!("print('{label}')"), "stop_cell": value }),
+                None,
+                None,
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{label} stop_cell should be ignored: {err}"));
+            assert_eq!(
+                result.details.as_ref().expect("details")["status"],
+                json!("ok"),
+                "{label}"
+            );
+        }
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "execute:print('empty')".to_string(),
+                "execute:print('whitespace')".to_string(),
+                "execute:print('null')".to_string(),
+            ]
+        );
+
+        let err = (definition.execute)(
+            "bad-id",
+            json!({ "code": "1 + 1", "stop_cell": "bad-id" }),
+            None,
+            None,
+        )
+        .await
+        .expect_err("unknown non-empty stop_cell must still fail");
+        assert_eq!(
+            err.to_string(),
+            "No running backgrounded cell 'bad-id', so this cell did not run."
+        );
+
+        let non_str = (definition.execute)(
+            "non-str",
+            json!({ "code": "1 + 1", "stop_cell": 42 }),
+            None,
+            None,
+        )
+        .await
+        .expect_err("non-string stop_cell must fail");
+        assert_eq!(
+            non_str.to_string(),
+            "python_repl stop_cell must be a string"
+        );
+    }
+
+    #[tokio::test]
+    async fn ipython_busy_wait_streak_warns_at_four_and_ends_the_turn_at_six() {
+        use crate::tools::busy_wait::{
+            BusyWaitSpinDetector, SpinAction, SPIN_END_TURN_MESSAGE, SPIN_WARNING_MESSAGE,
+        };
+        use std::sync::{Arc, Mutex};
+
+        struct EchoKernel;
+        impl KernelExecutor for EchoKernel {
+            fn execute(&self, code: &str, _options: KernelExecuteOptions) -> ExecuteCellFuture {
+                let code = code.to_string();
+                Box::pin(async move {
+                    Ok(ExecuteResult {
+                        stdout: code,
+                        ..Default::default()
+                    })
+                })
+            }
+        }
+        struct BusyProvisioner;
+        impl IpythonKernelProvisioner for BusyProvisioner {
+            fn ensure(
+                &self,
+                _on_progress: Option<BootstrapProgressHandler>,
+                _signal: Option<crate::tools::tool_definition::AbortSignal>,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<Box<dyn KernelExecutor>>> + Send>>
+            {
+                let kernel: Box<dyn KernelExecutor> = Box::new(EchoKernel);
+                Box::pin(async move { Ok(kernel) })
+            }
+            fn kill(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                Box::pin(async {})
+            }
+            fn stop_cell(&self, _cell_id: &str) -> Pin<Box<dyn Future<Output = CellStop> + Send>> {
+                Box::pin(async { CellStop::NotRunning })
+            }
+            fn has_background_work(&self) -> bool {
+                true
+            }
+        }
+
+        let detector = Arc::new(Mutex::new(BusyWaitSpinDetector::new()));
+        let provisioner: Arc<BusyProvisioner> = Arc::new(BusyProvisioner);
+        let options = IpythonToolOptions {
+            provisioner: Arc::clone(&provisioner) as Arc<dyn IpythonKernelProvisioner>,
+            on_late_sent_agent_message: None,
+            spin_detector: Some(Arc::clone(&detector)),
+        };
+        let definition = create_ipython_tool_definition("", options);
+
+        let run_cell = |code: &'static str| {
+            let definition = definition.clone();
+            async move {
+                (definition.execute)("call", json!({ "code": code }), None, None)
+                    .await
+                    .expect("the tool call settles")
+            }
+        };
+
+        for expects_warning in [false, false, false, true, false] {
+            let result = run_cell("print('idle-a')").await;
+            let text = result
+                .content
+                .first()
+                .and_then(ToolContentBlock::as_text)
+                .expect("the result carries text");
+            assert_eq!(result.terminate, None);
+            if expects_warning {
+                assert!(text.contains(SPIN_WARNING_MESSAGE), "text: {text:?}");
+            } else {
+                assert!(!text.contains("harness warning>"), "text: {text:?}");
+            }
+        }
+
+        let result = run_cell("print('idle-b')").await;
+        let text = result
+            .content
+            .first()
+            .and_then(ToolContentBlock::as_text)
+            .expect("the result carries text");
+        assert!(text.contains(SPIN_END_TURN_MESSAGE), "text: {text:?}");
+        assert_eq!(result.terminate, Some(true));
+        assert!(provisioner.has_background_work());
+        assert_eq!(detector.lock().unwrap().streak(), 0);
+        assert_eq!(
+            detector
+                .lock()
+                .unwrap()
+                .observe("msgs = await rlm.inbox.read()", true),
+            SpinAction::None
         );
     }
 }

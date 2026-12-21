@@ -46,13 +46,11 @@ async fn list(options: &RunOptions) -> Result<i32, String> {
     Ok(0)
 }
 
-/// Guidance plus the bundled docs paths for providers and models.
+/// Guidance plus the shipped README path.
 fn no_models_available_message() -> String {
-    let docs = pa_core::packages::docs_path();
     format!(
-        "No models available. Use /login to log into a provider via OAuth or API key. See:\n  {}\n  {}",
-        docs.join("providers.md").display(),
-        docs.join("models.md").display()
+        "No models available. Use /login to log into a provider via OAuth or API key. See:\n  {}",
+        pa_core::packages::readme_path().display(),
     )
 }
 

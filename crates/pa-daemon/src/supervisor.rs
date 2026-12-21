@@ -26,6 +26,8 @@ use launch_budget::WORKER_AUTH_FLOOR_MS;
 use signals_shutdown::daemon_closing_shutdown_event;
 mod supervision;
 
+#[cfg(test)]
+mod child_outcome_restart_tests;
 #[cfg(all(test, unix))]
 mod dead_child_delete_tests;
 #[cfg(test)]
@@ -215,6 +217,10 @@ pub struct Supervisor {
     /// The session input-pause leases: pause id -> lease, the bookkeeping
     /// behind `acquire`/`release_session_input_pause`.
     pub(crate) input_pauses: crate::input_pause_lease::SupervisorPauseTable,
+    /// The in-memory provider sign-in attempts owned by this daemon.
+    pub(crate) provider_signin: crate::provider_signin::ProviderSigninManager,
+    /// Connection-scoped quota snapshots, isolated from session workers.
+    pub(crate) provider_usage_cache: crate::opencode_go::ProviderUsageCache,
     /// The passive scheduled-jobs snapshot the catalog READ paths serve: the
     /// session-artifacts tree scans once per generation instead of once per request;
     /// daemon-owned mutations drop it through `invalidate_passive_catalog`.
@@ -291,6 +297,8 @@ impl Supervisor {
             &options.agent_dir,
             Arc::clone(&rlm_ledger),
         ));
+        let provider_signin =
+            crate::provider_signin::ProviderSigninManager::new(options.agent_dir.clone());
         Ok(Supervisor {
             options,
             descriptor_dir,
@@ -323,6 +331,8 @@ impl Supervisor {
             update_budget: UpdateTimeoutBudget::from_env(),
             restore: crate::update_restore::RestoreProgress::new(),
             input_pauses: crate::input_pause_lease::SupervisorPauseTable::default(),
+            provider_signin,
+            provider_usage_cache: crate::opencode_go::ProviderUsageCache::default(),
             passive_catalog: std::sync::Mutex::new(None),
             passive_scan_gate: tokio::sync::Mutex::new(()),
             passive_scan_pending: std::sync::atomic::AtomicBool::new(false),
@@ -331,6 +341,20 @@ impl Supervisor {
             factory_live: std::sync::Mutex::new(factory_overview::FactoryLiveCache::default()),
             factory_records: std::sync::Arc::new(factory_overview::FactoryRecordsCache::default()),
         })
+    }
+
+    /// Route fresh provider-catalog skipped-entry warnings into the supervisor's
+    /// rotating daemon log (`paths::daemon_log_path`).
+    pub(crate) fn wire_catalog_warning_sink(&self) {
+        let catalog_log = paths::RotatingLog::new(paths::daemon_log_path(
+            &self.options.socket_path,
+            &self.options.agent_dir,
+        ));
+        let catalog =
+            pa_core::models::catalog_for(Some(&self.options.agent_dir.join("models.json")));
+        catalog.set_warning_sink(move |message| {
+            catalog_log.append(&format!("[{}] {message}", util::now_iso()));
+        });
     }
 
     /// Bind the client socket, adopt or relaunch persisted workers, serve.
@@ -368,6 +392,9 @@ impl Supervisor {
         }
         // Live model catalog (both fetch layers): the supervisor keeps the disk caches warm
         // for every worker it spawns — startup refresh plus the hourly loop, fire-and-forget.
+        // Detached supervisors discard stderr, so route fresh-fetch skip summaries into the
+        // rotating daemon log before the startup and hourly refreshes fire.
+        self.wire_catalog_warning_sink();
         let _ = pa_core::models::startup_refresh(&self.options.agent_dir);
         pa_core::models::spawn_hourly_refresh(&self.options.agent_dir);
         // The plugins service catalog's keep-warm (the `/mcp` view's remote catalog): same
@@ -414,9 +441,9 @@ impl Supervisor {
         // `restrictDaemonSocketPath`): the exit cleanup below compares
         // against THIS value, never a fresh read, so a successor's file
         // at the same path survives this supervisor's exit.
+        // `bind_transport` already restricted the socket to 0600.
         *self.bound_socket_identity.lock().unwrap() =
             socket::socket_identity(&self.options.socket_path);
-        socket::restrict_socket_path(&self.options.socket_path);
         match crate::compaction_supervision::TerminalCompactionJournal::open(
             &self.descriptor_dir.join("compaction-supervision.jsonl"),
         ) {

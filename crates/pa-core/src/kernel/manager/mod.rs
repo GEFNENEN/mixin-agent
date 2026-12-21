@@ -24,15 +24,16 @@ use crate::kernel::shared::{
     parse_attachment_display, parse_diff_display, parse_sent_agent_message, ExecuteOptions,
     ExecuteResult, ExecuteStatus, HostRequestPayload, KernelAttachment, KernelBashCommands,
     KernelDiffDisplay, KernelError, KernelManagerOptions, KernelSentAgentMessage,
-    KernelShutdownOptions, LateSentAgentMessageCallback, StreamName, AGENT_MESSAGE_DISPLAY_MIME,
-    ATTACHMENT_DISPLAY_MIME, BASH_ACTIVITY_DISPLAY_MIME, BASH_COMMAND_DISPLAY_MIME,
-    DEFAULT_MAX_OUTPUT_CHARS, DEFAULT_SNAPSHOT_DEBOUNCE_MS, DIFF_DISPLAY_MIME,
-    END_TURN_REQUEST_TYPE, FACTIVITY_SETTLE_TIMEOUT_MS, FACTIVITY_WATCH_TIMEOUT_MS_CAP,
-    HOST_REQUEST_SHUTDOWN_TIMEOUT_MS, INBOX_MESSAGE_DISPLAY_MIME, KERNEL_ABORT_GRACE_MS,
-    KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE, KERNEL_BUSY_BACKGROUND_CELL_MESSAGE,
-    KERNEL_BUSY_INTERRUPT_INTERVAL_MS, KERNEL_BUSY_REUSE_WAIT_MS, KERNEL_SHUTDOWN_TIMEOUT_MS,
-    KERNEL_STDERR_LOG_BUDGET_MARKER, MAX_ATTACHMENT_DATA_CHARS, MAX_BACKGROUND_OUTPUT_CHARS,
-    MAX_KERNEL_STDERR_CHARS, MAX_KERNEL_STDERR_LOG_BYTES, MAX_LATE_SENT_AGENT_MESSAGE_HANDLERS,
+    KernelShutdownOptions, LateSentAgentMessageCallback, StreamCallback, StreamName,
+    AGENT_MESSAGE_DISPLAY_MIME, ATTACHMENT_DISPLAY_MIME, BASH_ACTIVITY_DISPLAY_MIME,
+    BASH_COMMAND_DISPLAY_MIME, DEFAULT_MAX_OUTPUT_CHARS, DEFAULT_SNAPSHOT_DEBOUNCE_MS,
+    DIFF_DISPLAY_MIME, END_TURN_REQUEST_TYPE, FACTIVITY_SETTLE_TIMEOUT_MS,
+    FACTIVITY_WATCH_TIMEOUT_MS_CAP, HOST_REQUEST_SHUTDOWN_TIMEOUT_MS, INBOX_MESSAGE_DISPLAY_MIME,
+    KERNEL_ABORT_GRACE_MS, KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE,
+    KERNEL_BUSY_BACKGROUND_CELL_MESSAGE, KERNEL_BUSY_INTERRUPT_INTERVAL_MS,
+    KERNEL_BUSY_REUSE_WAIT_MS, KERNEL_SHUTDOWN_TIMEOUT_MS, KERNEL_STDERR_LOG_BUDGET_MARKER,
+    MAX_ATTACHMENT_DATA_CHARS, MAX_BACKGROUND_OUTPUT_CHARS, MAX_KERNEL_STDERR_CHARS,
+    MAX_KERNEL_STDERR_LOG_BYTES, MAX_LATE_SENT_AGENT_MESSAGE_HANDLERS,
     RESTORE_EXECUTION_TIMEOUT_MS, SNAPSHOT_EXECUTION_TIMEOUT_MS, TRANSCRIPT_READ_DISPLAY_MIME,
 };
 use crate::kernel::state_snapshot::{
@@ -55,6 +56,12 @@ const MAX_PROTOCOL_LINE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_HANDLED_HOST_REQUEST_IDS: usize = 1024;
 
 pub type KernelBootstrapProgressHandler = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelBashActivity {
+    pub pid: i32,
+    pub awaited_snapshot: bool,
+}
 
 #[derive(Default)]
 pub struct KernelStartOptions {
@@ -114,6 +121,10 @@ pub(crate) struct ActiveExecution {
     started: Instant,
     max_chars: usize,
     opts: ExecuteOptions,
+    /// Live stdout/stderr callback for the foreground caller; cleared on detach
+    /// so a backgrounded cell stops forwarding chunks and releases the caller's
+    /// update channel immediately.
+    on_stream: Mutex<Option<StreamCallback>>,
     /// The call detached from this execution (a wake or the wait budget): its
     /// result now goes to the background-completion sink. A detached cell is
     /// never interrupted by a new cell's reuse wait.
@@ -415,7 +426,7 @@ struct Guarded {
     flushing_snapshot_for_dispose: bool,
     protocol_repair: Option<Arc<RepairHandle>>,
     kernel_stderr: String,
-    background_bash_handles: HashMap<String, i32>,
+    background_bash_handles: HashMap<String, KernelBashActivity>,
     handled_host_request_ids: (HashSet<String>, VecDeque<String>),
     /// Late agent-message handlers keyed by request id, insertion-ordered with eviction.
     late_handlers: VecDeque<(String, LateSentAgentMessageCallback)>,
@@ -656,7 +667,8 @@ impl ReplKernelManager {
 
     /// Whether any background `bash()` handle is live: the `> 0` form of
     /// [`Self::background_bash_handle_count`], read by the CLI's inline
-    /// quiescence drive through `SessionEngine::has_background_bash`.
+    /// factory children's `factory_task_busy` through
+    /// `SessionEngine::has_background_bash`.
     #[must_use]
     pub fn has_background_work(&self) -> bool {
         self.background_bash_handle_count() > 0
@@ -719,6 +731,35 @@ impl ReplKernelManager {
     #[must_use]
     pub fn background_bash_handle_count(&self) -> usize {
         lock(&self.inner.guarded).background_bash_handles.len()
+    }
+
+    #[must_use]
+    pub fn pending_awaited_bash_snapshots(&self) -> usize {
+        lock(&self.inner.guarded)
+            .background_bash_handles
+            .values()
+            .filter(|activity| activity.awaited_snapshot)
+            .count()
+    }
+
+    pub async fn kill_awaited_bash_snapshots(&self) -> usize {
+        let activity_ids: Vec<String> = lock(&self.inner.guarded)
+            .background_bash_handles
+            .iter()
+            .filter(|(_, activity)| activity.awaited_snapshot)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut killed = 0;
+        for activity_id in activity_ids {
+            if self
+                .bash_activity("kill", Some(&activity_id), 0)
+                .await
+                .is_ok()
+            {
+                killed += 1;
+            }
+        }
+        killed
     }
 
     /// Process id of the spawned kernel child, when present. Used by tests and

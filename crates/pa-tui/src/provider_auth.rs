@@ -119,13 +119,20 @@ impl std::fmt::Debug for ProviderAuthCommandsHandle {
 
 /// The Prime Inference provider's id (pa-core's `PRIME_INFERENCE_PROVIDER_ID`).
 pub const PRIME_INFERENCE_PROVIDER_ID: &str = "prime-inference";
-/// The Prime Inference default model's id: the model the onboarding flow
-/// applies after the sign-in when the home has no current model.
-pub const PRIME_INFERENCE_DEFAULT_MODEL_ID: &str = "z-ai/glm-5.3";
+/// The Prime Inference default model's id (the model the onboarding flow
+/// applies after the sign-in when the home has no current model) and the
+/// compiled offline fallback's id, carried from `pa_types::ai`.
+pub use pa_types::ai::{
+    PRIME_INFERENCE_COMPILED_FALLBACK_MODEL_ID, PRIME_INFERENCE_DEFAULT_MODEL_ID,
+};
 
 /// The Codex Subscription provider's id (the wire identifier pa-core's
 /// auth exports; carried here because the TUI does not link the session engine).
 pub const OPENAI_CODEX_PROVIDER_ID: &str = "openai-codex";
+
+/// The `Sign in with ChatGPT` (plan token sharing) provider's id; its login
+/// stores the OAuth credential in the `openai` slot.
+pub const OPENAI_PROVIDER_ID: &str = "openai";
 
 /// The other subscription providers' ids (the same wire identifiers, carried the same way).
 pub const ANTHROPIC_PROVIDER_ID: &str = "anthropic";
@@ -134,9 +141,10 @@ pub const XAI_PROVIDER_ID: &str = "xai";
 
 /// The subscription rows whose logins run on the panel; every flow checks the cooperative cancel
 /// flag.
-pub const SUBSCRIPTION_PROVIDER_IDS: [&str; 4] = [
+pub const SUBSCRIPTION_PROVIDER_IDS: [&str; 5] = [
     ANTHROPIC_PROVIDER_ID,
     GITHUB_COPILOT_PROVIDER_ID,
+    OPENAI_PROVIDER_ID,
     OPENAI_CODEX_PROVIDER_ID,
     XAI_PROVIDER_ID,
 ];
@@ -380,6 +388,14 @@ impl ProviderAuthSelector {
                 }
                 AuthSelectorAction::None
             }
+        }
+    }
+
+    pub(crate) fn blocked_kind(&self) -> crate::program_status::BlockedKind {
+        use crate::program_status::BlockedKind;
+        match self.mode {
+            Mode::List => BlockedKind::Question,
+            Mode::Prompt { .. } => BlockedKind::Auth,
         }
     }
 

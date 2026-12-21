@@ -1,8 +1,8 @@
 //! `ReplKernelManager` delegations onto Inner.
 
 use super::{
-    AbortSignal, Admission, Arc, ExecuteOptions, Inner, InternalExecuteResult, ReplKernelManager,
-    Request, RestoreResult, SnapshotResult,
+    AbortSignal, Admission, Arc, Duration, ExecuteOptions, Inner, InternalExecuteResult,
+    ReplKernelManager, Request, RestoreResult, SnapshotResult,
 };
 
 impl ReplKernelManager {
@@ -39,6 +39,20 @@ impl ReplKernelManager {
 
     pub(crate) async fn perform_restore(&self, protocol_repair: bool) -> Option<RestoreResult> {
         self.inner.perform_restore(protocol_repair).await
+    }
+
+    pub(crate) async fn flush_snapshot_for_restart(&self) {
+        self.inner.flush_snapshot_for_restart().await;
+    }
+
+    /// Wait until every attached (foreground) execution running when this was
+    /// called has settled, bounded by `timeout`. The agent-initiated restart
+    /// uses it to let the requesting cell deliver its tool result before the
+    /// teardown; backgrounded cells never block that restart.
+    pub async fn wait_for_foreground_executions_to_settle(&self, timeout: Duration) {
+        self.inner
+            .wait_for_foreground_executions_to_settle(timeout)
+            .await;
     }
 
     pub(crate) async fn wait_for_active_execution_to_clear_for_reuse(

@@ -2,6 +2,7 @@
 //! family round trips, the refine scheduling, and the context usage.
 use super::*;
 use crate::kernel::shared::{HostRequestHandlers, HostRequestPayload};
+use crate::refinement::HarnessScope;
 use crate::session::manager::SessionManager;
 use crate::session_engine::tool_bridge::bridge_tool;
 use crate::tools::tool_definition::ToolDefinition;
@@ -398,7 +399,7 @@ async fn refine_run_and_status_round_trip_inside_a_tool_call() {
         requests.take_refine().await,
         Some(PendingRefine {
             instructions: Some("create a memory about the failing gate".to_string()),
-            global: true,
+            scope: HarnessScope::Global,
         })
     );
     assert!(requests.take_refine().await.is_none());
@@ -457,7 +458,7 @@ async fn disabled_refine_run_reports_refusal_and_does_not_schedule() {
         requests.take_refine().await,
         Some(PendingRefine {
             instructions: Some("remember this".to_string()),
-            global: false
+            scope: HarnessScope::Local
         })
     );
 }
@@ -526,7 +527,7 @@ async fn refine_run_validates_and_merges_into_a_pending_request() {
         requests.take_refine().await,
         Some(PendingRefine {
             instructions: Some("first observation".to_string()),
-            global: true,
+            scope: HarnessScope::Global,
         })
     );
 }

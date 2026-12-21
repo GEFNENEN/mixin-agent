@@ -32,7 +32,7 @@ import threading
 import tarfile
 
 REPO = Path(__file__).resolve().parents[2]
-ARCHIVE_NAME = re.compile(r"prime-agent-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)-(darwin|linux)-(arm64|x64)([^/]*)\.tar\.gz$")
+ARCHIVE_NAME = re.compile(r"mixin-agent-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)-(darwin|linux)-(arm64|x64)([^/]*)\.tar\.gz$")
 
 
 def digest(path: Path) -> str:
@@ -73,7 +73,7 @@ def release_server(root: Path):
 
 def publish_archive(feed: Path, archive: Path) -> Path:
     version, _ = archive_identity(archive)
-    directory = feed / "releases" / f"v{version}"
+    directory = feed / "releases" / "download" / f"v{version}"
     directory.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(archive, directory / archive.name)
     checksums = directory / "SHA256SUMS"

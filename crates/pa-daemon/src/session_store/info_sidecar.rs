@@ -4,10 +4,12 @@
 //! instead of rescanning the whole file. pa-daemon owns the sidecar:
 //! the scan state is this crate's type, and it certifies differently from
 //! pa-core's window snapshot (an exact generation there, a grown-file
-//! resume with a prefix check here). Two writers: the lease holder at
-//! release, and the catalog scan for a file it had to fold. Both persist
-//! only certified states and every load re-validates the generation or
-//! prefix, so a lost race leaves an older valid prefix, never a wrong row.
+//! resume with a prefix check here). Writers: the lease holder at release,
+//! the catalog scan for a file it had to fold, and a catalog-style read
+//! (passive children, usage families) that reaches a file outside the
+//! catalog directory. All persist only certified states, and every load
+//! re-validates the generation or prefix, so a lost race leaves an older
+//! valid prefix, never a wrong row.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -66,6 +68,9 @@ pub(crate) fn persist_info_sidecar(path: &Path) {
     }) else {
         return;
     };
+    if !state.certifies() {
+        return;
+    }
     let temp = path.with_extension(format!("info-cache-{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
         // Buffered: the serialized state is megabytes of small map

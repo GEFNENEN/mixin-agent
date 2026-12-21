@@ -41,6 +41,7 @@ impl Worker {
                     self.engine.as_ref(),
                     &self.user_bash,
                     details.model.clone(),
+                    details.model_context_window,
                 );
                 let connection =
                     ConnectionStateInputs::capture(self.engine.as_ref(), &self.user_bash, details);
@@ -59,6 +60,9 @@ impl Worker {
         // The one summary composer: the roster feed, `get_state`, and list rows
         // all serve it, so the live flags never drift between surfaces.
         let mut summary = session_summary(core, inputs);
+        // The live review runtime owns the authoritative active-attempt flag;
+        // the free composer leaves it false for saved/test summaries.
+        summary.reviewing = self.ledger.is_active();
         // The roster-delta counter at snapshot time: the pull gate orders the
         // summary against its watermark, so a delta still in flight when the pull
         // answered is dropped instead of overwriting the pull's fresher state.
@@ -402,7 +406,7 @@ impl ModelDetails {
             let identity = engine.model_identity();
             let model = engine.model_metadata();
             let (available_thinking_levels, model_context_window) = match scope {
-                ModelDetailScope::Summary => (None, None),
+                ModelDetailScope::Summary => (None, engine.model_context_window()),
                 ModelDetailScope::Connection => (
                     engine.supported_thinking_levels(),
                     engine.model_context_window(),
@@ -430,9 +434,17 @@ pub(crate) struct SummaryInputs {
     pub(crate) model: Option<Value>,
     pub(crate) model_fallback_message: Option<String>,
     pub(crate) bash_running: bool,
+    pub(crate) running_kernel_bash: u32,
     pub(crate) quota_parked: bool,
     pub(crate) subagents_running: bool,
+    pub(crate) background_wake_work: bool,
     pub(crate) progress_note: Option<String>,
+    /// The last turn error and its epoch-ms recording time (operator
+    /// directive 2026-12-06), when a turn settled with an error no later
+    /// clean turn cleared.
+    pub(crate) last_turn_error: Option<(String, i64)>,
+    /// The active model's context window, when known.
+    pub(crate) context_window: Option<u64>,
 }
 
 impl SummaryInputs {
@@ -446,7 +458,12 @@ impl SummaryInputs {
             let core = core.lock().unwrap();
             if engine.model_identity() == details.identity {
                 let identity = details.identity;
-                let inputs = Self::capture(engine, user_bash, details.model);
+                let inputs = Self::capture(
+                    engine,
+                    user_bash,
+                    details.model,
+                    details.model_context_window,
+                );
                 if engine.model_identity() == identity {
                     return (core, inputs);
                 }
@@ -458,6 +475,7 @@ impl SummaryInputs {
         engine: &dyn SessionEngine,
         user_bash: &crate::user_bash::UserBash,
         model: Option<Value>,
+        context_window: Option<u64>,
     ) -> Self {
         Self {
             thinking_level: engine
@@ -466,9 +484,13 @@ impl SummaryInputs {
             model,
             model_fallback_message: engine.model_fallback_message(),
             bash_running: user_bash.is_running(),
+            running_kernel_bash: engine.running_kernel_bash(),
             quota_parked: engine.is_quota_parked(),
             subagents_running: engine.has_running_subagents(),
+            background_wake_work: engine.has_background_wake_work(),
             progress_note: engine.progress_note(),
+            last_turn_error: engine.last_turn_error(),
+            context_window,
         }
     }
 }
@@ -567,8 +589,16 @@ pub(crate) fn session_summary(core: &SessionCore, inputs: SummaryInputs) -> Sess
         lifecycle: active_lifecycle(&core.runtime_kind, scalars.message_count == 0, streaming)
             .to_string(),
         // Running children keep the session working after its own turn
-        // ended: every status surface classifies this activity.
-        activity: if streaming || compacting || inputs.subagents_running {
+        // ended, and so does live wake-producing background work (a
+        // non-persistent background bash job or a detached cell) and a
+        // direct user bash run: every status surface classifies this
+        // activity.
+        activity: if streaming
+            || compacting
+            || inputs.subagents_running
+            || inputs.background_wake_work
+            || inputs.bash_running
+        {
             "working"
         } else {
             "idle"
@@ -587,11 +617,14 @@ pub(crate) fn session_summary(core: &SessionCore, inputs: SummaryInputs) -> Sess
         cwd: core.cwd.clone(),
         thinking_level: Some(inputs.thinking_level),
         is_streaming: streaming,
+        reviewing: false,
         is_compacting: compacting,
         is_quota_parked: Some(inputs.quota_parked),
         is_bash_running: Some(inputs.bash_running),
+        running_kernel_bash: inputs.running_kernel_bash,
         is_running_tools: streaming && !core.running_tool_calls.is_empty(),
         has_running_subagents: inputs.subagents_running,
+        has_background_wake_work: inputs.background_wake_work,
         attached_clients: core.attached_client_ids.len() as u32,
         message_count: store.map_or(0, crate::session_store::SessionFile::message_count) as u32,
         session_actions: session_snapshot(core),
@@ -616,9 +649,30 @@ pub(crate) fn session_summary(core: &SessionCore, inputs: SummaryInputs) -> Sess
         model_fallback_message: inputs.model_fallback_message,
         runtime_kind: Some(core.runtime_kind.clone()),
         decision_child: core.decision_child.then_some(true),
+        subagent_effort: core
+            .subagent_effort
+            .map(|effort| effort.wire_name().to_string()),
         unfinished_action_count: Some(0),
         anthropic_warning_shown: store
             .map(crate::session_store::SessionFile::anthropic_warning_shown),
+        // The recording site caps the string (LAST_ERROR_MAX_CHARS).
+        last_error: inputs
+            .last_turn_error
+            .as_ref()
+            .map(|(error, _)| error.clone()),
+        last_error_at: inputs.last_turn_error.as_ref().map(|(_, at)| *at),
+        // `contextTokens` derives from the same store fold the connection
+        // state's `contextUsage` serves (`store_context_usage`): the last
+        // valid assistant usage plus trailing estimates, so the field
+        // tracks the context after a compaction and into a replaced
+        // session instead of a turn-local counter (`None` when the window
+        // is unknown, or right after a compaction before a usable
+        // post-compaction usage).
+        context_tokens: store.and_then(|store| {
+            crate::session_stats::store_context_usage(store, inputs.context_window)
+                .and_then(|usage| usage.get("tokens").and_then(Value::as_u64))
+        }),
+        context_window: inputs.context_window.filter(|window| *window > 0),
     }
 }
 
@@ -676,7 +730,15 @@ pub(crate) fn session_snapshot(core: &SessionCore) -> SessionActionSnapshot {
             follow_up: inbox_notice(&core.follow_up),
         },
         active: core.active_action.clone(),
+        queued_input_suspended: effective_queued_input_suspended(core).then_some(true),
     }
+}
+
+/// Whether queued-input suspension is actively blocking plain prompts (and
+/// immediately resumable via `followUp` — matches `handle_prompt`'s
+/// `core.queued_input_suspended && !core.busy` gate).
+fn effective_queued_input_suspended(core: &SessionCore) -> bool {
+    core.queued_input_suspended && !core.busy
 }
 
 /// The active action's queue label (TS `compactRlmText(text, 160)`):

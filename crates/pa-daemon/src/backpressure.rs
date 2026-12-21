@@ -30,7 +30,7 @@ const _: () = assert!(CLIENT_OUTBOUND_CAPACITY > WORKER_INFLIGHT_CAPACITY);
 /// Concurrent dispatch tasks one client connection may run: the loop acquires a permit
 /// per inbound command BEFORE spawning its dispatch task, so at this bound it stops
 /// reading the socket — transport-level flow control.
-pub(crate) const CLIENT_DISPATCH_CONCURRENCY: usize = 64;
+pub(crate) const CLIENT_DISPATCH_CONCURRENCY: usize = 512;
 
 /// What a route does when its worker is at the in-flight bound: a request
 /// answers the explicit overload error immediately, a notification awaits
@@ -248,6 +248,7 @@ mod tests {
                 request_id: uuid::Uuid::new_v4().to_string(),
                 command_type: "get_state".to_string(),
                 payload: serde_json::json!({}),
+                committed: None,
             });
         }
         let refused = supervisor

@@ -15,9 +15,24 @@ use pa_types::session::AgentMessage;
 
 #[derive(Debug, Default, Clone)]
 pub struct RefineOptions {
+    /// Explicit target scope. When absent, `global` keeps the historical
+    /// two-layer API: true means global, false means local.
+    pub scope: Option<HarnessScope>,
     pub global: bool,
     pub instructions: Option<String>,
     pub rollback_id: Option<String>,
+}
+
+impl RefineOptions {
+    /// The requested target scope, with the legacy `global` flag as fallback.
+    #[must_use]
+    pub fn requested_scope(&self) -> HarnessScope {
+        self.scope.unwrap_or(if self.global {
+            HarnessScope::Global
+        } else {
+            HarnessScope::Local
+        })
+    }
 }
 
 /// A planned refinement awaiting application.
@@ -68,10 +83,7 @@ pub fn overview_for_prompt(state: &HarnessState) -> String {
                 } else {
                     String::new()
                 };
-            let scope = match entry.scope {
-                Some(HarnessScope::Local) => "local",
-                _ => "global",
-            };
+            let scope = entry.scope.unwrap_or(HarnessScope::Global).as_str();
             lines.push(format!(
                 "- [{scope}:{}] {} ({}, v{}){}{}: {content}",
                 entry.id, entry.title, entry.path, entry.version, reference_text, arguments_text
@@ -204,11 +216,7 @@ pub async fn plan_refinement(
         let Some(target) = history.iter().find(|item| &item.id == rollback_id) else {
             anyhow::bail!("Refinement {rollback_id} not found");
         };
-        let fallback_scope = if options.global {
-            HarnessScope::Global
-        } else {
-            HarnessScope::Local
-        };
+        let fallback_scope = options.requested_scope();
         return Ok(RefinementPlan {
             proposal: rollback_proposal(target),
             id,
@@ -249,10 +257,16 @@ pub fn planner_request(
     options: &RefineOptions,
 ) -> anyhow::Result<PlannerRequest> {
     let conversation_text = conversation_text(messages, 80_000);
-    let scope_instruction = if options.global {
-        "Requested refinement scope: global. Only propose stable cross-session continual harness edits, durable user preferences, reusable skills/subagents, or explicitly project-qualified facts that should affect future Prime Agent sessions. Do not persist session-only progress, temporary blockers, or current-run coordination globally."
-    } else {
-        "Requested refinement scope: local. Prefer local continual harness edits for current task progress, temporary blockers, current-run coordination, and project facts that are not clearly reusable across Prime Agent sessions. Global entries in the overview are read-only context: do not propose update or delete edits for them; create a local entry instead if an override is needed."
+    let scope_instruction = match options.requested_scope() {
+        HarnessScope::Global => {
+            "Requested refinement scope: global. Only propose stable continual harness edits that apply across all projects: durable user preferences, cross-project tool/environment facts, and reusable skills/subagents. Do not persist session-only progress, temporary blockers, current-run coordination, or project-specific facts globally."
+        }
+        HarnessScope::Project => {
+            "Requested refinement scope: project. Propose repository-specific continual harness edits that should persist across sessions in this project: architecture decisions, conventions, commands, recurring failures, project workflows, and reusable project skills/subagents. Global and local entries in the overview are read-only context: do not propose update or delete edits for them; create or update a project entry instead. Do not promote a project-specific fact to global."
+        }
+        HarnessScope::Local => {
+            "Requested refinement scope: local. Prefer local continual harness edits for current task progress, temporary blockers, current-run coordination, and session-specific facts. Project and global entries in the overview are read-only context: do not propose update or delete edits for them; create a local entry instead if a session-specific override is needed."
+        }
     };
     let build_prompt = |conversation: &str| -> String {
         let mut sections = vec![
@@ -348,11 +362,9 @@ pub fn apply_refinement_plan(
     baseline_state: Option<HarnessState>,
     factory_enabled: bool,
 ) -> RefinementResult {
-    let scope = plan.rollback_scope.unwrap_or(if options.global {
-        HarnessScope::Global
-    } else {
-        HarnessScope::Local
-    });
+    let scope = plan
+        .rollback_scope
+        .unwrap_or_else(|| options.requested_scope());
     apply_refinement_proposal(
         state,
         &plan.proposal,

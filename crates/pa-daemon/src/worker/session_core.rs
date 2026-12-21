@@ -26,6 +26,9 @@ pub(crate) struct SessionCore {
     pub(crate) turn_cancelled: bool,
     /// A successful terminal Done was observed for this picked delivery.
     pub(crate) turn_completed: bool,
+    /// The terminal error of the most recent delivery when it failed (`Done(Err)`).
+    pub(crate) last_turn_error: Option<String>,
+    pub(crate) last_user_refine_error: Option<String>,
     /// A flow that detaches from the interrupted turn's events (a manual
     /// `compact`, a branch navigation) swallowed the aborted row in TS, so the
     /// gate's aborted-row exception stays closed while it settles its turn.
@@ -65,9 +68,21 @@ pub(crate) struct SessionCore {
     /// env): summary `decisionChild`, so the agents view hides System 1
     /// children from the user while costs still roll up.
     pub(crate) decision_child: bool,
+    /// The `--no-session` tree board path this session minted at create (an
+    /// inherited `boardPath` is never recorded here): the session's close
+    /// removes its directory.
+    pub(crate) minted_board_path: Option<std::path::PathBuf>,
+    /// The session's EXPLICIT delegation effort (create `subagentEffort`):
+    /// summary `subagentEffort`, so a passivated child's row keeps what the
+    /// saved-session wake replays into the revived create (absent = the
+    /// settings default resolves at wake, never a pinned stale one).
+    pub(crate) subagent_effort: Option<pa_types::ai::SubagentEffort>,
     /// The subagent runtime identity (create `runtimeMetadata`): the child id
     /// and the parent's ids, so the roster keys children `parentPath#childId`.
     pub(crate) rlm_child_id: Option<String>,
+    /// This session is a reviewer child: skip automatic review of its own
+    /// turns so the reviewer cannot recursively review itself.
+    pub(crate) review_child: bool,
     pub(crate) parent_active_session_id: Option<String>,
     pub(crate) parent_session_id: Option<String>,
     /// The create command's harness `childScript` (kept across the runtime swap
@@ -97,6 +112,7 @@ pub(crate) struct SessionCore {
     /// by the resume sites: `steer`/`follow_up`, `streamingBehavior`, `resume_queue`,
     /// a queued-message mutation, a cron/heartbeat fire, a compact with an active goal.
     pub(crate) queued_input_suspended: bool,
+    pub(crate) abort_suspended_queue: bool,
     /// Restored next-turn rows (TS `_pendingNextTurnMessages`,
     /// `restore_next_turn`): delivered as prefix rows with the next turn.
     pub(crate) pending_next_turn: Vec<Value>,
@@ -108,6 +124,11 @@ pub(crate) struct SessionCore {
     /// an idle session (the success hold or the debounce, see
     /// `inbox_router::wake_delay`); cleared when the row delivers.
     pub(crate) inbox_wake_due: Option<tokio::time::Instant>,
+    /// Whether the currently coalesced inbox arrival batch may still inline
+    /// items at wake delivery (`false` once any arrival in the batch tripped
+    /// burst/pull routing, so a long `successHoldMs` hold cannot lose burst
+    /// routing when the shorter `burstWindowMs` ages out before delivery).
+    pub(crate) inbox_batch_allow_inline: bool,
     /// The inbox items the picked arrival row shows: its accepted
     /// transcript row withdraws them, so a turn that never accepts the row
     /// leaves them waiting.
@@ -175,6 +196,8 @@ impl SessionCore {
             abort_requested: false,
             turn_cancelled: false,
             turn_completed: false,
+            last_turn_error: None,
+            last_user_refine_error: None,
             suppress_aborted_row: false,
             shutdown_requested: false,
             supervisor_lost: false,
@@ -188,7 +211,10 @@ impl SessionCore {
             rlm_depth: 0,
             runtime_kind: "top-level".to_string(),
             decision_child: false,
+            minted_board_path: None,
+            subagent_effort: None,
             rlm_child_id: None,
+            review_child: false,
             parent_active_session_id: None,
             parent_session_id: None,
             child_script: None,
@@ -199,9 +225,11 @@ impl SessionCore {
             forced_all_steering: false,
             retry_abort_requested: false,
             queued_input_suspended: false,
+            abort_suspended_queue: false,
             pending_next_turn: Vec::new(),
             active_action: None,
             inbox_wake_due: None,
+            inbox_batch_allow_inline: true,
             inbox_shown_unaccepted: std::collections::BTreeSet::new(),
             run_cut_at_tool_boundary: false,
         }

@@ -6,6 +6,7 @@ pub(crate) mod prime_inference_login;
 pub(crate) mod prime_traces;
 pub(crate) mod provider_oauth;
 pub(crate) mod resolve_config_value;
+pub(crate) mod sign_in;
 pub(crate) mod storage;
 pub(crate) mod types;
 
@@ -31,7 +32,11 @@ pub use prime_traces::{
 };
 pub use provider_oauth::{
     ProviderOAuth, ANTHROPIC_PROVIDER_ID, GITHUB_COPILOT_PROVIDER_ID, OPENAI_CODEX_PROVIDER_ID,
-    XAI_PROVIDER_ID,
+    OPENAI_PROVIDER_ID, XAI_PROVIDER_ID,
+};
+pub use sign_in::{
+    load_or_create_chatgpt_host_id, saved_chatgpt_client_id, store_openai_chatgpt_credential,
+    store_openai_codex_credential, CHATGPT_HOST_ID_FILE,
 };
 pub use storage::{
     parse_storage_data, AuthStorageBackend, FileAuthStorageBackend, InMemoryAuthStorageBackend,

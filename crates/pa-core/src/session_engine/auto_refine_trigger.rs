@@ -151,6 +151,7 @@ impl AgentSession {
         state.last_review_at = Some(now_millis());
         Some(RefineOptions {
             global: false,
+            scope: Some(crate::refinement::HarnessScope::Local),
             instructions: Some(unreviewed_auto_refine_instructions(
                 AUTO_REFINE_COMPACT_REASON,
             )),

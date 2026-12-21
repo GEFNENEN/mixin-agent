@@ -1,9 +1,6 @@
-//! The self-update command core: the nightly-switch confirmation, the
-//! staged-activation update, and the completed-run channel persist.
+//! The self-update command core: the staged-activation update.
 //! `prime-agent update` and `prime-agent package update`'s self target
 //! both run this one body, so the two entry points cannot diverge.
-
-use pa_core::update::version::UpdateChannel;
 
 /// One parsed self-update invocation: `prime-agent update`'s options or the
 /// `package update` self target's.
@@ -11,76 +8,35 @@ use pa_core::update::version::UpdateChannel;
 pub struct SelfUpdateOptions {
     pub force: bool,
     pub rollback: bool,
-    pub channel: Option<UpdateChannel>,
     /// The manual/direct install payload (`prime-agent update --archive`).
     pub archive: Option<std::path::PathBuf>,
     /// The `http(s)://` origin recorded as the release's install source.
     pub source: Option<String>,
 }
 
-/// The settings `UpdateChannel` in the update vocabulary's wire name ("stable"/"nightly") — both
-/// entries read and persist one format.
-pub fn settings_channel_wire_name(channel: pa_core::settings::UpdateChannel) -> &'static str {
-    UpdateChannel::wire_name(match channel {
-        pa_core::settings::UpdateChannel::Stable => UpdateChannel::Stable,
-        pa_core::settings::UpdateChannel::Nightly => UpdateChannel::Nightly,
-    })
+/// The self-update hold's refusal text (settings `updateGuard`), or `None`
+/// when updates are not held. Global settings only; unreadable settings
+/// fail open so a broken file cannot wedge updating forever.
+pub(crate) fn update_guard_refusal() -> Option<String> {
+    let cwd = std::env::current_dir().ok()?;
+    pa_core::settings::SettingsManager::create(&cwd, crate::config::get_agent_dir())
+        .update_guard_refusal()
 }
 
-/// The nightly-switch confirmation: warn, then confirm unless `--force`. A decline
-/// changes nothing. Returns the abort exit code (75 for the interactive child,
-/// else 1) or `None`.
-pub fn confirm_nightly_switch(
-    force: bool,
-    channel: Option<UpdateChannel>,
-    persisted_wire: Option<&str>,
-    stdin_is_terminal: bool,
-) -> Option<i32> {
-    if channel != Some(UpdateChannel::Nightly) || persisted_wire == Some("nightly") {
-        return None;
-    }
-    println!(
-        "Nightly releases are unreleased Prime Agent builds. They can be broken, and a broken update can leave Prime Agent unusable until you roll back or reinstall."
-    );
-    let abort_code = if std::env::var(crate::public_command::SELF_UPDATE_INTERACTIVE_CHILD_ENV)
-        .as_deref()
-        == Ok("1")
-    {
-        75
-    } else {
-        1
-    };
-    if !force {
-        if !stdin_is_terminal {
-            eprintln!(
-                "Switching to the nightly channel needs confirmation. Re-run with --force to proceed."
-            );
-            return Some(abort_code);
-        }
-        if !crate::daemon_discovery::stop::prompt_yes_no(
-            "Switching to the nightly channel and continue with the update?",
-        ) {
-            println!("Update cancelled. Nothing was changed.");
-            return Some(abort_code);
-        }
-    }
-    None
-}
-
-/// Run the native self-update (the staged-activation flow) with the
-/// persisted-channel default and the completed-run persist. Returns the exit
+/// Run the native self-update (the staged-activation flow). Returns the exit
 /// code; failures print the `Error: …` line and exit 1 (including the
 /// installer-ownership message verbatim).
-pub fn run(options: &SelfUpdateOptions, persisted_wire: Option<&str>) -> i32 {
-    // The effective channel: an explicit flag wins, else the persisted one, else the running
-    // version infers it.
-    let channel = options
-        .channel
-        .or_else(|| persisted_wire.and_then(UpdateChannel::from_wire));
+pub fn run(options: &SelfUpdateOptions) -> i32 {
+    // The self-update hold (settings `updateGuard`): a held build refuses
+    // every install mode this funnel serves, `package update`'s self
+    // target included.
+    if let Some(refusal) = update_guard_refusal() {
+        eprintln!("Error: {refusal}");
+        return 1;
+    }
     let command_options = crate::update_flow::update_command::UpdateCommandOptions {
         force: options.force,
         rollback: options.rollback,
-        channel,
         archive: options.archive.clone(),
         source: options.source.clone(),
     };
@@ -97,28 +53,7 @@ pub fn run(options: &SelfUpdateOptions, persisted_wire: Option<&str>) -> i32 {
     match runtime.block_on(crate::update_flow::update_command::run_update_command(
         &command_options,
     )) {
-        Ok(code) => {
-            // A completed run persists an explicit switch (Complete and Skipped
-            // alike; TS `commitChannel`).
-            let flag_wire = options.channel.map(UpdateChannel::wire_name);
-            if (code == 0 || code == 75) && flag_wire.is_some() && flag_wire != persisted_wire {
-                let wire = flag_wire.unwrap_or_default();
-                if let Ok(cwd) = std::env::current_dir() {
-                    let settings_channel = match wire {
-                        "nightly" => pa_core::settings::UpdateChannel::Nightly,
-                        _ => pa_core::settings::UpdateChannel::Stable,
-                    };
-                    let mut settings = pa_core::settings::SettingsManager::create(
-                        &cwd,
-                        crate::config::get_agent_dir(),
-                    );
-                    if settings.set_update_channel(settings_channel).is_ok() {
-                        println!("Updates now follow the {wire} channel.");
-                    }
-                }
-            }
-            code
-        }
+        Ok(code) => code,
         Err(error) => {
             eprintln!("Error: {error:#}");
             1
@@ -130,50 +65,12 @@ pub fn run(options: &SelfUpdateOptions, persisted_wire: Option<&str>) -> i32 {
 mod tests {
     use super::*;
 
-    /// A non-tty stdin: the shell caller's confirm path.
-    const NON_TTY: bool = false;
-
     #[test]
-    fn a_nightly_switch_needs_confirmation_on_a_non_tty_run() {
-        let abort =
-            confirm_nightly_switch(false, Some(UpdateChannel::Nightly), Some("stable"), NON_TTY);
-        assert_eq!(abort, Some(1), "an unconfirmed switch aborts with failure");
-        // Already on the nightly channel: no switch, no confirmation.
-        assert_eq!(
-            confirm_nightly_switch(
-                false,
-                Some(UpdateChannel::Nightly),
-                Some("nightly"),
-                NON_TTY
-            ),
-            None
-        );
-        // The stable channel and no explicit channel never confirm.
-        assert_eq!(
-            confirm_nightly_switch(false, Some(UpdateChannel::Stable), Some("stable"), NON_TTY),
-            None
-        );
-        assert_eq!(confirm_nightly_switch(false, None, None, NON_TTY), None);
-    }
-
-    #[test]
-    fn force_confirms_the_switch_without_a_tty() {
-        assert_eq!(
-            confirm_nightly_switch(true, Some(UpdateChannel::Nightly), Some("stable"), NON_TTY),
-            None,
-            "--force is how a scripted switch skips the confirmation"
-        );
-    }
-
-    #[test]
-    fn the_settings_wire_name_matches_the_update_vocabulary() {
-        assert_eq!(
-            settings_channel_wire_name(pa_core::settings::UpdateChannel::Stable),
-            "stable"
-        );
-        assert_eq!(
-            settings_channel_wire_name(pa_core::settings::UpdateChannel::Nightly),
-            "nightly"
-        );
+    fn the_default_invocation_keeps_every_mode_off() {
+        let options = SelfUpdateOptions::default();
+        assert!(!options.force);
+        assert!(!options.rollback);
+        assert!(options.archive.is_none());
+        assert!(options.source.is_none());
     }
 }

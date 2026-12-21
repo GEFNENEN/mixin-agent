@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 /// Global flags that consume the next argument as their value.
-pub const GLOBAL_VALUE_FLAGS: [&str; 21] = [
+pub const GLOBAL_VALUE_FLAGS: [&str; 23] = [
     "--mode",
     "--daemon-socket",
     "--provider",
@@ -12,10 +12,12 @@ pub const GLOBAL_VALUE_FLAGS: [&str; 21] = [
     "--api-key",
     "--cwd",
     "--system-prompt",
+    "--prepend-system-prompt",
     "--append-system-prompt",
     "--fork",
     "--session-dir",
     "--thinking",
+    "--subagent-effort",
     "--skill",
     "--prompt-template",
     "--theme",
@@ -29,11 +31,20 @@ pub const GLOBAL_VALUE_FLAGS: [&str; 21] = [
 ];
 
 const FREEFORM_VALUE_FLAGS: [&str; 2] = ["--goal", "--autonomous-gate"];
-const PROMPT_VALUE_FLAGS: [&str; 2] = ["--system-prompt", "--append-system-prompt"];
+const PROMPT_VALUE_FLAGS: [&str; 3] = [
+    "--system-prompt",
+    "--prepend-system-prompt",
+    "--append-system-prompt",
+];
 
 /// Flags that mark a one-shot prompt run; their positional is a message.
-pub const PROMPT_RUN_FLAGS: [&str; 4] =
-    ["--print", "-p", "--system-prompt", "--append-system-prompt"];
+pub const PROMPT_RUN_FLAGS: [&str; 5] = [
+    "--print",
+    "-p",
+    "--system-prompt",
+    "--prepend-system-prompt",
+    "--append-system-prompt",
+];
 
 /// parseArgs-known long flags that take no separate value.
 const GLOBAL_BOOLEAN_FLAGS: [&str; 11] = [

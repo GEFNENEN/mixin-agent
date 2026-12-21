@@ -78,6 +78,25 @@ impl Worker {
                 );
             }
         };
+        // A child spawn may pin an explicit output budget; absent keeps the
+        // model's own advertised budget.
+        let max_output_tokens = match payload.get("maxOutputTokens") {
+            None | Some(Value::Null) => None,
+            Some(value) => match value.as_u64() {
+                Some(tokens) => Some(tokens),
+                None => {
+                    return response_failure(
+                        None,
+                        "create",
+                        "Invalid maxOutputTokens: expected a non-negative integer",
+                        None,
+                    );
+                }
+            },
+        };
+        if let Some(agent_engine) = &self.agent_engine {
+            agent_engine.set_request_max_tokens(max_output_tokens);
+        }
         self.engine.configure_create_model(EngineModelSelection {
             provider: payload
                 .get("provider")
@@ -141,6 +160,11 @@ impl Worker {
             .get("parentSessionPath")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let inherited_board_path = payload
+            .get("boardPath")
+            .and_then(Value::as_str)
+            .filter(|path| !path.trim().is_empty())
+            .map(std::path::PathBuf::from);
         // The subagent runtime identity (TS `runtimeMetadata` on the create
         // command): the child id and the parent's live/persisted ids ride
         // the session summaries so the roster can key children
@@ -182,6 +206,23 @@ impl Worker {
                         }),
                     )
                 }
+                // The hidden review child keeps its child id on the
+                // summary (so a stopped worker's roster row is classified
+                // as a subagent and swept), but has no parent binding: it
+                // is not a family member.
+                Some(metadata)
+                    if metadata.get("kind").and_then(Value::as_str) == Some("review") =>
+                {
+                    (
+                        metadata
+                            .get("rlmChildId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        None,
+                        None,
+                        None,
+                    )
+                }
                 _ => (None, None, None, None),
             };
         let factory_child = payload
@@ -193,10 +234,47 @@ impl Worker {
             .and_then(|metadata| metadata.get("kind"))
             .and_then(Value::as_str)
             == Some("refine");
+        // The reviewer is an ordinary visible subagent; this marker only
+        // disables automatic review of the reviewer's own turns.
+        let review_child = payload
+            .get("config")
+            .and_then(|config| config.get("reviewChild"))
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| {
+                payload
+                    .get("runtimeMetadata")
+                    .and_then(|metadata| metadata.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some("review")
+            });
         let thinking = payload
             .get("thinking")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let subagent_effort = match payload.get("subagentEffort") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(effort)) => match pa_types::ai::subagent_effort_from_str(effort) {
+                Some(effort) => Some(effort),
+                None => {
+                    return response_failure(
+                            None,
+                            "create",
+                            &format!(
+                                "Invalid subagent effort \"{effort}\". Valid values: off, low, medium, high"
+                            ),
+                            None,
+                        );
+                }
+            },
+            Some(_) => {
+                return response_failure(
+                    None,
+                    "create",
+                    "Invalid subagent effort: expected a string",
+                    None,
+                );
+            }
+        };
         // Verification seam (TS children inherit the parent's `sessionConfig`): a
         // scripted parent passes its children's engine file down; product creates carry `None`.
         let child_script = payload
@@ -403,6 +481,18 @@ impl Worker {
         if !store.path.as_os_str().is_empty() {
             self.engine.set_session_file(store.path.clone());
         }
+        // `--no-session` trees share one ephemeral temp-dir board file across
+        // the root and every spawned descendant; an inherited `boardPath` from
+        // a `--no-session` parent takes precedence so descendants stay on the
+        // same board even if a child itself persists a session file.
+        // Only the root that minted the path owns its directory.
+        let minted_board_path =
+            (inherited_board_path.is_none() && store.path.as_os_str().is_empty()).then(|| {
+                pa_core::session_engine::swarm_board::ephemeral_swarm_board_path(store.session_id())
+            });
+        self.engine
+            .set_board_path(inherited_board_path.or_else(|| minted_board_path.clone()));
+        self.core.lock().unwrap().minted_board_path = minted_board_path;
 
         self.engine.configure_startup(opened_existing_session);
         // The fresh arms' deferred creation prefix runs here, once the create's
@@ -521,8 +611,11 @@ impl Worker {
             }
             core.created = true;
             core.abort_requested = false;
+            core.abort_suspended_queue = false;
             core.turn_cancelled = false;
             core.turn_completed = false;
+            core.last_turn_error = None;
+            core.last_user_refine_error = None;
             // A fresh session starts live: the previous close ends with
             // the new session.
             if let Some(agent_engine) = &self.agent_engine {
@@ -545,12 +638,17 @@ impl Worker {
                 .or_else(|| core.store.as_ref().and_then(SessionFile::rlm_depth))
                 .unwrap_or(0);
             core.rlm_depth = rlm_depth;
-            core.runtime_kind = if rlm_child_id.is_some() {
+            core.runtime_kind = if rlm_child_id.is_some() || review_child {
                 "subagent".to_string()
             } else {
                 "top-level".to_string()
             };
             core.rlm_child_id = rlm_child_id;
+            core.review_child = review_child;
+            // The explicit effort rides the core so the summary keeps it
+            // for the saved-session wake (absent stays absent: the wake
+            // lets the current settings default resolve).
+            core.subagent_effort = subagent_effort;
             core.parent_active_session_id = parent_active_session_id;
             core.parent_session_id = parent_session_id;
             core.child_script.clone_from(&child_script);
@@ -569,6 +667,7 @@ impl Worker {
             session_id: Some(summary.session_id.clone()),
             session_file: summary.session_file.clone(),
             thinking,
+            subagent_effort,
             child_script: child_script.clone(),
             semantic_spawn,
             factory_child,
@@ -611,6 +710,7 @@ impl Worker {
         }
         // Bind the schedule catalog onto the session (artifact partition,
         // job rebind, scheduler start) — TS `rebindCronJobsToState`.
+        self.bind_review();
         if let Err(error) = self.bind_scheduled_jobs().await {
             return response_failure(None, "create", &error.to_string(), None);
         }
@@ -759,6 +859,10 @@ pub(super) fn worker_server_capabilities(agent_dir: &std::path::Path) -> Vec<Str
     // mixed-version daemon must not route a scoped abort to a worker
     // that would read it as the full abort.
     capabilities.push("background_cell_abort".to_string());
+    capabilities.push("kernel_restart".to_string());
+    capabilities.push("fork_prepare".to_string());
+    capabilities.push("native_review".to_string());
+    capabilities.push("native_review_ledger".to_string());
     capabilities
 }
 

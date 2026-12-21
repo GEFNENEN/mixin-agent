@@ -96,6 +96,9 @@ pub struct ParentIdentity {
     pub session_id: Option<String>,
     pub session_file: Option<String>,
     pub thinking: Option<String>,
+    /// The parent session's resolved delegation effort; spawned children
+    /// inherit it stepped down one rung.
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
     /// Verification seam: create children with a scripted engine file.
     pub child_script: Option<String>,
     /// This session is a refinement child: it spawns no children (they
@@ -111,6 +114,37 @@ impl ParentIdentity {
             ..Default::default()
         }
     }
+}
+
+/// The outcome of one explicit format-repair attempt on a reviewer child.
+#[derive(Debug, Clone)]
+pub(crate) struct ReviewRepairRun {
+    /// Final assistant texts frozen for this attempt (in order, uncapped).
+    pub final_texts: Vec<String>,
+    /// The attempt was aborted by cancellation before a clean settle.
+    pub cancelled: bool,
+    /// The attempt's child-side failure text, when it ended in error.
+    pub error: Option<String>,
+}
+
+/// One child session as a cleanup pass sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildSessionActivity {
+    pub rlm_child_id: String,
+    /// Whether the child has an unsettled run (never cleaned while true).
+    pub running: bool,
+    /// The run's end time, or now while running; a reseeded row falls back
+    /// to its display creation time.
+    pub last_activity_at: u64,
+}
+
+/// The outcome of one inactive-child cleanup pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChildCleanupReport {
+    pub removed: u32,
+    pub skipped_running: u32,
+    pub skipped_recent: u32,
+    pub removed_child_ids: Vec<String>,
 }
 
 /// One child's family-addressing identity, snapshotted without a worker
@@ -183,6 +217,12 @@ struct ChildRecord {
     /// The child's tool-call count as last observed live; `None` until a
     /// read saw one (the wire omits a zero count, TS parity).
     tool_use_count: Option<u64>,
+    /// The child's own token usage as last observed live (the session
+    /// summary's usage fold); `None` until a read saw one (the summary
+    /// omits the object before any billable work).
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cost_usd: Option<f64>,
     /// Freshness of the last live summary, shared by roster and direct reads.
     live_observation: Option<ChildObservation>,
     /// Direct reads establish process generations in capture order.
@@ -202,17 +242,95 @@ struct ChildRecord {
     /// goes to the engine's refine terminal hook, never the parent
     /// conversation.
     refine_child: bool,
+    /// The hidden child flag. Reviewers are ordinary visible children now;
+    /// the flag remains for other internal one-shot lanes.
+    hidden: bool,
+    /// The reviewer child (`RlmSpawnKind::Review`): an ordinary visible
+    /// subagent whose terminal notice is suppressed and whose session is
+    /// eligible for reviewer cleanup.
+    review_child: bool,
+    /// Frozen final-assistant-text snapshots for this reviewer child's
+    /// explicit attempts: index 0 is the spawn run, later entries are
+    /// format-repair attempts. Only `RlmSpawnKind::Review` children fill it.
+    review_attempt_snapshots: Vec<Vec<String>>,
+    /// Whether an explicit reviewer format-repair turn is currently in
+    /// flight. The spawn verdict stays settled; cleanup and review-child
+    /// liveness treat this as running.
+    review_repair_active: bool,
     /// The delete or close of this child, kept apart from `run` so a live run
     /// is never faked settled during a delete's kill.
     retirement: Retirement,
     /// The child's durable session file.
     session_file: Option<String>,
+    /// The latest child-session run's display status (`running` | `done` |
+    /// `error` | `cancelled`). The spawn run's verdict stays in `run` for
+    /// collect and lifecycle; this field is the Subagents panel's status.
+    current_status: Option<&'static str>,
+    /// The latest child-session error text while `current_status` is `error`.
+    current_error: Option<String>,
+    /// The session-file generation (modified time, length) behind
+    /// `current_status`; a changed stamp means the cached status must be
+    /// re-read. `None` when the status came from a live observation.
+    current_status_stamp: Option<(u128, u64)>,
+    /// Guards a file read against a live observation that landed while it
+    /// was in flight: a changed generation discards the older file outcome.
+    display_generation: u64,
     last_emitted_status: Option<&'static str>,
+    /// Last projected outcome acknowledged by the supervisor roster for a
+    /// registration epoch (deduplicates identical updates within an epoch while
+    /// republishing whenever registration epoch, identity, verdict, reply,
+    /// preview, or error changes, and retrying after failures).
+    last_published_outcome: Option<PublishedChildOutcome>,
+    /// Serializes outcome snapshot -> supervisor RPC -> dedup commit per child
+    /// so concurrent transitions cannot reach the roster out of order.
+    outcome_publish_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Serializes kickoff admission, rename, and retirement for this child.
     rename_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PublishedChildOutcome {
+    epoch: u64,
+    active_session_id: String,
+    session_file: Option<String>,
+    session_id: Option<String>,
+    outcome: pa_types::daemon::agent_roster::ChildOutcomeSummary,
+}
+
 impl ChildRecord {
+    /// The Subagents panel's status: the live run while one is active,
+    /// otherwise the latest child-session outcome. The spawn run's verdict
+    /// stays in `run` for collect and lifecycle.
+    fn display_status(&self) -> &'static str {
+        if self.run.is_running() {
+            return "running";
+        }
+        self.current_status.unwrap_or_else(|| self.run.status())
+    }
+
+    /// The current error text only while the display status is `error`; a
+    /// recovered child keeps its older `run.error()` as history.
+    fn display_error(&self) -> Option<&str> {
+        if self.display_status() != "error" {
+            return None;
+        }
+        self.current_error.as_deref().or_else(|| self.run.error())
+    }
+
+    fn set_current_status(&mut self, status: &'static str, error: Option<String>) {
+        self.current_status = Some(status);
+        self.current_error = if status == "error" { error } else { None };
+        self.current_status_stamp = None;
+        self.display_generation = self.display_generation.wrapping_add(1);
+    }
+
+    fn clear_current_status(&mut self) {
+        self.current_status = None;
+        self.current_error = None;
+        self.current_status_stamp = None;
+        self.display_generation = self.display_generation.wrapping_add(1);
+    }
+
     fn snapshot_value(&self) -> Value {
         let mut snapshot = json!({
             "id": self.rlm_child_id,
@@ -220,6 +338,7 @@ impl ChildRecord {
             "sessionName": self.session_name,
             "label": self.label,
             "status": self.run.status(),
+            "currentStatus": self.display_status(),
             "durationMs": now_ms().saturating_sub(self.started_at_ms),
             "sessionDir": self.session_dir,
         });
@@ -231,6 +350,9 @@ impl ChildRecord {
         }
         if let Some(error) = self.run.error() {
             snapshot["error"] = json!(error);
+        }
+        if let Some(error) = self.display_error() {
+            snapshot["currentError"] = json!(error);
         }
         snapshot
     }
@@ -247,6 +369,17 @@ impl ChildRecord {
         }
     }
 
+    /// Project the child registry's tracked outcome onto the canonical
+    /// camelCase wire summary carried on the child's supervisor roster row.
+    fn outcome_summary(&self) -> pa_types::daemon::agent_roster::ChildOutcomeSummary {
+        pa_types::daemon::agent_roster::ChildOutcomeSummary {
+            task_state: self.roster_status().to_string(),
+            replied_since_task: self.replied_since_task,
+            answer_preview: self.answer_preview.clone(),
+            error: self.run.error().map(str::to_string),
+        }
+    }
+
     fn matches(&self, target: &str) -> bool {
         self.matches_id(target) || self.session_name == target
     }
@@ -260,14 +393,65 @@ impl ChildRecord {
     }
 }
 
-/// Whether any record's settle funnel has not fired yet.
-async fn any_unsettled(children: &[Arc<Mutex<ChildRecord>>]) -> bool {
+/// Count how many tracked child runs have not settled yet.
+async fn count_unsettled(children: &[Arc<Mutex<ChildRecord>>]) -> usize {
+    let mut active = 0;
     for record in children {
         if !record.lock().await.run.funnel_fired() {
-            return true;
+            active += 1;
         }
     }
-    false
+    active
+}
+
+/// Unsettled children as `(all, visible)`: the hidden review child keeps
+/// the parent quiescent (it is real work on the parent's behalf) but is
+/// never counted as one of the parent's subagents.
+async fn unsettled_counts(children: &[Arc<Mutex<ChildRecord>>]) -> (usize, usize) {
+    let mut all = 0;
+    let mut visible = 0;
+    for record in children {
+        let record = record.lock().await;
+        if record.run.funnel_fired() {
+            continue;
+        }
+        all += 1;
+        if !record.hidden {
+            visible += 1;
+        }
+    }
+    (all, visible)
+}
+
+/// Whether any record's settle funnel has not fired yet.
+async fn any_unsettled(children: &[Arc<Mutex<ChildRecord>>]) -> bool {
+    count_unsettled(children).await > 0
+}
+
+/// The child session file generation used to cache its display status.
+fn session_file_stamp(path: &str) -> Option<(u128, u64)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?;
+    let nanos = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((nanos, metadata.len()))
+}
+
+/// A missing or unreadable child session file keeps the display status on
+/// the spawn-run verdict instead of leaving a cached live status behind.
+async fn fall_back_to_run_status(record: &Arc<Mutex<ChildRecord>>, generation: u64) {
+    let mut record = record.lock().await;
+    if record.display_generation != generation || record.run.is_running() {
+        return;
+    }
+    let status = record.run.status();
+    let error = record.run.error().map(str::to_string);
+    if record.current_status == Some(status) && record.current_error == error {
+        return;
+    }
+    record.set_current_status(status, error);
 }
 
 /// A deleted child's retained identity (TS `_deletedRlmChildRuns`
@@ -340,8 +524,8 @@ pub(crate) enum RefineChildOutcome {
     Failed(Option<String>),
 }
 
-/// The parent engine's refinement-child terminal hook: the child's active
-/// session id and how its run ended.
+/// The parent engine's refinement-child terminal hook: the child's stable
+/// `rlm_child_id` and how its run ended.
 pub(crate) type RefineTerminalHook = std::sync::Arc<dyn Fn(&str, RefineChildOutcome) + Send + Sync>;
 
 /// The parent worker's turn state as the detached child prompt tasks read it.
@@ -367,7 +551,17 @@ struct SupervisorChildSessionsInner {
     // Std mutex: the identity lock is only a data swap, never held across
     // an await, so sync engine paths can set it without a runtime `block_on`.
     identity: std::sync::Mutex<ParentIdentity>,
-    children: Mutex<Vec<Arc<Mutex<ChildRecord>>>>,
+    /// Shared ephemeral swarm board path inherited by children of `--no-session` trees.
+    board_path: std::sync::Mutex<Option<std::path::PathBuf>>,
+    children: Arc<Mutex<Vec<Arc<Mutex<ChildRecord>>>>>,
+    /// Monotonic worker-registration epoch: incremented whenever the parent
+    /// worker (re-)registers with the supervisor so a restarted supervisor's
+    /// fresh `AgentRoster` receives every tracked child's current outcome.
+    outcome_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Single coalescing background consumer for `worker_child_outcome` RPCs
+    /// (mirrors `RosterPushQueue`, keeping 5s RPC timeouts off the settle tail
+    /// and user-cancel abort paths).
+    outcome_queue: OutcomePublishQueue,
     /// Spawn-name reservations held until admission is durable, so
     /// parallel same-name spawns cannot both admit (default names never reserve).
     pending_spawn_names: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -388,6 +582,7 @@ struct SupervisorChildSessionsInner {
     /// worker's session summary, and a change feed the worker turns into
     /// roster pushes.
     running: tokio::sync::watch::Sender<bool>,
+    active_count: std::sync::atomic::AtomicUsize,
     /// The quiescence barrier's wake (TS `waitForRlmQuiescence`,
     /// agent-session.ts): `notify_waiters` fires once per settled child
     /// run - every settle site funnels through the settle hook below -
@@ -408,6 +603,166 @@ struct SupervisorChildSessionsInner {
     semantic_edges: std::sync::Mutex<
         Option<std::sync::Arc<pa_core::session_engine::semantic_edges::SemanticEdgeRecorder>>,
     >,
+}
+
+impl Drop for SupervisorChildSessionsInner {
+    fn drop(&mut self) {
+        self.outcome_queue.close();
+    }
+}
+
+/// Coalescing background publisher for `worker_child_outcome` RPCs (mirrors
+/// `RosterPushQueue` so 5s supervisor RPC timeouts never block the settle tail
+/// or user-cancel abort path, and bursts coalesce in order).
+struct OutcomePublishQueue {
+    link: Arc<SupervisorLink>,
+    worker_token: String,
+    children: std::sync::Weak<Mutex<Vec<Arc<Mutex<ChildRecord>>>>>,
+    outcome_epoch: Arc<std::sync::atomic::AtomicU64>,
+    notify: Arc<tokio::sync::Notify>,
+    pending: Arc<std::sync::atomic::AtomicBool>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    consumer_started: std::sync::atomic::AtomicBool,
+}
+
+impl OutcomePublishQueue {
+    fn new(
+        link: Arc<SupervisorLink>,
+        worker_token: String,
+        children: std::sync::Weak<Mutex<Vec<Arc<Mutex<ChildRecord>>>>>,
+        outcome_epoch: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        Self {
+            link,
+            worker_token,
+            children,
+            outcome_epoch,
+            notify: Arc::new(tokio::sync::Notify::new()),
+            pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            consumer_started: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn push(&self) {
+        if self.worker_token.is_empty()
+            || self.link.socket_path().as_os_str().is_empty()
+            || self.closed.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        if !self
+            .consumer_started
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let link = Arc::clone(&self.link);
+                let worker_token = self.worker_token.clone();
+                let children = self.children.clone();
+                let outcome_epoch = Arc::clone(&self.outcome_epoch);
+                let notify = Arc::clone(&self.notify);
+                let pending = Arc::clone(&self.pending);
+                let closed = Arc::clone(&self.closed);
+                handle.spawn(async move {
+                    loop {
+                        notify.notified().await;
+                        if closed.load(std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
+                        pending.store(false, std::sync::atomic::Ordering::SeqCst);
+                        let Some(children) = children.upgrade() else {
+                            return;
+                        };
+                        let records = children.lock().await.clone();
+                        for record in records {
+                            if closed.load(std::sync::atomic::Ordering::SeqCst) {
+                                return;
+                            }
+                            let _ = publish_child_outcome_once_with(
+                                &link,
+                                &worker_token,
+                                &outcome_epoch,
+                                &record,
+                            )
+                            .await;
+                        }
+                    }
+                });
+            } else {
+                self.consumer_started
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                return;
+            }
+        }
+        if !self.pending.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.notify.notify_one();
+        }
+    }
+
+    fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_one();
+    }
+}
+
+async fn publish_child_outcome_once_with(
+    link: &SupervisorLink,
+    worker_token: &str,
+    outcome_epoch: &std::sync::atomic::AtomicU64,
+    record: &Arc<Mutex<ChildRecord>>,
+) -> bool {
+    let publish_lock = {
+        let record = record.lock().await;
+        Arc::clone(&record.outcome_publish_lock)
+    };
+    let _publish_guard = publish_lock.lock().await;
+    let epoch = outcome_epoch.load(std::sync::atomic::Ordering::SeqCst);
+    let snapshot = {
+        let record = record.lock().await;
+        // A hidden review child has no roster row to publish an outcome to.
+        if record.hidden {
+            return true;
+        }
+        let snapshot = PublishedChildOutcome {
+            epoch,
+            active_session_id: record.active_session_id.clone(),
+            session_file: record.session_file.clone(),
+            session_id: record.session_id.clone(),
+            outcome: record.outcome_summary(),
+        };
+        if record.last_published_outcome.as_ref() == Some(&snapshot) {
+            return true;
+        }
+        snapshot
+    };
+    let mut wire = json!({
+        "type": "worker_child_outcome",
+        "workerToken": worker_token,
+        "childActiveSessionId": snapshot.active_session_id,
+        "outcome": snapshot.outcome,
+    });
+    if let Some(session_file) = &snapshot.session_file {
+        wire["childSessionFile"] = json!(session_file);
+    }
+    if let Some(session_id) = &snapshot.session_id {
+        wire["childSessionId"] = json!(session_id);
+    }
+    if link
+        .request_success(wire, Duration::from_secs(5))
+        .await
+        .is_ok()
+    {
+        let mut record = record.lock().await;
+        record.last_published_outcome = Some(snapshot);
+        true
+    } else {
+        // An ambiguous failure may still have been applied by the supervisor;
+        // clear the cached acknowledgement so a rollback to a previously
+        // acknowledged state still sends a corrective update.
+        let mut record = record.lock().await;
+        record.last_published_outcome = None;
+        false
+    }
 }
 
 impl Clone for SupervisorChildSessions {
@@ -431,6 +786,14 @@ impl SupervisorChildSessions {
         model_refusal_telemetry: std::sync::Arc<crate::model_allowlist::ModelRefusalTelemetry>,
         worker_token: String,
     ) -> Self {
+        let children = Arc::new(Mutex::new(Vec::new()));
+        let outcome_epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let outcome_queue = OutcomePublishQueue::new(
+            Arc::clone(&link),
+            worker_token.clone(),
+            Arc::downgrade(&children),
+            Arc::clone(&outcome_epoch),
+        );
         Self {
             inner: Arc::new(SupervisorChildSessionsInner {
                 link,
@@ -440,19 +803,45 @@ impl SupervisorChildSessions {
                 observation_requests: std::sync::atomic::AtomicU64::new(0),
                 parent_session_name: std::sync::Mutex::new(None),
                 identity: std::sync::Mutex::new(ParentIdentity::with_default_depth()),
-                children: Mutex::new(Vec::new()),
+                board_path: std::sync::Mutex::new(None),
+                children,
+                outcome_epoch,
+                outcome_queue,
                 pending_spawn_names: std::sync::Mutex::new(std::collections::HashSet::new()),
                 deleted_children: std::sync::Mutex::new(std::collections::HashMap::new()),
                 parent_turn: tokio::sync::watch::Sender::new(ParentTurn::default()),
                 settle_hook: std::sync::Mutex::new(None),
                 refine_terminal_hook: std::sync::Mutex::new(None),
                 running: tokio::sync::watch::Sender::new(false),
+                active_count: std::sync::atomic::AtomicUsize::new(0),
                 settle_notify: tokio::sync::Notify::new(),
                 model_refusal_telemetry,
                 delete_notifier: std::sync::Mutex::new(None),
                 child_update_sink: std::sync::Mutex::new(None),
                 semantic_edges: std::sync::Mutex::new(None),
             }),
+        }
+    }
+
+    /// Invalidate cached child outcome acknowledgements after a supervisor
+    /// (re-)registration and enqueue a republish of every tracked child's
+    /// current outcome so a restarted supervisor's fresh `AgentRoster` keeps
+    /// settled child states.
+    pub(crate) fn republish_outcomes_after_registration(&self) {
+        self.inner
+            .outcome_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.outcome_queue.push();
+    }
+
+    /// Test seam: synchronously drain every tracked child's pending outcome
+    /// through `publish_child_outcome_once` (serialized with the background
+    /// consumer via each child's `outcome_publish_lock`).
+    #[cfg(test)]
+    pub(crate) async fn flush_child_outcomes(&self) {
+        let records = self.inner.children.lock().await.clone();
+        for record in records {
+            let _ = self.inner.publish_child_outcome_once(&record).await;
         }
     }
 
@@ -565,6 +954,14 @@ impl SupervisorChildSessions {
         *self.inner.running.borrow()
     }
 
+    /// Last observed count of active (unsettled) direct children, lock-free.
+    #[must_use]
+    pub fn active_child_count(&self) -> usize {
+        self.inner
+            .active_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// A feed that changes whenever [`Self::has_running_children`] flips.
     #[must_use]
     pub fn subscribe_running(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -588,6 +985,16 @@ impl SupervisorChildSessions {
     /// Panics when the identity mutex is poisoned.
     pub fn set_identity(&self, identity: ParentIdentity) {
         *self.inner.identity.lock().expect("identity lock") = identity;
+    }
+
+    /// Set the tree-scoped ephemeral swarm board path inherited by spawned
+    /// descendants of a `--no-session` session.
+    pub fn set_board_path(&self, path: Option<std::path::PathBuf>) {
+        *self
+            .inner
+            .board_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = path;
     }
 
     /// Replace the parent session's live name (the worker's summary — the
@@ -649,9 +1056,141 @@ impl SupervisorChildSessions {
         let mut snapshots = Vec::new();
         for record in children.iter() {
             let record = record.lock().await;
+            if record.hidden {
+                continue;
+            }
             snapshots.push(record.snapshot_value());
         }
         snapshots
+    }
+
+    /// The `get_rlm_children` rows with each child's latest display status.
+    /// Only this read joins the supervisor's live roster and re-reads a
+    /// changed child session file; the context tree keeps the cached rows.
+    pub async fn display_snapshots(&self) -> Vec<Value> {
+        let records = self.inner.children.lock().await.clone();
+        let roster = if records.is_empty() {
+            None
+        } else {
+            self.inner.child_roster_rows(&records, true).await
+        };
+        for record in &records {
+            self.inner
+                .refresh_display_status(record, roster.as_deref())
+                .await;
+        }
+        let mut snapshots = Vec::new();
+        for record in &records {
+            let record = record.lock().await;
+            if record.hidden {
+                continue;
+            }
+            snapshots.push(record.snapshot_value());
+        }
+        snapshots
+    }
+
+    /// Frozen final-assistant-text snapshot for one explicit reviewer-child
+    /// attempt (`0` = spawn run, `1..` = format repairs). A missing spawn
+    /// snapshot (for example a raced read) is filled once from the durable
+    /// session file; the record keeps it one-shot afterward.
+    pub(crate) async fn review_child_attempt_texts(
+        &self,
+        child_id: &str,
+        attempt_index: usize,
+    ) -> Option<Vec<String>> {
+        let record = self.inner.resolve_record(child_id, "child").await.ok()?;
+        {
+            let record = record.lock().await;
+            if let Some(texts) = record.review_attempt_snapshots.get(attempt_index) {
+                return Some(texts.clone());
+            }
+            if attempt_index != 0 {
+                return None;
+            }
+        }
+        let session_file = {
+            let record = record.lock().await;
+            record
+                .session_file
+                .clone()
+                .filter(|path| !path.is_empty())?
+        };
+        let texts = tokio::task::spawn_blocking(move || {
+            lifecycle::final_assistant_texts_from_file(&session_file)
+        })
+        .await
+        .ok()?;
+        let mut record = record.lock().await;
+        if record.review_attempt_snapshots.is_empty() {
+            record.review_attempt_snapshots.push(texts.clone());
+        }
+        Some(
+            record
+                .review_attempt_snapshots
+                .first()
+                .cloned()
+                .unwrap_or(texts),
+        )
+    }
+
+    /// Continue the same reviewer child with one explicit `<format_repair>`
+    /// attempt. Returns the attempt's frozen snapshot and whether a cancel
+    /// aborted it.
+    pub(crate) async fn review_repair_attempt(
+        &self,
+        child_id: &str,
+        prompt: &str,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<ReviewRepairRun> {
+        self.inner
+            .review_repair_attempt(child_id, prompt, cancel)
+            .await
+    }
+
+    /// Session directories and optional durable session ids for every tracked
+    /// child — both live and deleted — so cumulative semantic-edge exports
+    /// retain retired children's ledgers and resolve `subagent_cancel` edges.
+    pub async fn semantic_edge_child_roots(&self) -> Vec<(PathBuf, Option<String>)> {
+        let mut seen = std::collections::HashSet::new();
+        let mut roots = Vec::new();
+        {
+            let children = self.inner.children.lock().await;
+            for record in children.iter() {
+                let record = record.lock().await;
+                // The hidden review child's ledger is its own session's
+                // business, never the parent's export.
+                if record.hidden || record.session_dir.is_empty() {
+                    continue;
+                }
+                let dir = PathBuf::from(&record.session_dir);
+                if seen.insert(dir.clone()) {
+                    roots.push((dir, record.session_id.clone()));
+                }
+            }
+        }
+        let mut deleted: Vec<(String, PathBuf, Option<String>)> = self
+            .inner
+            .deleted_children
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|child| !child.session_dir.is_empty())
+            .map(|child| {
+                (
+                    child.rlm_child_id.clone(),
+                    PathBuf::from(&child.session_dir),
+                    child.session_id.clone(),
+                )
+            })
+            .collect();
+        deleted.sort_by(|left, right| left.0.cmp(&right.0));
+        for (_, dir, session_id) in deleted {
+            if seen.insert(dir.clone()) {
+                roots.push((dir, session_id));
+            }
+        }
+        roots
     }
 
     /// Registry snapshot for the `agent_message` family view: no
@@ -661,6 +1200,9 @@ impl SupervisorChildSessions {
         let mut identities = Vec::with_capacity(children.len());
         for record in children.iter() {
             let record = record.lock().await;
+            if record.hidden {
+                continue;
+            }
             identities.push(RlmChildIdentity {
                 rlm_child_id: record.rlm_child_id.clone(),
                 active_session_id: record.active_session_id.clone(),
@@ -687,13 +1229,38 @@ impl SupervisorChildSessions {
     /// Record that this child replied since its task was admitted; the
     /// settle watcher reads the flag before a no-reply notice.
     pub async fn mark_replied(&self, child_active_session_id: &str) {
-        let children = self.inner.children.lock().await;
-        for record in children.iter() {
-            let mut record = record.lock().await;
-            if record.active_session_id == child_active_session_id {
-                record.replied_since_task = true;
-                return;
+        self.mark_replied_with_session(child_active_session_id, None)
+            .await;
+    }
+
+    /// Record a child reply matched by `activeSessionId` or durable `sessionId`.
+    /// Only updates `replied_since_task`: `observe_live_state` remains the sole
+    /// writer of `record.active_session_id`.
+    pub async fn mark_replied_with_session(
+        &self,
+        child_active_session_id: &str,
+        child_session_id: Option<&str>,
+    ) {
+        let durable_id = child_session_id.filter(|id| !id.is_empty());
+        let matched = {
+            let children = self.inner.children.lock().await;
+            let mut found = None;
+            for record in children.iter() {
+                let mut guard = record.lock().await;
+                let matches_active = !child_active_session_id.is_empty()
+                    && guard.active_session_id == child_active_session_id;
+                let matches_durable =
+                    durable_id.is_some_and(|sid| guard.session_id.as_deref() == Some(sid));
+                if matches_active || matches_durable {
+                    guard.replied_since_task = true;
+                    found = Some(Arc::clone(record));
+                    break;
+                }
             }
+            found
+        };
+        if matched.is_some() {
+            self.inner.outcome_queue.push();
         }
     }
 
@@ -714,10 +1281,68 @@ impl SupervisorChildSessions {
                 matched
             };
             if matched {
+                self.inner.outcome_queue.push();
                 // The settle funnel marks the run settled and fires the hook
                 // that releases the goal continuation, as a real settle does.
                 self.inner.fire_settle_hook(&record).await;
             }
+        }
+    }
+
+    /// Test seam: settle a pushed child record as completed (with optional
+    /// `answer_preview`) through `emit_child_update` -> `worker_child_outcome`.
+    #[cfg(test)]
+    pub(crate) async fn settle_test_child_done(
+        &self,
+        child_active_session_id: &str,
+        answer_preview: Option<String>,
+    ) {
+        self.settle_test_child_inner(
+            child_active_session_id,
+            RunEvent::IdleRead {
+                final_turn_error: None,
+            },
+            answer_preview,
+        )
+        .await;
+    }
+
+    /// Test seam: settle a pushed child record as failed through
+    /// `emit_child_update` -> `worker_child_outcome`.
+    #[cfg(test)]
+    pub(crate) async fn settle_test_child_failed(
+        &self,
+        child_active_session_id: &str,
+        error: String,
+    ) {
+        self.settle_test_child_inner(child_active_session_id, RunEvent::Failed(error), None)
+            .await;
+    }
+
+    #[cfg(test)]
+    async fn settle_test_child_inner(
+        &self,
+        child_active_session_id: &str,
+        event: RunEvent,
+        answer_preview: Option<String>,
+    ) {
+        let children = self.inner.children.lock().await.clone();
+        let mut target = None;
+        for record in children {
+            if record.lock().await.active_session_id == child_active_session_id {
+                target = Some(record);
+                break;
+            }
+        }
+        if let Some(record) = target {
+            {
+                let mut guard = record.lock().await;
+                guard.answer_preview = answer_preview;
+                guard.run.apply(event);
+            }
+            self.inner.emit_child_update(&record).await;
+            self.flush_child_outcomes().await;
+            self.inner.fire_settle_hook(&record).await;
         }
     }
 
@@ -746,15 +1371,28 @@ impl SupervisorChildSessions {
                 replied_since_task: false,
                 progress_note: None,
                 tool_use_count: None,
+                input_tokens: None,
+                output_tokens: None,
+                cost_usd: None,
                 live_observation: None,
                 direct_observation: Arc::new(Mutex::new(())),
                 notice_delivered: false,
                 factory: false,
                 factory_task_busy: None,
                 refine_child: false,
+                hidden: false,
+                review_child: false,
+                review_attempt_snapshots: Vec::new(),
+                review_repair_active: false,
                 retirement: Retirement::live(),
                 session_file: None,
+                current_status: None,
+                current_error: None,
+                current_status_stamp: None,
+                display_generation: 0,
                 last_emitted_status: None,
+                last_published_outcome: None,
+                outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                 rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             })));
     }
@@ -789,6 +1427,83 @@ impl SupervisorChildSessions {
         self.inner.cancel_child_run(child_id).await
     }
 
+    /// Every reviewer child this parent tracks, with its last activity.
+    pub async fn review_child_sessions(&self) -> Vec<ChildSessionActivity> {
+        self.child_sessions(true).await
+    }
+
+    /// Every visible child this parent tracks, with its last activity.
+    async fn child_sessions(&self, review_only: bool) -> Vec<ChildSessionActivity> {
+        let records = self.inner.children.lock().await.clone();
+        let now = now_ms();
+        let mut sessions = Vec::new();
+        for record in records {
+            let record = record.lock().await;
+            if review_only {
+                if !record.review_child {
+                    continue;
+                }
+            } else if record.hidden {
+                continue;
+            }
+            let running = record.run.is_running() || record.review_repair_active;
+            sessions.push(ChildSessionActivity {
+                rlm_child_id: record.rlm_child_id.clone(),
+                running,
+                last_activity_at: record.run.ended_at_ms().unwrap_or(if running {
+                    now
+                } else {
+                    record.started_at_ms
+                }),
+            });
+        }
+        sessions
+    }
+
+    /// Remove inactive reviewer children older than `hours`.
+    pub async fn cleanup_inactive_review_children(&self, hours: u64) -> ChildCleanupReport {
+        self.cleanup_inactive_children_scoped(hours, true).await
+    }
+
+    /// Remove inactive visible children older than `hours`.
+    pub async fn cleanup_inactive_children(&self, hours: u64) -> ChildCleanupReport {
+        self.cleanup_inactive_children_scoped(hours, false).await
+    }
+
+    async fn cleanup_inactive_children_scoped(
+        &self,
+        hours: u64,
+        review_only: bool,
+    ) -> ChildCleanupReport {
+        let mut report = ChildCleanupReport::default();
+        let cutoff = now_ms().saturating_sub(hours.saturating_mul(3_600_000));
+        for session in self.child_sessions(review_only).await {
+            if session.running {
+                report.skipped_running += 1;
+                continue;
+            }
+            if session.last_activity_at > cutoff {
+                report.skipped_recent += 1;
+                continue;
+            }
+            match self.delete_inactive_subagent(&session.rlm_child_id).await {
+                Ok("deleted") => {
+                    report.removed += 1;
+                    report.removed_child_ids.push(session.rlm_child_id);
+                }
+                Ok("running") => report.skipped_running += 1,
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!(
+                        "pa-daemon: inactive child cleanup for {} failed: {error:#}",
+                        session.rlm_child_id
+                    );
+                }
+            }
+        }
+        report
+    }
+
     /// Delete one inactive child by id: `"running"` while work is in flight,
     /// `"deleted"` once torn down, `"not_found"` for an unknown id.
     ///
@@ -820,12 +1535,22 @@ impl SupervisorChildSessions {
             replied_since_task: Some(record.replied_since_task),
             progress_note: record.progress_note.clone(),
             label: (!record.label.is_empty()).then(|| record.label.clone()),
-            last_activity_at: Some(record.started_at_ms),
+            last_activity_at: Some(record.run.ended_at_ms().unwrap_or_else(|| {
+                if running {
+                    now_ms()
+                } else {
+                    record.started_at_ms
+                }
+            })),
             activity_stale_ms: None,
         }
     }
 
-    fn collect_result(record: &ChildRecord) -> RlmChildResult {
+    /// The collect envelope of one live record. `board_posts` is the
+    /// child's contribution count on the tree's swarm board, read once
+    /// per collect call by the caller (the inner registry's
+    /// `board_contributions`).
+    fn collect_result(record: &ChildRecord, board_posts: Option<u64>) -> RlmChildResult {
         RlmChildResult {
             rlm_child_id: record.rlm_child_id.clone(),
             session_name: Some(record.session_name.clone()),
@@ -849,7 +1574,11 @@ impl SupervisorChildSessions {
                     .unwrap_or_else(now_ms)
                     .saturating_sub(record.started_at_ms),
             ),
-            tool_use_count: record.tool_use_count,
+            tool_uses: record.tool_use_count,
+            input_tokens: record.input_tokens,
+            output_tokens: record.output_tokens,
+            cost_usd: record.cost_usd,
+            board_posts,
             replied_since_task: Some(record.replied_since_task),
         }
     }
@@ -868,9 +1597,41 @@ impl SupervisorChildSessions {
             answer_text: None,
             error: Some(deleted.error.clone()),
             duration_ms: Some(now_ms().saturating_sub(deleted.started_at_ms)),
-            tool_use_count: None,
+            tool_uses: None,
+            input_tokens: None,
+            output_tokens: None,
+            cost_usd: None,
+            board_posts: None,
             replied_since_task: None,
         }
+    }
+}
+
+/// Update `record.active_session_id` when a live worker summary (returned via
+/// `get_state` or the session roster after a worker replacement) reports a new
+/// active session ID for the same durable session.
+fn reconcile_child_active_session_id(record: &mut ChildRecord, summary: &Value) {
+    let Some(live_id) = summary
+        .get("activeSessionId")
+        .or_else(|| summary.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return;
+    };
+    if let (Some(expected_session_id), Some(observed_session_id)) = (
+        record.session_id.as_deref(),
+        summary
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty()),
+    ) {
+        if expected_session_id != observed_session_id {
+            return;
+        }
+    }
+    if record.active_session_id != live_id {
+        record.active_session_id = live_id.to_string();
     }
 }
 
@@ -881,15 +1642,22 @@ impl SupervisorChildSessionsInner {
     /// notice is delivered. Returns whether the run is settled: a run that a
     /// refused cancel rolled back to running fires nothing.
     pub(crate) async fn fire_settle_hook(&self, record: &Arc<Mutex<ChildRecord>>) -> bool {
-        {
+        let hidden = {
             let mut record = record.lock().await;
             record.run.apply(RunEvent::Funnel);
             if !record.run.funnel_fired() {
                 return false;
             }
-        }
+            record.hidden
+        };
         self.refresh_running().await;
         self.settle_notify.notify_waiters();
+        // A hidden review child settles its own caller's wait, not the
+        // parent's continuation: firing the hook here would release a goal
+        // or latch the parent's turn while the review is still running.
+        if hidden {
+            return true;
+        }
         let hook = self
             .settle_hook
             .lock()
@@ -914,7 +1682,10 @@ impl SupervisorChildSessionsInner {
     /// registry after every change that preceded it.
     pub(crate) async fn refresh_running(&self) {
         let children = self.children.lock().await;
-        let running = any_unsettled(&children).await;
+        let (all, visible) = unsettled_counts(&children).await;
+        self.active_count
+            .store(visible, std::sync::atomic::Ordering::Relaxed);
+        let running = all > 0;
         self.running.send_if_modified(|current| {
             let changed = *current != running;
             *current = running;
@@ -924,24 +1695,29 @@ impl SupervisorChildSessionsInner {
 
     /// The supervisor's pushed worker roster (`list_agent_peers`): one
     /// in-memory read per roster call, no child-worker round trip. `None`
-    /// when no child is live (settled rows keep their cached values), or
     /// when the supervisor is unreachable: the rows keep the last observed
-    /// values instead of failing the read.
+    /// values instead of failing the read. `include_idle` keeps the roster
+    /// read for settled rows too (the display-status join needs a child
+    /// that was retasked after its spawn run settled); the ordinary
+    /// agent-message/list path leaves it false.
     pub(super) async fn child_roster_rows(
         &self,
         records: &[Arc<Mutex<ChildRecord>>],
+        include_idle: bool,
     ) -> Option<Vec<Value>> {
-        let running = async {
-            for record in records {
-                if record.lock().await.run.is_running() {
-                    return true;
+        if !include_idle {
+            let running = async {
+                for record in records {
+                    if record.lock().await.run.is_running() {
+                        return true;
+                    }
                 }
+                false
             }
-            false
-        }
-        .await;
-        if !running {
-            return None;
+            .await;
+            if !running {
+                return None;
+            }
         }
         let data = self
             .link
@@ -957,6 +1733,122 @@ impl SupervisorChildSessionsInner {
                 .cloned()
                 .unwrap_or_default(),
         )
+    }
+
+    /// The tree's swarm-board contribution counts for one `rlm.collect`:
+    /// the board file read once off-thread, each authoring session's
+    /// posts-plus-votes total keyed by durable session id, so the
+    /// per-child lookup stays O(1). `None` when the parent session file
+    /// resolves no board (no durable file, or the tree never wrote one).
+    pub(super) async fn board_contributions(
+        &self,
+    ) -> Option<std::collections::HashMap<String, u64>> {
+        let explicit_board = self
+            .board_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let session_file = self
+            .identity
+            .lock()
+            .expect("identity lock")
+            .session_file
+            .clone();
+        if explicit_board.is_none() && session_file.is_none() {
+            return None;
+        }
+        tokio::task::spawn_blocking(move || {
+            let board = explicit_board.or_else(|| {
+                session_file.as_deref().and_then(|file| {
+                    pa_core::session_engine::swarm_board::swarm_board_path(Some(
+                        std::path::Path::new(file),
+                    ))
+                })
+            })?;
+            pa_core::session_engine::swarm_board::board_contribution_counts(&board)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Refresh one child's display status from the live roster and its
+    /// durable session file. `roster` is `None` only when the supervisor
+    /// read failed; a live row that reads busy wins over any cached
+    /// verdict. A terminal status is cached by the session file's
+    /// `(mtime, len)` so the three-second Subagents poll does not re-read an
+    /// unchanged transcript.
+    pub(super) async fn refresh_display_status(
+        &self,
+        record: &Arc<Mutex<ChildRecord>>,
+        roster: Option<&[Value]>,
+    ) {
+        let (rlm_child_id, active_session_id, session_file, running, generation) = {
+            let record = record.lock().await;
+            (
+                record.rlm_child_id.clone(),
+                record.active_session_id.clone(),
+                record.session_file.clone().filter(|path| !path.is_empty()),
+                record.run.is_running(),
+                record.display_generation,
+            )
+        };
+        if running {
+            return;
+        }
+        if let Some(rows) = roster {
+            if let Some(row) = rows.iter().find(|row| {
+                row.get("rlmChildId").and_then(Value::as_str) == Some(rlm_child_id.as_str())
+                    || row.get("activeSessionId").and_then(Value::as_str)
+                        == Some(active_session_id.as_str())
+            }) {
+                if lifecycle::child_busy_flags(row) {
+                    let mut record = record.lock().await;
+                    if record.display_generation == generation {
+                        record.set_current_status("running", None);
+                    }
+                    return;
+                }
+            }
+        }
+        let Some(path) = session_file else {
+            fall_back_to_run_status(record, generation).await;
+            return;
+        };
+        let Some(stamp) = session_file_stamp(&path) else {
+            fall_back_to_run_status(record, generation).await;
+            return;
+        };
+        {
+            let record = record.lock().await;
+            if record.display_generation != generation {
+                return;
+            }
+            if record.current_status_stamp == Some(stamp) && record.current_status.is_some() {
+                return;
+            }
+        }
+        let outcome = tokio::task::spawn_blocking(move || {
+            lifecycle::last_assistant_display_status_from_file(&path)
+        })
+        .await
+        .ok()
+        .flatten();
+        let mut record = record.lock().await;
+        if record.display_generation != generation || record.run.is_running() {
+            return;
+        }
+        record.current_status_stamp = Some(stamp);
+        if let Some((status, error)) = outcome {
+            record.set_current_status(status, error);
+        } else {
+            // No assistant row yet: keep the spawn run's verdict explicit
+            // so the cached stamp also suppresses repeated empty reads.
+            let status = record.run.status();
+            let error = record.run.error().map(str::to_string);
+            record.set_current_status(status, error);
+        }
+        record.current_status_stamp = Some(stamp);
     }
 
     /// Merge both read paths by the worker's captured counter, not response
@@ -1011,17 +1903,60 @@ impl SupervisorChildSessionsInner {
             if observation.worker_instance_id != previous.worker_instance_id {
                 record.progress_note = None;
                 record.tool_use_count = None;
+                record.input_tokens = None;
+                record.output_tokens = None;
+                record.cost_usd = None;
             }
         }
+        reconcile_child_active_session_id(&mut record, summary);
         if let Some(note) = summary.get("progressNote").and_then(Value::as_str) {
             record.progress_note = Some(note.to_string());
         }
         // An omitted count is zero, including after a session replacement.
         record.tool_use_count = summary.get("toolUseCount").and_then(Value::as_u64);
+        // The summary's own-usage fold (`inputTokens`/`outputTokens`/`cost`)
+        // is the per-child token telemetry the collect envelope serves; an
+        // omitted object means no billable work was observed yet.
+        let usage = summary.get("usage").filter(|usage| !usage.is_null());
+        record.input_tokens = usage
+            .and_then(|usage| usage.get("inputTokens"))
+            .and_then(Value::as_u64);
+        record.output_tokens = usage
+            .and_then(|usage| usage.get("outputTokens"))
+            .and_then(Value::as_u64);
+        record.cost_usd = usage
+            .and_then(|usage| usage.get("cost"))
+            .and_then(Value::as_f64);
         record.live_observation = Some(observation);
+        // A live busy summary is the authoritative "currently running"
+        // signal for a child retasked after its spawn run settled. The
+        // terminal status still comes from the session file.
+        if lifecycle::child_busy_flags(summary) {
+            record.set_current_status("running", None);
+        }
+    }
+
+    /// Attempt a single serialized `worker_child_outcome` delivery for one child.
+    /// Returns `true` when the latest outcome for the current registration epoch
+    /// is acknowledged (either already published or just delivered) and `false`
+    /// when the RPC failed.
+    #[cfg(test)]
+    pub(crate) async fn publish_child_outcome_once(
+        &self,
+        record: &Arc<Mutex<ChildRecord>>,
+    ) -> bool {
+        if self.worker_token.is_empty() || self.link.socket_path().as_os_str().is_empty() {
+            return true;
+        }
+        publish_child_outcome_once_with(&self.link, &self.worker_token, &self.outcome_epoch, record)
+            .await
     }
 
     pub(crate) async fn emit_child_update(&self, record: &Arc<Mutex<ChildRecord>>) {
+        if record.lock().await.hidden {
+            return;
+        }
+        self.outcome_queue.push();
         let sink = self
             .child_update_sink
             .lock()
@@ -1032,7 +1967,7 @@ impl SupervisorChildSessionsInner {
         };
         let row = {
             let mut record = record.lock().await;
-            let status = record.run.status();
+            let status = record.display_status();
             if record.last_emitted_status == Some(status) {
                 return;
             }
@@ -1110,3 +2045,6 @@ mod watch_tests;
 /// so the reservation's lifecycle is observable.
 #[cfg(test)]
 mod spawn_name_reservation_tests;
+
+#[cfg(test)]
+mod subagent_effort_tests;

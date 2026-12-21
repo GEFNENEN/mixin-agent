@@ -69,14 +69,15 @@ gh() {
 
 
 def fixture():
+    """Synthetic fixture matching the live PostHog TrendsQuery top-level item shape."""
     days = [(DAY - timedelta(days=offset)).isoformat() for offset in (30, 7, 1, 0)]
+    labels = [f"{d.day}-{d:%b}-{d.year}" for d in (DAY - timedelta(days=offset) for offset in (30, 7, 1, 0))]
     values = ([20, 50, 80, 100], [120, 200, 220, 300], [500, 600, 650, 700],
               [1000, 2000, 3000, 4000], [100, 100, 100, 100], [70, 80, 90, 95])
     return {"results": [
-        {"action": {"id": series["event"], "order": order,
-                    "custom_name": series["custom_name"], "math": series["math"],
-                    "math_property": series.get("math_property")},
-         "days": days[:], "data": list(values[order])}
+        {"count": sum(values[order]), "custom_name": series["custom_name"],
+         "data": list(values[order]), "days": days[:],
+         "label": series["event"], "labels": labels[:], "order": order}
         for order, series in enumerate(stats.build_query(DAY)["series"])
     ]}
 
@@ -96,6 +97,17 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(points["DAU"][DAY], 100)
         self.assertEqual(points["Successful runs"][DAY], 95)
 
+    def test_missing_top_level_metadata_reports_safe_structure(self):
+        response = fixture()
+        response["results"][0] = {"data": [999], "days": ["2026-10-05"]}
+        with self.assertRaises(stats.ReportError) as raised:
+            stats.parse_results(response, DAY)
+        message = str(raised.exception)
+        self.assertIn("unexpected metric shape", message)
+        self.assertIn("index=0", message)
+        self.assertIn("keys=['data', 'days']", message)
+        self.assertNotIn("999", message)
+
     def test_rejects_missing_or_malformed_data(self):
         mutations = [
             lambda r: r["results"].pop(),
@@ -106,8 +118,8 @@ class ReportTests(unittest.TestCase):
             lambda r: r["results"][0]["data"].__setitem__(0, float("nan")),
             lambda r: r["results"][0]["data"].__setitem__(0, -1),
             lambda r: r["results"][0]["data"].__setitem__(0, 1.5),
-            lambda r: r["results"][0]["action"].__setitem__("order", 1),
-            lambda r: r["results"][3]["action"].__setitem__("math_property", "cost"),
+            lambda r: r["results"][0].__setitem__("order", 1),
+            lambda r: r["results"][0].__setitem__("custom_name", "Wrong"),
             lambda r: r["results"][5]["data"].__setitem__(0, 101),
             lambda r: r.update(query_status={"complete": False}),
             lambda r: r.update(error="query failed"),

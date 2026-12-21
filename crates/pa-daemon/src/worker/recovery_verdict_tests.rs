@@ -108,7 +108,8 @@ async fn a_bash_completion_notice_admits_the_steering_lane_with_busy_evidence() 
         "the notice carries its pid: {row}"
     );
     assert!(
-        item.message.starts_with("[bash-done pid:4321 exit:0]"),
+        item.message
+            .starts_with("<harness_notice kind=\"bash_completed\" pid=\"4321\" exit_code=\"0\">"),
         "the turn runs on the notice content: {item:?}"
     );
     assert!(
@@ -134,7 +135,7 @@ async fn a_bash_completion_notice_admits_the_steering_lane_with_busy_evidence() 
     .expect("the admission flushed its snapshot");
     assert_eq!(
         steering[0].message,
-        "[bash-done pid:4321 exit:0]\n\nCommand: \"sleep 12; echo RW_WAKE_DONE\""
+        "<harness_notice kind=\"bash_completed\" pid=\"4321\" exit_code=\"0\">\nCommand: \"sleep 12; echo RW_WAKE_DONE\"\n</harness_notice>"
     );
     let _ = std::fs::remove_dir_all(worker.config.socket_path.parent().unwrap());
 }
@@ -232,6 +233,14 @@ async fn bash_consumed_withdraws_the_undelivered_notice_and_settles() {
 async fn cancelled_admission_drop_settles_the_verdict() {
     let worker = created_worker_with_journal().await;
     worker.dispatch("clear_queue", &json!({})).await;
+    // The input pause parks the runner, so the admitted prompt stays queued.
+    let pause = worker
+        .dispatch(
+            "acquire_session_input_pause",
+            &json!({ "activeSessionId": "target-session", "leaseKey": "verdict", "clientId": "test" }),
+        )
+        .await;
+    assert!(pause.success, "pause failed: {pause:?}");
     let admitted = worker
         .dispatch("prompt", &json!({ "admissionId": "a1", "message": "go" }))
         .await;

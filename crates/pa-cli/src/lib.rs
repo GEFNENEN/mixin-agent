@@ -16,6 +16,8 @@
 // Internal ported modules are crate-private: the only public API is the
 // runtime boundary below (see crates/pa-cli/README.md).
 pub(crate) mod args;
+pub(crate) mod chatgpt_login;
+pub(crate) mod clean_kernel_state;
 pub(crate) mod client_settings;
 pub(crate) mod client_traces;
 pub(crate) mod client_update;
@@ -33,6 +35,7 @@ pub(crate) mod factory_dir_command;
 pub(crate) mod file_processor;
 pub(crate) mod global_flags;
 pub(crate) mod headless_autonomous;
+pub(crate) mod hindsight_hook_command;
 pub(crate) mod incident;
 pub(crate) mod initial_message;
 pub(crate) mod installer_update;
@@ -47,6 +50,7 @@ pub(crate) mod prompt_command;
 pub(crate) mod provider_login;
 pub(crate) mod public_command;
 pub(crate) mod self_update;
+pub(crate) mod session_clean;
 pub(crate) mod session_export;
 pub(crate) mod sessions_table_format;
 pub(crate) mod skills_command;
@@ -58,6 +62,7 @@ pub(crate) mod traces_login;
 /// into the `prime-agent` binary, plus the entry point that drives it.
 pub use mode::{AppMode, MissingSubsystem, RunOptions, Runtime, UnavailableRuntime};
 pub(crate) mod piped_stdin;
+pub(crate) mod print_auto_retry;
 pub(crate) mod print_autonomous;
 pub(crate) mod print_boundary;
 pub(crate) mod print_daemon;
@@ -89,6 +94,12 @@ pub fn main_with_runtime(args: &[String], runtime: &dyn mode::Runtime) -> i32 {
 
 fn main_impl(args: &[String], runtime: &dyn mode::Runtime) -> Result<i32, String> {
     use std::io::IsTerminal;
+
+    // The hidden Hindsight hook entry runs before any startup work so its
+    // stdout carries the hook JSON and nothing else.
+    if args.first().map(String::as_str) == Some("hindsight-hook") {
+        return Ok(crate::hindsight_hook_command::run(&args[1..]));
+    }
 
     // Telemetry reports the version `--version` prints: the beta channel
     // restamps only the packaged manifest, never the compiled-in version.

@@ -52,7 +52,6 @@ fn continue_with(args: Vec<String>) -> PublicCommandResult {
         exit_code: None,
     }
 }
-use std::io::IsTerminal as _;
 
 /// The error message used when a routed command needs a runtime subsystem that is not linked into
 /// this build yet.
@@ -181,6 +180,9 @@ pub fn handle_public_command(args: &[String]) -> PublicCommandResult {
         "schedule" => run_nested_agent_command("schedule", "cron", &rest),
         "status" => run_status(&rest),
         "doctor" => run_doctor(&rest),
+        "clean-kernel-state" => {
+            handled_with_exit(crate::clean_kernel_state::run_clean_kernel_state(&rest))
+        }
         "telemetry" => run_telemetry(&rest),
         "incident" => run_incident_command(&rest),
         "shutdown" => run_shutdown(&rest),
@@ -188,7 +190,23 @@ pub fn handle_public_command(args: &[String]) -> PublicCommandResult {
         "mcp" => run_mcp(&rest),
         "update" => run_update(&rest),
         "model" => rewrite_nested_command("model", "list", "--list-models", &rest),
-        "session" => rewrite_nested_command("session", "export", "--export", &rest),
+        "session" => {
+            // `clean` is a second subcommand beside `export`, so the single
+            // `rewrite_nested_command` path (which rewrites to one internal
+            // flag) no longer covers the whole namespace.
+            if rest.first().map(String::as_str) == Some("clean") {
+                let code =
+                    match crate::session_clean::run(&rest[1..], &crate::config::get_agent_dir()) {
+                        Ok(code) => code,
+                        Err(error) => {
+                            eprintln!("Error: {error}");
+                            1
+                        }
+                    };
+                return handled_with_exit(code);
+            }
+            rewrite_nested_command("session", "export", "--export", &rest)
+        }
         "prompt" => handled_with_exit(crate::prompt_command::run_prompt_command(&rest)),
         "skills" => handled_with_exit(crate::skills_command::run_skills_command(&rest)),
         "factory" => handled_with_exit(crate::factory_command::run_factory_command(&rest)),
@@ -361,22 +379,11 @@ fn validate_schedule_args(args: &[String]) -> bool {
 fn parse_update_options(args: &[String]) -> Option<crate::self_update::SelfUpdateOptions> {
     let mut invocation = crate::self_update::SelfUpdateOptions::default();
     let mut index = 0;
-    let mut channel: Option<&str> = None;
     while index < args.len() {
         let arg = args[index].as_str();
         match arg {
             "--force" => invocation.force = true,
             "--rollback" => invocation.rollback = true,
-            "--nightly" | "--stable" => {
-                if channel.is_some() && channel != Some(arg) {
-                    fail(
-                        "--nightly and --stable are exclusive.",
-                        Some("Pick one update channel.".to_string()),
-                    );
-                    return None;
-                }
-                channel = Some(arg);
-            }
             "--archive" | "--source" => {
                 let value = match args.get(index + 1) {
                     Some(value) if !value.starts_with('-') => value.clone(),
@@ -405,23 +412,11 @@ fn parse_update_options(args: &[String]) -> Option<crate::self_update::SelfUpdat
         }
         index += 1;
     }
-    invocation.channel = match channel {
-        Some("--nightly") => Some(pa_core::update::version::UpdateChannel::Nightly),
-        Some("--stable") => Some(pa_core::update::version::UpdateChannel::Stable),
-        _ => None,
-    };
     if invocation.archive.is_some() {
         if invocation.rollback {
             fail(
                 "--archive and --rollback are exclusive.",
                 Some("Run them separately.".to_string()),
-            );
-            return None;
-        }
-        if invocation.channel.is_some() {
-            fail(
-                "--archive ignores the channel flags.",
-                Some("A direct install does not resolve a channel.".to_string()),
             );
             return None;
         }
@@ -663,36 +658,39 @@ fn is_self_update_source(source: &str) -> bool {
     source == "self" || source == "pi" || source == APP_NAME
 }
 
-/// A `--check` invocation: `--check` (or `--version`) with at most one
-/// `--nightly` / `--stable`. `None` when the arguments are not a check.
+/// A `--check` invocation: `--check` (or `--version`) alone. `None` when the
+/// arguments are not a check.
 fn check_invocation(args: &[String]) -> Option<crate::installer_update::UpdateOptions> {
-    use pa_core::update::version::UpdateChannel;
     let mut check = false;
-    let mut channel = None;
     for arg in args {
         match arg.as_str() {
             "--check" | "--version" => check = true,
-            "--nightly" if channel.is_none() => channel = Some(UpdateChannel::Nightly),
-            "--stable" if channel.is_none() => channel = Some(UpdateChannel::Stable),
             _ => return None,
         }
     }
-    check.then_some(crate::installer_update::UpdateOptions {
-        check: true,
-        channel,
-    })
+    check.then_some(crate::installer_update::UpdateOptions { check: true })
 }
 
 fn run_update(args: &[String]) -> PublicCommandResult {
-    // `--check` (alias `--version`) reports without installing, optionally
-    // for one channel flag; mixed with anything else the parse below
-    // rejects it.
+    // `--check` (alias `--version`) reports without installing; mixed with
+    // anything else the parse below rejects it.
     if let Some(options) = check_invocation(args) {
         return handled_with_exit(crate::installer_update::run(&options));
     }
     let Some(options) = parse_update_options(args) else {
         return handled_failed();
     };
+    // The self-update hold (settings `updateGuard`): a held build refuses
+    // every install mode below (rollback/archive included); `--check`
+    // returned above and still reports new versions.
+    if let Some(refusal) = crate::self_update::update_guard_refusal() {
+        return fail(
+            &refusal,
+            Some(format!(
+                "\"{APP_NAME} update --check\" still reports available versions."
+            )),
+        );
+    }
     // `--rollback` and `--archive` on an installer install run the bundled
     // installer; any other binary stays on the managed-install flow.
     if options.rollback || options.archive.is_some() {
@@ -705,18 +703,9 @@ fn run_update(args: &[String]) -> PublicCommandResult {
                     ),
                 );
             }
-            if options.channel.is_some() {
-                return fail(
-                    "--nightly and --stable do not apply to --rollback or --archive.",
-                    Some(format!(
-                        "Switch channels with \"{APP_NAME} update --nightly\" or \"--stable\"."
-                    )),
-                );
-            }
-            // The CLI's --force is the nightly-switch confirmation skip;
-            // the installer's own forced daemon stop is a different flag
-            // the funnel never forwards either — so the local modes refuse
-            // it instead of silently dropping it.
+            // The installer's own forced daemon stop is a different flag the
+            // funnel never forwards either — so the local modes refuse
+            // --force instead of silently dropping it.
             if options.force {
                 return fail(
                     "--force does not apply to --rollback or --archive.",
@@ -731,22 +720,6 @@ fn run_update(args: &[String]) -> PublicCommandResult {
             ));
         }
     }
-    let persisted_wire = std::env::current_dir()
-        .ok()
-        .and_then(|cwd| {
-            pa_core::settings::SettingsManager::create(&cwd, crate::config::get_agent_dir())
-                .get_update_channel()
-        })
-        .map(crate::self_update::settings_channel_wire_name)
-        .map(str::to_string);
-    if let Some(abort_code) = crate::self_update::confirm_nightly_switch(
-        options.force,
-        options.channel,
-        persisted_wire.as_deref(),
-        std::io::stdin().is_terminal(),
-    ) {
-        return handled_with_exit(abort_code);
-    }
     // A Rust archive activated by a historical TS installer still belongs
     // to that managed root. Keep using its atomic launcher activation so a
     // custom root/public-bin pair is not silently replaced by ~/.local.
@@ -755,10 +728,7 @@ fn run_update(args: &[String]) -> PublicCommandResult {
         .and_then(|exe| pa_core::update::install::install_root_of(&exe))
         .is_some();
     if !managed_install && !options.rollback && options.archive.is_none() {
-        let update = crate::installer_update::UpdateOptions {
-            check: false,
-            channel: options.channel,
-        };
+        let update = crate::installer_update::UpdateOptions { check: false };
         return handled_with_exit(crate::installer_update::run(&update));
     }
     if options.archive.is_some() && options.source.is_none() {
@@ -770,7 +740,7 @@ fn run_update(args: &[String]) -> PublicCommandResult {
             ),
         );
     }
-    handled_with_exit(crate::self_update::run(&options, persisted_wire.as_deref()))
+    handled_with_exit(crate::self_update::run(&options))
 }
 
 fn run_attach(rest: &[String]) -> PublicCommandResult {
@@ -1026,26 +996,17 @@ mod update_options_tests {
     }
 
     #[test]
-    fn check_combines_with_one_channel_flag() {
-        use pa_core::update::version::UpdateChannel;
-        let channel = |args: &[&str]| {
+    fn check_takes_no_other_flags() {
+        let check = |args: &[&str]| {
             let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
-            check_invocation(&args).map(|options| options.channel)
+            check_invocation(&args).is_some()
         };
-        assert_eq!(channel(&["--check"]), Some(None));
-        assert_eq!(
-            channel(&["--nightly", "--version"]),
-            Some(Some(UpdateChannel::Nightly))
-        );
-        assert_eq!(
-            channel(&["--check", "--stable"]),
-            Some(Some(UpdateChannel::Stable))
-        );
-        assert_eq!(channel(&[]), None);
-        assert_eq!(channel(&["--nightly"]), None);
-        assert_eq!(channel(&["--check", "--nightly", "--stable"]), None);
-        assert_eq!(channel(&["--check", "--force"]), None);
-        assert_eq!(channel(&["--check", "--rollback"]), None);
+        assert!(check(&["--check"]));
+        assert!(check(&["--version"]));
+        assert!(!check(&[]));
+        assert!(!check(&["--nightly"]));
+        assert!(!check(&["--check", "--force"]));
+        assert!(!check(&["--check", "--rollback"]));
     }
 
     #[test]
@@ -1063,15 +1024,9 @@ mod update_options_tests {
     fn parses_the_ts_booleans() {
         let invocation = parse(&["--force"]).unwrap();
         assert!(invocation.force && !invocation.rollback);
-        assert_eq!(invocation.channel, None);
         assert_eq!(invocation.archive, None);
-        let invocation = parse(&["--nightly"]).unwrap();
-        assert_eq!(
-            invocation.channel,
-            Some(pa_core::update::version::UpdateChannel::Nightly)
-        );
-        assert!(parse(&["--nightly", "--stable"]).is_none());
         assert!(parse(&["--unknown"]).is_none());
+        assert!(parse(&["--nightly"]).is_none());
     }
 
     #[test]
@@ -1108,15 +1063,7 @@ mod update_options_tests {
         ])
         .is_none());
         assert!(parse(&["--source", "https://example.com"]).is_none());
-        // The direct install is exclusive with the channel and rollback.
-        assert!(parse(&[
-            "--archive",
-            "/tmp/payload",
-            "--source",
-            "https://example.com",
-            "--nightly"
-        ])
-        .is_none());
+        // The direct install is exclusive with rollback.
         assert!(parse(&[
             "--archive",
             "/tmp/payload",

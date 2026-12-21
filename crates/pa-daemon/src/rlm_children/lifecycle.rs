@@ -3,16 +3,17 @@
 //! spawn-admission outbox types (`CreatedSessionIds`, `CreatedChild`).
 use pa_core::session_engine::rlm_host::RlmSpawnKind;
 use pa_core::session_engine::semantic_edges::ChildCancelledReason;
+use tokio_util::sync::CancellationToken;
 
 use super::run_state::{RunEvent, RunVerdict};
 use super::{
     anyhow, cap_text, compact_rlm_text, create_rlm_child_failure_message,
     create_rlm_child_terminal_notice, json, now_ms, Arc, ChildCloseReason, ChildObservationSource,
     ChildRecord, Context, CustomMessage, DaemonCommand, DaemonSessionLifecycle, Duration, Map,
-    Mutex, ParentIdentity, Path, PromptInput, RefineChildOutcome, Result, RlmChildTerminalNotice,
-    SupervisorChildSessionsInner, Value, ANSWER_TEXT_MAX_CHARS, CREATE_TIMEOUT_MS,
-    IDLE_WAIT_GRACE_MS, KILL_TIMEOUT_MS, NOTICE_DELIVERY_TIMEOUT_MS, PROMPT_TIMEOUT_MS,
-    RUNTIME_METADATA_PROMPT_MAX, STATE_TIMEOUT_MS, WATCH_MAX_UNREACHABLE_POLLS,
+    Mutex, ParentIdentity, Path, PromptInput, RefineChildOutcome, Result, ReviewRepairRun,
+    RlmChildTerminalNotice, SupervisorChildSessionsInner, Value, ANSWER_TEXT_MAX_CHARS,
+    CREATE_TIMEOUT_MS, IDLE_WAIT_GRACE_MS, KILL_TIMEOUT_MS, NOTICE_DELIVERY_TIMEOUT_MS,
+    PROMPT_TIMEOUT_MS, RUNTIME_METADATA_PROMPT_MAX, STATE_TIMEOUT_MS, WATCH_MAX_UNREACHABLE_POLLS,
     WATCH_POLL_INTERVAL_MS, WATCH_SETTLE_GRACE_MS, WATCH_WAIT_SLICE_MS,
 };
 
@@ -76,9 +77,13 @@ impl SupervisorChildSessionsInner {
         depth: u32,
         model: &str,
         thinking: Option<&str>,
+        subagent_effort: Option<pa_types::ai::SubagentEffort>,
         kind: RlmSpawnKind,
         cwd: &str,
         session_dir: &Path,
+        // The child session's explicit output cap in tokens; `None` keeps
+        // the model's own advertised budget.
+        max_output_tokens: Option<u64>,
         // The parent's in-flight turn request the child anchors to (TS
         // `spawnedByRequestId` rides the child's session options, never
         // the runtime metadata).
@@ -109,8 +114,29 @@ impl SupervisorChildSessionsInner {
         if let Some(thinking) = thinking {
             config["thinking"] = json!(thinking);
         }
+        if let Some(effort) = subagent_effort {
+            config["subagentEffort"] = json!(effort.wire_name());
+        }
+        if let Some(max_output_tokens) = max_output_tokens {
+            config["maxOutputTokens"] = json!(max_output_tokens);
+        }
+        // Every child, including the reviewer, carries its parent binding so
+        // the family graph and `agent_observe` can classify it.
         if let Some(parent_file) = &identity.session_file {
             config["parentSessionPath"] = json!(parent_file);
+        }
+        if let Some(board_path) = self
+            .board_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            config["boardPath"] = json!(board_path.to_string_lossy());
+        }
+        if kind == RlmSpawnKind::Review {
+            // The worker reads this marker to skip automatic review of the
+            // reviewer's own turns.
+            config["reviewChild"] = json!(true);
         }
         if let Some(request_id) = spawned_by_request_id {
             config["spawnedByRequestId"] = json!(request_id);
@@ -177,6 +203,7 @@ impl SupervisorChildSessionsInner {
         depth: u32,
         model: &str,
         thinking: Option<&str>,
+        subagent_effort: Option<pa_types::ai::SubagentEffort>,
         cwd: &str,
         session_dir: &Path,
         runtime_metadata: Option<Value>,
@@ -191,9 +218,11 @@ impl SupervisorChildSessionsInner {
                 depth,
                 model,
                 thinking,
+                subagent_effort,
                 RlmSpawnKind::Subagent,
                 cwd,
                 session_dir,
+                /*max_output_tokens*/ None,
                 /*spawned_by_request_id*/ None,
                 runtime_metadata,
                 identity,
@@ -380,8 +409,25 @@ impl SupervisorChildSessionsInner {
     /// queued, or its own children still running - so a child stays
     /// running while any descendant does). `Err` means the child cannot be
     /// reached right now.
-    pub(super) async fn child_busy(&self, active_session_id: &str) -> Result<bool> {
-        let state = self.child_state(active_session_id, false).await?;
+    pub(super) async fn child_busy(&self, record: &Arc<Mutex<ChildRecord>>) -> Result<bool> {
+        let direct_observation = Arc::clone(&record.lock().await.direct_observation);
+        let _direct = direct_observation.lock().await;
+        self.child_busy_under_direct_lock(record).await
+    }
+
+    async fn child_busy_under_direct_lock(&self, record: &Arc<Mutex<ChildRecord>>) -> Result<bool> {
+        let active_session_id = record.lock().await.active_session_id.clone();
+        let request_order = self
+            .observation_requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let state = self.child_state(&active_session_id, false).await?;
+        self.observe_live_state(
+            record,
+            &state,
+            request_order,
+            ChildObservationSource::Direct,
+        )
+        .await;
         Ok(child_busy_flags(&state))
     }
 
@@ -406,7 +452,7 @@ impl SupervisorChildSessionsInner {
 
     /// The child's last assistant text: the live worker's answer, else the
     /// durable session file's last assistant row (the worker is gone).
-    async fn last_assistant_text(
+    pub(super) async fn last_assistant_text(
         &self,
         active_session_id: &str,
         session_file: Option<String>,
@@ -450,6 +496,364 @@ impl SupervisorChildSessionsInner {
             .await;
     }
 
+    /// Capture one repair attempt's final-assistant-text snapshot from the
+    /// durable session file and freeze it on the reviewer child record.
+    async fn capture_review_repair_snapshot(
+        &self,
+        record: &Arc<Mutex<ChildRecord>>,
+        session_file: Option<String>,
+        boundary_lines: usize,
+        marker: &str,
+    ) -> Vec<String> {
+        let texts = match session_file.filter(|path| !path.is_empty()) {
+            Some(path) => {
+                let marker = marker.to_string();
+                tokio::task::spawn_blocking(move || {
+                    review_attempt_texts_from_file(&path, boundary_lines, Some(&marker))
+                })
+                .await
+                .unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
+        let mut record = record.lock().await;
+        record.review_attempt_snapshots.push(texts.clone());
+        texts
+    }
+
+    async fn abort_review_child_turn(
+        &self,
+        record: &Arc<Mutex<ChildRecord>>,
+        active_session_id: &str,
+    ) {
+        let abort = DaemonCommand::Abort {
+            id: None,
+            active_session_id: active_session_id.to_string(),
+            scope: None,
+            rest: Map::default(),
+        };
+        let _ = self.command(&abort, KILL_TIMEOUT_MS).await;
+        {
+            let mut record = record.lock().await;
+            if record.review_child {
+                record.set_current_status("cancelled", None);
+            }
+        }
+        // Give the worker a bound to flush the aborted turn's final rows before
+        // the cancellation race snapshot reads the durable file.
+        self.wait_for_child(active_session_id, Duration::from_millis(2_000))
+            .await;
+        tokio::time::sleep(Duration::from_millis(WATCH_SETTLE_GRACE_MS)).await;
+    }
+
+    async fn cancelled_review_repair_run(
+        &self,
+        record: &Arc<Mutex<ChildRecord>>,
+        active_session_id: &str,
+        session_file: Option<String>,
+        boundary_lines: usize,
+    ) -> ReviewRepairRun {
+        self.abort_review_child_turn(record, active_session_id)
+            .await;
+        let final_texts = self
+            .capture_review_repair_snapshot(record, session_file, boundary_lines, "<format_repair>")
+            .await;
+        ReviewRepairRun {
+            final_texts,
+            cancelled: true,
+            error: None,
+        }
+    }
+
+    async fn repair_prompt_landed(session_file: Option<&str>, boundary_lines: usize) -> bool {
+        let Some(path) = session_file.filter(|path| !path.is_empty()) else {
+            return false;
+        };
+        let path = path.to_string();
+        tokio::task::spawn_blocking(move || {
+            session_file_has_marker_after(&path, boundary_lines, "<format_repair>")
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Send one `<format_repair>` message to the same reviewer child and wait
+    /// for that explicit repair attempt to settle, freezing its own final
+    /// assistant texts on the child record. Cancellation aborts the child
+    /// turn and still captures whatever it wrote before stopping, so a
+    /// proposal produced in the cancellation race can win upstream.
+    pub(super) async fn review_repair_attempt(
+        &self,
+        child_id: &str,
+        prompt: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ReviewRepairRun> {
+        let record = self.resolve_record(child_id, "child").await?;
+        {
+            let mut record = record.lock().await;
+            record.review_repair_active = true;
+        }
+        let result = self
+            .review_repair_attempt_inner(&record, prompt, cancel)
+            .await;
+        {
+            let mut record = record.lock().await;
+            record.review_repair_active = false;
+        }
+        result
+    }
+
+    async fn review_repair_attempt_inner(
+        &self,
+        record: &Arc<Mutex<ChildRecord>>,
+        prompt: &str,
+        cancel: &CancellationToken,
+    ) -> Result<ReviewRepairRun> {
+        let (active_session_id, session_file) = {
+            let record = record.lock().await;
+            (
+                record.active_session_id.clone(),
+                record.session_file.clone().filter(|path| !path.is_empty()),
+            )
+        };
+
+        // Open the attempt boundary only once the previous turn has settled.
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(ReviewRepairRun {
+                    final_texts: Vec::new(),
+                    cancelled: true,
+                    error: None,
+                });
+            }
+            let wait = self.wait_for_child(
+                &active_session_id,
+                Duration::from_millis(WATCH_WAIT_SLICE_MS),
+            );
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Ok(ReviewRepairRun {
+                        final_texts: Vec::new(),
+                        cancelled: true,
+                        error: None,
+                    });
+                }
+                () = wait => {}
+            }
+            match self.child_busy(record).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            return Ok(ReviewRepairRun {
+                                final_texts: Vec::new(),
+                                cancelled: true,
+                                error: None,
+                            });
+                        }
+                        () = tokio::time::sleep(Duration::from_millis(WATCH_SETTLE_GRACE_MS)) => {}
+                    }
+                    match self.child_busy(record).await {
+                        Ok(false) | Err(_) => break,
+                        Ok(true) => {}
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        let boundary_lines = match session_file.clone() {
+            Some(path) => tokio::task::spawn_blocking(move || session_file_line_count(&path))
+                .await
+                .unwrap_or(0),
+            None => 0,
+        };
+        if cancel.is_cancelled() {
+            return Ok(ReviewRepairRun {
+                final_texts: Vec::new(),
+                cancelled: true,
+                error: None,
+            });
+        }
+        self.prompt_child(&active_session_id, prompt, None)
+            .await
+            .context("prompt reviewer child for format repair")?;
+
+        let mut seen_busy = false;
+        let mut prestart_polls: u32 = 0;
+        let mut unreachable_polls: u32 = 0;
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(self
+                    .cancelled_review_repair_run(
+                        record,
+                        &active_session_id,
+                        session_file.clone(),
+                        boundary_lines,
+                    )
+                    .await);
+            }
+            let wait = self.wait_for_child(
+                &active_session_id,
+                Duration::from_millis(WATCH_WAIT_SLICE_MS),
+            );
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Ok(self
+                        .cancelled_review_repair_run(
+                            record,
+                            &active_session_id,
+                            session_file.clone(),
+                            boundary_lines,
+                        )
+                        .await);
+                }
+                () = wait => {}
+            }
+            let Ok(state) = self.child_state(&active_session_id, false).await else {
+                let landed =
+                    Self::repair_prompt_landed(session_file.as_deref(), boundary_lines).await;
+                if landed {
+                    break;
+                }
+                unreachable_polls += 1;
+                if unreachable_polls > WATCH_MAX_UNREACHABLE_POLLS {
+                    anyhow::bail!("reviewer child became unreachable during format repair");
+                }
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => {
+                        return Ok(self
+                            .cancelled_review_repair_run(
+                                record,
+                                &active_session_id,
+                                session_file.clone(),
+                                boundary_lines,
+                            )
+                            .await);
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(WATCH_POLL_INTERVAL_MS)) => {}
+                }
+                continue;
+            };
+            if child_busy_flags(&state) {
+                seen_busy = true;
+                prestart_polls = 0;
+                unreachable_polls = 0;
+                continue;
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    return Ok(self
+                        .cancelled_review_repair_run(
+                            record,
+                            &active_session_id,
+                            session_file.clone(),
+                            boundary_lines,
+                        )
+                        .await);
+                }
+                () = tokio::time::sleep(Duration::from_millis(WATCH_SETTLE_GRACE_MS)) => {}
+            }
+            match self.child_busy(record).await {
+                Ok(true) => {
+                    seen_busy = true;
+                }
+                Ok(false) => {
+                    let landed =
+                        Self::repair_prompt_landed(session_file.as_deref(), boundary_lines).await;
+                    if seen_busy || landed {
+                        break;
+                    }
+                    if prestart_polls >= 50 {
+                        break;
+                    }
+                    prestart_polls += 1;
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            return Ok(self
+                                .cancelled_review_repair_run(
+                                    record,
+                                    &active_session_id,
+                                    session_file.clone(),
+                                    boundary_lines,
+                                )
+                                .await);
+                        }
+                        () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                    }
+                }
+                Err(_) => {
+                    let landed =
+                        Self::repair_prompt_landed(session_file.as_deref(), boundary_lines).await;
+                    if landed {
+                        break;
+                    }
+                    unreachable_polls += 1;
+                    if unreachable_polls > WATCH_MAX_UNREACHABLE_POLLS {
+                        anyhow::bail!("reviewer child became unreachable during format repair");
+                    }
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            return Ok(self
+                                .cancelled_review_repair_run(
+                                    record,
+                                    &active_session_id,
+                                    session_file.clone(),
+                                    boundary_lines,
+                                )
+                                .await);
+                        }
+                        () = tokio::time::sleep(Duration::from_millis(
+                            WATCH_POLL_INTERVAL_MS,
+                        )) => {}
+                    }
+                }
+            }
+        }
+
+        let final_texts = self
+            .capture_review_repair_snapshot(
+                record,
+                session_file.clone(),
+                boundary_lines,
+                "<format_repair>",
+            )
+            .await;
+        let display = match session_file.clone() {
+            Some(path) => {
+                tokio::task::spawn_blocking(move || last_assistant_display_status_from_file(&path))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            None => None,
+        };
+        match display {
+            Some(("error", error)) => Ok(ReviewRepairRun {
+                final_texts,
+                cancelled: false,
+                error: Some(error.unwrap_or_else(|| "the review child failed".to_string())),
+            }),
+            Some(("cancelled", _)) => Ok(ReviewRepairRun {
+                final_texts,
+                cancelled: true,
+                error: None,
+            }),
+            _ => Ok(ReviewRepairRun {
+                final_texts,
+                cancelled: false,
+                error: None,
+            }),
+        }
+    }
+
     /// Refresh one record against its worker: settle a child whose worker ran out of work and
     /// capture its answer once; an unreachable child keeps its last known state. The same
     /// round trip observes the child's live note and tool count onto the record. Returns
@@ -461,10 +865,9 @@ impl SupervisorChildSessionsInner {
                 return false;
             }
         }
-        let (active_session_id, direct_observation, recheck_idle, session_file, running, factory) = {
+        let (direct_observation, recheck_idle, session_file, running, factory) = {
             let record = record.lock().await;
             (
-                record.active_session_id.clone(),
                 Arc::clone(&record.direct_observation),
                 !record.run.funnel_fired()
                     || matches!(record.run.verdict(), Some(RunVerdict::Cancelled(_))),
@@ -475,6 +878,7 @@ impl SupervisorChildSessionsInner {
         };
         let state = {
             let _direct = direct_observation.lock().await;
+            let active_session_id = record.lock().await.active_session_id.clone();
             let request_order = self
                 .observation_requests
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -515,7 +919,7 @@ impl SupervisorChildSessionsInner {
         if recheck_idle {
             tokio::time::sleep(Duration::from_millis(WATCH_SETTLE_GRACE_MS)).await;
             let _direct = direct_observation.lock().await;
-            if matches!(self.child_busy(&active_session_id).await, Ok(true)) {
+            if matches!(self.child_busy_under_direct_lock(record).await, Ok(true)) {
                 // The busy re-check supersedes the idle read's task flag.
                 if factory {
                     record.lock().await.factory_task_busy = Some(true);
@@ -529,9 +933,34 @@ impl SupervisorChildSessionsInner {
         // full text for the collect envelope's binding lane. A worker that
         // left after the idle read (a crash, a passivation) answers from
         // its durable file.
+        let active_session_id = record.lock().await.active_session_id.clone();
         let raw_answer = self
             .last_assistant_text(&active_session_id, session_file.clone())
             .await;
+        // The reviewer child freezes every final assistant text of its spawn
+        // run at settle (one-shot, uncapped). Later rows never change it.
+        let review_snapshot_needed = {
+            let record = record.lock().await;
+            record.review_child && record.review_attempt_snapshots.is_empty()
+        };
+        let review_final_texts = if review_snapshot_needed {
+            let mut texts = match session_file.clone().filter(|path| !path.is_empty()) {
+                Some(path) => {
+                    tokio::task::spawn_blocking(move || final_assistant_texts_from_file(&path))
+                        .await
+                        .unwrap_or_default()
+                }
+                None => Vec::new(),
+            };
+            if texts.is_empty() {
+                if let Some(text) = raw_answer.clone().filter(|text| !text.is_empty()) {
+                    texts.push(text);
+                }
+            }
+            Some(texts)
+        } else {
+            None
+        };
         // How the run's final turn ended (#3366): a run whose last model
         // call failed (a provider error, after its retries if it had any)
         // settles `error` with that text instead of a `done` with no
@@ -553,15 +982,31 @@ impl SupervisorChildSessionsInner {
             .as_deref()
             .map(|text| cap_text(text, ANSWER_TEXT_MAX_CHARS));
         let mut record = record.lock().await;
+        let display_error = final_turn_error.clone();
         // The verdict is one-shot, the answer capture is not: a first
         // capture can miss (the settle raced the worker's answer hand-off),
         // so every refresh fills a row that has no answer yet, and a
         // settled preview is never overwritten with a later miss.
-        record.run.apply(RunEvent::IdleRead { final_turn_error });
+        let settled_here = record.run.apply(RunEvent::IdleRead { final_turn_error });
+        if running && settled_here {
+            record.set_current_status(
+                if display_error.is_some() {
+                    "error"
+                } else {
+                    "done"
+                },
+                display_error,
+            );
+        }
         if (!record.answer_captured || record.answer_preview.is_none()) && answer.is_some() {
             record.answer_preview = answer;
             record.answer_text = answer_text;
             record.answer_captured = true;
+        }
+        if record.review_child && record.review_attempt_snapshots.is_empty() {
+            record
+                .review_attempt_snapshots
+                .push(review_final_texts.unwrap_or_default());
         }
         false
     }
@@ -626,7 +1071,8 @@ impl SupervisorChildSessionsInner {
                 let completed = {
                     let record = record.lock().await;
                     (matches!(record.run.verdict(), Some(RunVerdict::Done))
-                        && !record.decision_child)
+                        && !record.decision_child
+                        && !record.hidden)
                         .then(|| (record.session_dir.clone(), record.rlm_child_id.clone()))
                 };
                 if let Some((session_dir, child_id)) = completed {
@@ -662,7 +1108,7 @@ impl SupervisorChildSessionsInner {
             }
             // Still running (a timed-out slice or a re-queued continuation):
             // re-check liveness so a dead worker cannot spin the watch.
-            let busy = self.child_busy(&active_session_id).await;
+            let busy = self.child_busy(record).await;
             if busy.is_ok() {
                 unreachable_polls = 0;
             } else {
@@ -713,6 +1159,11 @@ impl SupervisorChildSessionsInner {
         };
         let (child_session_id, child_dir) = {
             let record = record.lock().await;
+            // A hidden review child has no semantic edge in the parent's
+            // session graph.
+            if record.hidden {
+                return;
+            }
             // A delete in flight owns this child's terminal edge: the
             // delete records a cancel line, so a watcher that wakes inside
             // the kill window must not append a clean return beside it.
@@ -767,6 +1218,9 @@ impl SupervisorChildSessionsInner {
         let Some(recorder) = recorder else {
             return;
         };
+        if record.lock().await.hidden {
+            return;
+        }
         let child_session_id = record.lock().await.session_id.clone();
         let Some(child_session_id) = child_session_id else {
             return;
@@ -784,6 +1238,11 @@ impl SupervisorChildSessionsInner {
     async fn deliver_settle_notice(&self, record: &Arc<Mutex<ChildRecord>>) {
         let message = {
             let mut record = record.lock().await;
+            // The review child's outcome returns to its runner through
+            // collect, never as a parent conversation row.
+            if record.hidden || record.review_child {
+                return;
+            }
             // A refinement child's end reaches its parent engine even when
             // it messaged the parent: its final message is the proposal.
             if record.notice_delivered || (record.replied_since_task && !record.refine_child) {
@@ -850,6 +1309,34 @@ impl SupervisorChildSessionsInner {
             }
             None => None,
         };
+        let review_snapshot_file = {
+            let record = record.lock().await;
+            (record.review_child && record.review_attempt_snapshots.is_empty())
+                .then(|| record.session_file.clone().filter(|path| !path.is_empty()))
+                .flatten()
+        };
+        let has_review_snapshot_gap = {
+            let record = record.lock().await;
+            record.review_child && record.review_attempt_snapshots.is_empty()
+        };
+        let exit_review_texts = if has_review_snapshot_gap {
+            let mut texts = match review_snapshot_file {
+                Some(path) => {
+                    tokio::task::spawn_blocking(move || final_assistant_texts_from_file(&path))
+                        .await
+                        .unwrap_or_default()
+                }
+                None => Vec::new(),
+            };
+            if texts.is_empty() {
+                if let Some(text) = exit_text.clone().filter(|text| !text.is_empty()) {
+                    texts.push(text);
+                }
+            }
+            Some(texts)
+        } else {
+            None
+        };
         let message = {
             let mut record = record.lock().await;
             if !should_mark_error(&record) {
@@ -863,13 +1350,20 @@ impl SupervisorChildSessionsInner {
                     record.answer_captured = true;
                 }
             }
+            if record.review_child && record.review_attempt_snapshots.is_empty() {
+                record
+                    .review_attempt_snapshots
+                    .push(exit_review_texts.unwrap_or_default());
+            }
             let message = create_rlm_child_failure_message(
                 &record.rlm_child_id,
                 &record.session_name,
                 &error,
                 now_ms(),
             );
+            let display_error = compact_rlm_text(&error);
             record.run.apply(RunEvent::Failed(error));
+            record.set_current_status("error", Some(display_error));
             message
         };
         self.emit_child_update(record).await;
@@ -902,6 +1396,9 @@ impl SupervisorChildSessionsInner {
         record: &Arc<Mutex<ChildRecord>>,
         message: CustomMessage,
     ) {
+        if record.lock().await.hidden {
+            return;
+        }
         if record.lock().await.factory || self.deliver_refine_outcome(record).await {
             return;
         }
@@ -945,12 +1442,13 @@ impl SupervisorChildSessionsInner {
     /// collect), and any other end fails the refinement with the run's
     /// reason. `false` for any other child.
     pub(super) async fn deliver_refine_outcome(&self, record: &Arc<Mutex<ChildRecord>>) -> bool {
-        let (active_session_id, session_file, finished, error) = {
+        let (rlm_child_id, active_session_id, session_file, finished, error) = {
             let record = record.lock().await;
             if !record.refine_child {
                 return false;
             }
             (
+                record.rlm_child_id.clone(),
                 record.active_session_id.clone(),
                 record.session_file.clone(),
                 matches!(record.run.verdict(), Some(RunVerdict::Done)),
@@ -958,12 +1456,31 @@ impl SupervisorChildSessionsInner {
             )
         };
         let outcome = if finished {
-            self.last_assistant_text(&active_session_id, session_file)
-                .await
-                .map_or(
-                    RefineChildOutcome::Failed(None),
-                    RefineChildOutcome::Answered,
-                )
+            let cut_off_at_output_limit = match session_file.as_ref() {
+                Some(path) => {
+                    let path = path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        last_assistant_stopped_on_length_from_file(&path)
+                    })
+                    .await
+                    .ok()
+                    .unwrap_or(false)
+                }
+                None => false,
+            };
+            if cut_off_at_output_limit {
+                RefineChildOutcome::Failed(Some(
+                    "Refinement reply was cut off at its output limit before finishing."
+                        .to_string(),
+                ))
+            } else {
+                self.last_assistant_text(&active_session_id, session_file)
+                    .await
+                    .map_or(
+                        RefineChildOutcome::Failed(None),
+                        RefineChildOutcome::Answered,
+                    )
+            }
         } else {
             RefineChildOutcome::Failed(error)
         };
@@ -973,7 +1490,7 @@ impl SupervisorChildSessionsInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         if let Some(hook) = hook {
-            hook(&active_session_id, outcome);
+            hook(&rlm_child_id, outcome);
         }
         true
     }
@@ -1005,6 +1522,127 @@ pub(super) fn last_assistant_text_from_file(session_file: &str) -> Option<String
             .then(|| crate::types::message_text(message))
             .filter(|text| !text.is_empty())
     })
+}
+
+/// Whether an assistant message row carries a tool call (such a reply is an
+/// intermediate turn, never a final assistant text).
+fn message_has_tool_call(message: &Value) -> bool {
+    message
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|blocks| {
+            blocks
+                .iter()
+                .any(|block| block.get("type").and_then(Value::as_str) == Some("toolCall"))
+        })
+}
+
+/// One session row's final assistant text: assistant role, no tool-call block,
+/// non-empty text. Kept exact and uncapped for review proposal parsing.
+fn final_assistant_text_from_message(message: &Value) -> Option<String> {
+    if crate::types::message_role(message) != Some("assistant") || message_has_tool_call(message) {
+        return None;
+    }
+    let text = crate::types::message_text(message);
+    (!text.is_empty()).then_some(text)
+}
+
+fn final_assistant_texts_in_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut texts = Vec::new();
+    for line in lines {
+        let Ok(row) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        let Some(message) = row.get("message").filter(|_| row["type"] == "message") else {
+            continue;
+        };
+        if let Some(text) = final_assistant_text_from_message(message) {
+            texts.push(text);
+        }
+    }
+    texts
+}
+
+/// The complete, ordered final-assistant-text list from a child session file.
+pub(super) fn final_assistant_texts_from_file(session_file: &str) -> Vec<String> {
+    let Ok(content) = std::fs::read_to_string(session_file) else {
+        return Vec::new();
+    };
+    final_assistant_texts_in_lines(content.lines())
+}
+
+/// Count the session-file lines; a missing file is an empty prefix.
+fn session_file_line_count(session_file: &str) -> usize {
+    std::fs::read_to_string(session_file).map_or(0, |content| content.lines().count())
+}
+
+/// Final assistant texts appended after a repair prompt. When `marker` is
+/// provided, the scan starts after the first user row containing it so an
+/// overlapping notice turn is not folded into the repair attempt.
+pub(super) fn review_attempt_texts_from_file(
+    session_file: &str,
+    boundary_lines: usize,
+    marker: Option<&str>,
+) -> Vec<String> {
+    let Ok(content) = std::fs::read_to_string(session_file) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    let mut start = boundary_lines.min(lines.len());
+    if let Some(marker) = marker {
+        if let Some(position) = lines
+            .iter()
+            .enumerate()
+            .skip(start)
+            .find_map(|(index, line)| {
+                let row: Value = serde_json::from_str(line.trim()).ok()?;
+                let message = row.get("message").filter(|_| row["type"] == "message")?;
+                (crate::types::message_role(message) == Some("user")
+                    && crate::types::message_text(message).contains(marker))
+                .then_some(index)
+            })
+        {
+            start = position + 1;
+        }
+    }
+    final_assistant_texts_in_lines(lines.iter().skip(start).copied())
+}
+
+fn session_file_has_marker_after(session_file: &str, boundary_lines: usize, marker: &str) -> bool {
+    let Ok(content) = std::fs::read_to_string(session_file) else {
+        return false;
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.len() <= boundary_lines {
+        return false;
+    }
+    lines.iter().skip(boundary_lines).any(|line| {
+        let Ok(row) = serde_json::from_str::<Value>(line.trim()) else {
+            return false;
+        };
+        let Some(message) = row.get("message").filter(|_| row["type"] == "message") else {
+            return false;
+        };
+        crate::types::message_role(message) == Some("user")
+            && crate::types::message_text(message).contains(marker)
+    })
+}
+
+/// Whether the child's newest persisted assistant row stopped at the output limit.
+pub(super) fn last_assistant_stopped_on_length_from_file(session_file: &str) -> bool {
+    let Ok(content) = std::fs::read_to_string(session_file) else {
+        return false;
+    };
+    content
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let row: Value = serde_json::from_str(line.trim()).ok()?;
+            let message = row.get("message").filter(|_| row["type"] == "message")?;
+            (crate::types::message_role(message) == Some("assistant"))
+                .then(|| message.get("stopReason").and_then(Value::as_str) == Some("length"))
+        })
+        .unwrap_or(false)
 }
 
 /// The error a child's final turn ended in, read from its durable session
@@ -1084,15 +1722,55 @@ pub(super) fn final_turn_error_from_file(session_file: &str) -> Option<String> {
     None
 }
 
+/// The latest child-session run's display status from its durable session
+/// file (the spawn run's verdict is not involved): the newest assistant row
+/// decides `error`, `cancelled`, or `done`. Unlike
+/// `final_turn_error_from_file`, this scan does not stop at a task boundary:
+/// a later clean run recovers an earlier error. A file with no assistant
+/// row answers `None`, leaving the caller's run verdict in place.
+pub(super) fn last_assistant_display_status_from_file(
+    session_file: &str,
+) -> Option<(&'static str, Option<String>)> {
+    use pa_types::session::{AgentMessage, FileEntry};
+
+    let content = std::fs::read_to_string(session_file).ok()?;
+    for line in content.lines().rev() {
+        let Ok(entry) = serde_json::from_str::<FileEntry>(line.trim()) else {
+            continue;
+        };
+        let FileEntry::Message {
+            message: AgentMessage::Assistant(assistant),
+            ..
+        } = entry
+        else {
+            continue;
+        };
+        return Some(match assistant.stop_reason {
+            pa_types::ai::StopReason::Error => {
+                let error = assistant
+                    .error_message
+                    .filter(|message| !message.trim().is_empty())
+                    .unwrap_or_else(|| "The final model call failed".to_string());
+                ("error", Some(compact_rlm_text(&format!("Error: {error}"))))
+            }
+            pa_types::ai::StopReason::Aborted => ("cancelled", None),
+            _ => ("done", None),
+        });
+    }
+    None
+}
+
 /// The busy flags of one child `get_state` summary (streaming, its own
 /// descendants, queued work in flight, or owed background completions — a
 /// detached kernel cell and a queued completion both mean the child has
 /// work that will still land, so an ordinary child must not settle while the
 /// count is non-zero; the child's `waitForRlmQuiescence` wait holds on the
 /// same count).
-fn child_busy_flags(state: &Value) -> bool {
+pub(super) fn child_busy_flags(state: &Value) -> bool {
     let flag = |name: &str| state.get(name).and_then(Value::as_bool).unwrap_or(false);
     flag("isStreaming")
+        || flag("isSessionActive")
+        || state.get("activity").and_then(Value::as_str) == Some("working")
         || flag("hasRunningSubagents")
         || state
             .get("sessionActions")
@@ -1221,6 +1899,49 @@ pub(super) mod exit_capture_tests {
         assert_eq!(last_assistant_text_from_file(&bare.to_string_lossy()), None);
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_file(&bare);
+    }
+
+    #[test]
+    fn length_stop_reader_checks_only_the_newest_assistant_row() {
+        let length_file = std::env::temp_dir().join(format!(
+            "pa-rlm-length-stop-{}.jsonl",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let stop_row = r#"{"type":"message","message":{"role":"assistant","content":"ok","stopReason":"stop"}}"#;
+        let length_row = r#"{"type":"message","message":{"role":"assistant","content":"partial","stopReason":"length"}}"#;
+        let trailing_custom = r#"{"type":"custom_message","customType":"notice","content":"x"}"#;
+        std::fs::write(
+            &length_file,
+            format!(
+                "{stop_row}
+{length_row}
+{trailing_custom}
+"
+            ),
+        )
+        .expect("write length session file");
+        assert!(last_assistant_stopped_on_length_from_file(
+            &length_file.to_string_lossy()
+        ));
+
+        // A later clean stop clears the earlier length stop.
+        std::fs::write(
+            &length_file,
+            format!(
+                "{length_row}
+{stop_row}
+"
+            ),
+        )
+        .expect("write clean-stop session file");
+        assert!(!last_assistant_stopped_on_length_from_file(
+            &length_file.to_string_lossy()
+        ));
+
+        let _ = std::fs::remove_file(&length_file);
+        assert!(!last_assistant_stopped_on_length_from_file(
+            &length_file.to_string_lossy()
+        ));
     }
 
     /// The retry episode's durable outcome row, as the worker persists it.

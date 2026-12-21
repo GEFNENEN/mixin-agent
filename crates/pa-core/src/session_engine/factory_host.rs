@@ -43,6 +43,8 @@ pub struct FactoryHostConfig {
     pub agent_dir: PathBuf,
     /// The global harness state directory (factory spec lookup).
     pub global_harness_dir: PathBuf,
+    /// The project harness state directory, when the session resolved one.
+    pub project_harness_dir: Option<PathBuf>,
     /// The session's local harness state directory, when it has one
     /// (depth-0 daemon sessions; `None` for engines without artifacts).
     pub local_harness_dir: Option<PathBuf>,
@@ -80,6 +82,13 @@ impl FactoryHost {
         )
     }
 
+    /// The project harness state, when the session resolved a project.
+    fn project_harness_state(&self) -> Option<crate::refinement::HarnessState> {
+        self.config.project_harness_dir.as_ref().map(|dir| {
+            crate::refinement::load_harness_state(dir, crate::refinement::HarnessScope::Project)
+        })
+    }
+
     /// The local harness state, when the session has one (the lookup's
     /// first tier, exactly like the kernel harness's unprefixed `get`).
     fn local_harness_state(&self) -> Option<crate::refinement::HarnessState> {
@@ -103,9 +112,15 @@ impl FactoryHost {
     fn spec_model_selectors(&self, spec_id: &str) -> Option<Vec<String>> {
         let (spec_scope, spec_id) = split_harness_scope(spec_id);
         let global = self.global_harness_state();
+        let project = self.project_harness_state();
         let local = self.local_harness_state();
         let entry = match spec_scope {
             Scope::Local => local
+                .as_ref()?
+                .entries
+                .get(&crate::refinement::RefinementKind::Factory)
+                .and_then(|entries| entries.get(spec_id)),
+            Scope::Project => project
                 .as_ref()?
                 .entries
                 .get(&crate::refinement::RefinementKind::Factory)
@@ -121,6 +136,14 @@ impl FactoryHost {
                         .entries
                         .get(&crate::refinement::RefinementKind::Factory)
                         .and_then(|entries| entries.get(spec_id))
+                })
+                .or_else(|| {
+                    project.as_ref().and_then(|state| {
+                        state
+                            .entries
+                            .get(&crate::refinement::RefinementKind::Factory)
+                            .and_then(|entries| entries.get(spec_id))
+                    })
                 })
                 .or_else(|| {
                     global
@@ -159,6 +182,16 @@ impl FactoryHost {
                 }
             }
         }
+        if let Some(project) = &project {
+            if let Some(entries) = project
+                .entries
+                .get(&crate::refinement::RefinementKind::Subagent)
+            {
+                for entry in entries.values() {
+                    subagents.push((Scope::Project, entry.clone()));
+                }
+            }
+        }
         if let Some(entries) = global
             .entries
             .get(&crate::refinement::RefinementKind::Subagent)
@@ -183,7 +216,7 @@ impl FactoryHost {
                 // best-effort): skip the state, never the whole spec —
                 // one unresolved reference must not exempt the other
                 // states' declared models from the preflight. A scoped
-                // reference (`local:`/`global:`) resolves its own
+                // reference (`local:`/`project:`/`global:`) resolves its own
                 // store's entry, exactly like the kernel's harness get.
                 //
                 // The match order is the kernel's own resolution, tier
@@ -220,7 +253,7 @@ impl FactoryHost {
                         })
                         .min_by(|a, b| (&a.1.path, &a.1.id).cmp(&(&b.1.path, &b.1.id)))
                 };
-                [Scope::Local, Scope::Global]
+                [Scope::Local, Scope::Project, Scope::Global]
                     .into_iter()
                     .filter(|tier| allows(*tier))
                     .find_map(|tier| id_in_tier(tier).or_else(|| title_in_tier(tier)))
@@ -386,6 +419,7 @@ fn unavailable_error(reference: &str) -> anyhow::Error {
 enum Scope {
     Any,
     Local,
+    Project,
     Global,
 }
 
@@ -397,6 +431,11 @@ fn split_harness_scope(id: &str) -> (Scope, &str) {
     if let Some(rest) = id.strip_prefix("local:") {
         if !rest.is_empty() {
             return (Scope::Local, rest);
+        }
+    }
+    if let Some(rest) = id.strip_prefix("project:") {
+        if !rest.is_empty() {
+            return (Scope::Project, rest);
         }
     }
     if let Some(rest) = id.strip_prefix("global:") {

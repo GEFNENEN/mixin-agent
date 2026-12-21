@@ -1,6 +1,16 @@
 use super::*;
 use serde_json::json;
 
+/// Whether this file's generation carries a strong identity on the running
+/// platform (Unix inode metadata or a Windows `FILE_ID_INFO`). A filesystem
+/// that cannot supply one still gets the tail walk, never a warm sidecar.
+fn cache_enabled(path: &std::path::Path) -> bool {
+    std::fs::File::open(path)
+        .ok()
+        .and_then(|file| super::super::window_cache::Generation::of_file(&file).ok())
+        .is_some_and(|generation| generation.certifies())
+}
+
 fn fixture() -> String {
     let mut rows = vec![
         json!({"type":"session","id":"s","version":3,"cwd":"/tmp","timestamp":"2026-01-01T00:00:00Z"}),
@@ -186,8 +196,10 @@ fn warm_cache_reads_only_header_and_suffix_and_append_stays_warm() {
     let cold = WindowedSessionStore::open(&path).unwrap().unwrap();
     assert!(!cold.read_stats().cache_hit);
     let warm = WindowedSessionStore::open(&path).unwrap().unwrap();
-    assert!(warm.read_stats().cache_hit);
-    assert!(warm.read_stats().jsonl_bytes < body.len() as u64 / 2);
+    assert_eq!(warm.read_stats().cache_hit, cache_enabled(&path));
+    if cache_enabled(&path) {
+        assert!(warm.read_stats().jsonl_bytes < body.len() as u64 / 2);
+    }
     assert_eq!(
         serde_json::to_value(warm.context().messages).unwrap(),
         serde_json::to_value(cold.context().messages).unwrap()
@@ -201,7 +213,7 @@ fn warm_cache_reads_only_header_and_suffix_and_append_stays_warm() {
     )
     .unwrap();
     let appended = WindowedSessionStore::open(&path).unwrap().unwrap();
-    assert!(appended.read_stats().cache_hit);
+    assert_eq!(appended.read_stats().cache_hit, cache_enabled(&path));
     assert_eq!(appended.context().thinking_level, "low");
     assert_eq!(appended.leaf_id(), "new");
     let expected = build_session_context(
@@ -231,9 +243,11 @@ async fn historical_refinement_is_read_only_on_trigger_not_in_hot_cache() {
     std::fs::write(&path, &body).unwrap();
     let cold = WindowedSessionStore::open(&path).unwrap().unwrap();
     let warm = WindowedSessionStore::open(&path).unwrap().unwrap();
-    assert!(warm.read_stats().cache_hit);
-    let sidecar = std::fs::read(path.with_extension("window-cache.json")).unwrap();
-    assert!(!String::from_utf8_lossy(&sidecar).contains(&marker));
+    assert_eq!(warm.read_stats().cache_hit, cache_enabled(&path));
+    if cache_enabled(&path) {
+        let sidecar = std::fs::read(path.with_extension("window-cache.json")).unwrap();
+        assert!(!String::from_utf8_lossy(&sidecar).contains(&marker));
+    }
     let manager =
         super::super::manager::SessionManager::open_windowed(dir.path(), dir.path(), &path)
             .await
@@ -244,6 +258,53 @@ async fn historical_refinement_is_read_only_on_trigger_not_in_hot_cache() {
 }
 
 #[test]
+fn a_stable_file_identity_reuses_the_sidecar() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identity.jsonl");
+    std::fs::write(&path, fixture()).unwrap();
+    let cold = WindowedSessionStore::open(&path).unwrap().unwrap();
+    assert!(!cold.read_stats().cache_hit);
+    if !cache_enabled(&path) {
+        assert!(!path.with_extension("window-cache.json").exists());
+        return;
+    }
+    let sidecar = path.with_extension("window-cache.json");
+    assert!(sidecar.exists(), "a certified open publishes the sidecar");
+    let warm = WindowedSessionStore::open(&path).unwrap().unwrap();
+    assert!(warm.read_stats().cache_hit);
+    assert!(warm.read_stats().jsonl_bytes < fixture().len() as u64 / 2);
+    assert_eq!(
+        serde_json::to_value(warm.context().messages).unwrap(),
+        serde_json::to_value(cold.context().messages).unwrap()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_sidecar_without_a_windows_file_id_is_rebuilt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old-sidecar.jsonl");
+    std::fs::write(&path, fixture()).unwrap();
+    let cold = WindowedSessionStore::open(&path).unwrap().unwrap();
+    assert!(!cold.read_stats().cache_hit);
+    let sidecar = path.with_extension("window-cache.json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+    value["generation"]["file_id"] = serde_json::Value::Null;
+    std::fs::write(&sidecar, serde_json::to_vec(&value).unwrap()).unwrap();
+    super::super::window_cache::evict_live_snapshot(&path);
+    let rebuilt = WindowedSessionStore::open(&path).unwrap().unwrap();
+    assert!(!rebuilt.read_stats().cache_hit);
+    assert_eq!(
+        serde_json::to_value(rebuilt.context().messages).unwrap(),
+        serde_json::to_value(cold.context().messages).unwrap()
+    );
+    let rewritten: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+    assert!(rewritten["generation"]["file_id"].is_array());
+}
+
+#[test]
 fn blank_rows_and_uncompacted_context_are_warm() {
     let dir = tempfile::tempdir().unwrap();
     for (name, body) in [("blank", fixture().replace('\n', "\n\n")), ("plain", r#"{"type":"session","version":3,"id":"s","cwd":"/tmp","timestamp":"now"}\n{"type":"message","id":"m","parentId":null,"message":{"role":"user","content":"hi","timestamp":0}}\n"#.replace("\\n", "\n"))] {
@@ -251,7 +312,7 @@ fn blank_rows_and_uncompacted_context_are_warm() {
         std::fs::write(&path, &body).unwrap();
         WindowedSessionStore::open(&path).unwrap().unwrap();
         let warm = WindowedSessionStore::open(&path).unwrap().unwrap();
-        assert!(warm.read_stats().cache_hit);
+        assert_eq!(warm.read_stats().cache_hit, cache_enabled(&path));
         let expected = build_session_context(&super::super::parse_session_entries(&body), None);
         assert_eq!(serde_json::to_value(warm.context().messages).unwrap(), serde_json::to_value(expected.messages).unwrap());
     }
@@ -395,7 +456,7 @@ fn explicit_null_tier_append_stays_warm() {
     )
     .unwrap();
     let window = WindowedSessionStore::open(&path).unwrap().unwrap();
-    assert!(window.read_stats().cache_hit);
+    assert_eq!(window.read_stats().cache_hit, cache_enabled(&path));
     assert!(window.has_service_tier());
     assert_eq!(window.context().service_tier, None);
 }
@@ -631,7 +692,10 @@ fn windowed_context_is_byte_identical_to_the_cold_parse() {
     .unwrap();
     for phase in ["cold", "warm"] {
         let store = WindowedSessionStore::open(&path).unwrap().unwrap();
-        assert_eq!(store.read_stats().cache_hit, phase == "warm");
+        assert_eq!(
+            store.read_stats().cache_hit,
+            cache_enabled(&path) && phase == "warm"
+        );
         let context = store.context();
         let bytes = serde_json::to_vec(&(
             &context.messages,
@@ -671,12 +735,18 @@ fn sequential_appends_keep_reopens_amortized() {
         append_cached(&path, line.as_bytes(), AppendOwnership::SessionLeaseHeld).unwrap();
         let store = WindowedSessionStore::open(&path).unwrap().unwrap();
         let stats = store.read_stats();
-        assert!(stats.cache_hit, "append {i} invalidated the cache");
-        assert!(
-            stats.jsonl_bytes <= baseline + appended_bytes,
-            "append {i} rescanned beyond the appended suffix: {} > {baseline} + {appended_bytes}",
-            stats.jsonl_bytes
+        assert_eq!(
+            stats.cache_hit,
+            cache_enabled(&path),
+            "append {i} cache state"
         );
+        if cache_enabled(&path) {
+            assert!(
+                stats.jsonl_bytes <= baseline + appended_bytes,
+                "append {i} rescanned beyond the appended suffix: {} > {baseline} + {appended_bytes}",
+                stats.jsonl_bytes
+            );
+        }
         assert_eq!(store.leaf_id(), id, "append {i} lost the leaf");
         parent = id;
     }
@@ -702,7 +772,7 @@ fn adopted_context_matches_unadopted_window_byte_for_byte() {
         let reference = WindowedSessionStore::open(&path).unwrap().unwrap();
         assert_eq!(
             reference.read_stats().cache_hit,
-            phase == "warm",
+            cache_enabled(&path) && phase == "warm",
             "{phase} reference open cache state"
         );
         assert!(!reference.entries().is_empty());
@@ -853,9 +923,10 @@ async fn full_history_snapshot_serves_retained_rows_without_the_file() {
     drop(store);
     // The flag survives the sidecar round-trip (the cache-warm open).
     let warm = WindowedSessionStore::open(&path).unwrap().unwrap();
-    assert!(
+    assert_eq!(
         warm.read_stats().cache_hit,
-        "the second open served the sidecar"
+        cache_enabled(&path),
+        "the second open's cache state"
     );
     assert!(
         warm.retained_whole_file(),
@@ -917,9 +988,10 @@ async fn boundary_window_snapshot_keeps_the_historical_read() {
     );
     drop(store);
     let warm = WindowedSessionStore::open(&path).unwrap().unwrap();
-    assert!(
+    assert_eq!(
         warm.read_stats().cache_hit,
-        "the second open served the sidecar"
+        cache_enabled(&path),
+        "the second open's cache state"
     );
     assert!(
         !warm.retained_whole_file(),

@@ -186,43 +186,6 @@ fn update_runs_the_downloaded_installer_and_preserves_the_session_store() {
     sandbox.assert_session_preserved();
 }
 
-/// A nightly install's `prime-agent update` fetches `install-beta.sh` from
-/// the download base (no installer override): the domain only forwards
-/// the stable `install.sh`, so nightly updates go to the bucket directly.
-#[test]
-fn a_nightly_update_fetches_install_beta_from_the_download_base() {
-    let sandbox = Sandbox::new();
-    let share = sandbox.prefix.join("share/prime-agent");
-    std::fs::create_dir_all(&share).expect("share dir");
-    std::fs::write(
-        share.join(".prime-agent-install"),
-        "install-rust.sh channel beta\nversion 0.9.9-beta.11\n",
-    )
-    .expect("install marker");
-    let base = serve_at("/install-beta.sh", MOCK_INSTALLER);
-    let output = prime_agent(&["update"], &sandbox)
-        .env("PRIME_AGENT_DOWNLOAD_BASE_URL", &base)
-        .output()
-        .expect("run the prime-agent binary");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success(),
-        "the nightly update succeeds:\nstdout:\n{stdout}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        stdout.contains(&format!(
-            "fetching the installer from {base}/install-beta.sh"
-        )),
-        "the banner names the nightly installer:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("updated to 9.9.9-continuous.0123456789abcdef"),
-        "the nightly installer ran:\n{stdout}"
-    );
-    sandbox.assert_session_preserved();
-}
-
 /// A failing installer reports the error and keeps the previous install.
 #[test]
 fn a_failing_installer_keeps_the_previous_install() {
@@ -310,7 +273,7 @@ fn fake_release(sandbox: &Sandbox, version: &str) -> PathBuf {
     let platform = pa_core::update::install::current_platform_alias();
     let archive = sandbox
         .root
-        .join(format!("prime-agent-{version}-{platform}.tar.gz"));
+        .join(format!("mixin-agent-{version}-{platform}.tar.gz"));
     let status = Command::new("tar")
         .arg("-czf")
         .arg(&archive)
@@ -364,7 +327,7 @@ fn update_archive_and_rollback_swap_installer_payloads() {
     std::fs::copy(env!("CARGO_BIN_EXE_prime-agent"), &binary).expect("copy this build");
     std::fs::write(
         live.join(".prime-agent-install"),
-        "install-rust.sh channel beta\nversion 9.9.9\n",
+        "install-rust.sh channel stable\nversion 9.9.9\n",
     )
     .expect("install marker");
     let run_update = |args: &[&str]| {
@@ -423,7 +386,7 @@ fn rollback_check_answers_synchronously_without_touching_the_payload() {
     std::fs::copy(env!("CARGO_BIN_EXE_prime-agent"), &binary).expect("copy this build");
     std::fs::write(
         live.join(".prime-agent-install"),
-        "install-rust.sh channel beta\nversion 9.9.9\n",
+        "install-rust.sh channel stable\nversion 9.9.9\n",
     )
     .expect("install marker");
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install-rust.sh");
@@ -492,7 +455,7 @@ fn update_archive_refuses_a_misnamed_payload_version() {
     std::fs::copy(env!("CARGO_BIN_EXE_prime-agent"), &binary).expect("copy this build");
     std::fs::write(
         live.join(".prime-agent-install"),
-        "install-rust.sh channel beta\nversion 9.9.9\n",
+        "install-rust.sh channel stable\nversion 9.9.9\n",
     )
     .expect("install marker");
     let platform = pa_core::update::install::current_platform_alias();
@@ -503,7 +466,7 @@ fn update_archive_refuses_a_misnamed_payload_version() {
     make_executable(&payload);
     let archive = sandbox
         .root
-        .join(format!("prime-agent-9.9.9-{platform}.tar.gz"));
+        .join(format!("mixin-agent-9.9.9-{platform}.tar.gz"));
     let status = Command::new("tar")
         .arg("-czf")
         .arg(&archive)
@@ -544,7 +507,7 @@ fn update_rollback_reads_the_unsuffixed_installer_slot() {
     std::fs::copy(env!("CARGO_BIN_EXE_prime-agent"), &binary).expect("copy this build");
     std::fs::write(
         live.join(".prime-agent-install"),
-        "install-rust.sh channel beta\nversion 9.9.9\n",
+        "install-rust.sh channel stable\nversion 9.9.9\n",
     )
     .expect("install marker");
     // The install.ps1 era: the replaced payload sits at the un-suffixed
@@ -553,7 +516,7 @@ fn update_rollback_reads_the_unsuffixed_installer_slot() {
     std::fs::create_dir_all(&slot).expect("slot dir");
     std::fs::write(
         slot.join(".prime-agent-install"),
-        "install-rust.sh channel beta\nversion 1.0.0\n",
+        "install-rust.sh channel stable\nversion 1.0.0\n",
     )
     .expect("slot marker");
     std::fs::write(slot.join("prime-agent"), b"#!/bin/sh\necho 1.0.0\n").expect("slot payload");
@@ -594,7 +557,7 @@ fn update_rollback_without_a_kept_version_changes_nothing() {
     std::fs::copy(env!("CARGO_BIN_EXE_prime-agent"), &binary).expect("copy this build");
     std::fs::write(
         live.join(".prime-agent-install"),
-        "install-rust.sh channel beta\nversion 9.9.9\n",
+        "install-rust.sh channel stable\nversion 9.9.9\n",
     )
     .expect("install marker");
     let mut command = Command::new(&binary);
@@ -606,19 +569,21 @@ fn update_rollback_without_a_kept_version_changes_nothing() {
     assert!(stderr.contains("nothing to roll back"), "{stderr}");
     assert_eq!(live_version(&sandbox), "9.9.9");
 
-    // A channel flag has nothing to switch in a local operation: refused
-    // before any prompt or install.
+    // The retired channel flags are unknown options now: refused before any
+    // prompt or install.
     let mut command = Command::new(&binary);
     command.args(["update", "--rollback", "--nightly"]);
     installer_env(&mut command, &sandbox);
     let output = command.output().expect("run the installed build");
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("do not apply to --rollback"), "{stderr}");
+    assert!(
+        stderr.contains("Unknown option for update: --nightly"),
+        "{stderr}"
+    );
     assert_eq!(live_version(&sandbox), "9.9.9");
 
-    // The CLI's --force is the nightly-switch confirmation skip; the
-    // local operations refuse it instead of silently dropping it.
+    // The local operations refuse --force instead of silently dropping it.
     let mut command = Command::new(&binary);
     command.args(["update", "--rollback", "--force"]);
     installer_env(&mut command, &sandbox);
@@ -645,7 +610,7 @@ fn archive_check_answers_synchronously_without_publishing() {
     std::fs::copy(env!("CARGO_BIN_EXE_prime-agent"), &binary).expect("copy this build");
     std::fs::write(
         live.join(".prime-agent-install"),
-        "install-rust.sh channel beta\nversion 9.9.9\n",
+        "install-rust.sh channel stable\nversion 9.9.9\n",
     )
     .expect("install marker");
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install-rust.sh");
@@ -704,7 +669,7 @@ fn an_installer_run_restarts_the_running_daemon() {
     std::fs::copy(env!("CARGO_BIN_EXE_prime-agent"), &binary).expect("copy this build");
     std::fs::write(
         live.join(".prime-agent-install"),
-        "install-rust.sh channel beta\nversion 9.9.9\n",
+        "install-rust.sh channel stable\nversion 9.9.9\n",
     )
     .expect("install marker");
     // The release archive carries this build too, so the new payload can run the restart.
@@ -719,7 +684,7 @@ fn an_installer_run_restarts_the_running_daemon() {
     let platform = pa_core::update::install::current_platform_alias();
     let archive = sandbox
         .root
-        .join(format!("prime-agent-{version}-{platform}.tar.gz"));
+        .join(format!("mixin-agent-{version}-{platform}.tar.gz"));
     let status = Command::new("tar")
         .arg("-czf")
         .arg(&archive)
@@ -755,8 +720,16 @@ fn an_installer_run_restarts_the_running_daemon() {
     command.arg("update").arg("--archive").arg(&archive);
     installer_env(&mut command, &sandbox);
     let output = command.output().expect("run the installed build");
-    let new_pid = supervisor_pid_after(&socket, Some(old_pid));
-    // The installer always takes the old daemon down: restarted or stopped.
+    let new_pid = if output.status.success() {
+        supervisor_pid_after(&socket, Some(old_pid))
+    } else {
+        // A failure after the restart step can still leave a detached successor
+        // listening on the socket; probe briefly so teardown always kills it.
+        supervisor_pid_after_timeout(&socket, Some(old_pid), std::time::Duration::from_secs(2))
+    };
+    if new_pid.is_none() {
+        let _ = old_daemon.kill();
+    }
     let _ = old_daemon.wait();
     if let Some(pid) = new_pid {
         let _ = Command::new("kill").arg(pid.to_string()).status();
@@ -772,8 +745,16 @@ fn an_installer_run_restarts_the_running_daemon() {
 
 /// The `supervisorPid` the daemon on `socket` greets with, once it differs from `previous`.
 fn supervisor_pid_after(socket: &Path, previous: Option<u64>) -> Option<u64> {
+    supervisor_pid_after_timeout(socket, previous, std::time::Duration::from_secs(60))
+}
+
+fn supervisor_pid_after_timeout(
+    socket: &Path,
+    previous: Option<u64>,
+    timeout: std::time::Duration,
+) -> Option<u64> {
     use std::io::BufRead as _;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
         if let Ok(stream) = std::os::unix::net::UnixStream::connect(socket) {
             let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
@@ -810,7 +791,7 @@ fn fake_release_payload(sandbox: &Sandbox, named: &str, reported: &str) -> PathB
     let platform = pa_core::update::install::current_platform_alias();
     let archive = sandbox
         .root
-        .join(format!("prime-agent-{named}-{platform}.tar.gz"));
+        .join(format!("mixin-agent-{named}-{platform}.tar.gz"));
     let status = Command::new("tar")
         .arg("-czf")
         .arg(&archive)

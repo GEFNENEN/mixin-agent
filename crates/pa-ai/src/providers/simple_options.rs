@@ -14,6 +14,10 @@ pub const REQUEST_MAX_TOKENS_CAP: u64 = 32_000;
 /// `minOutputTokens`).
 pub const MIN_OUTPUT_TOKENS: u64 = 1_024;
 
+/// The smallest thinking budget accepted by budget-based thinking providers
+/// (Anthropic, Bedrock).
+pub const MIN_THINKING_TOKENS: u64 = 1_024;
+
 /// The default per-request output budget for a model (TS `resolveMaxTokens`):
 /// an explicitly configured `maxTokens` passes through unchanged; a catalog
 /// value is capped at [`REQUEST_MAX_TOKENS_CAP`]; `None` when the model
@@ -27,6 +31,22 @@ pub fn default_request_max_tokens(model: &Model) -> Option<u64> {
         return Some(model.max_tokens);
     }
     Some(model.max_tokens.min(REQUEST_MAX_TOKENS_CAP))
+}
+
+/// Clamp a requested output budget to the model's advertised `maxTokens`
+/// ceiling (discussion #4104: `DeepSeek` models advertise 8 192 output
+/// tokens, and a request asking for more — the compaction summary's
+/// `0.8 × reserveTokens` budget, a pinned per-request budget — fails
+/// provider validation with a `HarnessError`). A model declaring no ceiling
+/// (`maxTokens` 0) leaves the request alone; a request below the ceiling
+/// is never raised, only an excessive one is lowered, so an explicitly
+/// configured `maxTokens` pin caps every request against the model.
+#[must_use]
+pub fn clamp_to_model_max_tokens(model: &Model, requested: u64) -> u64 {
+    if model.max_tokens == 0 {
+        return requested;
+    }
+    requested.min(model.max_tokens)
 }
 
 pub fn build_base_options(
@@ -63,7 +83,11 @@ pub fn build_base_options(
     }
 }
 
-/// Clamp `xhigh`/`max` to `high` (mirrors `clampReasoning`).
+/// Clamp `xhigh`/`max` to `high` for the callers that have no tier above
+/// `high` to send (the Bedrock budget vocabulary, the Google budget
+/// vocabularies). Budget assembly for providers that DO carry the wider
+/// ladder must not funnel through this: it would erase the distinction
+/// before the level is resolved to a token count.
 pub fn clamp_reasoning(effort: ModelThinkingLevel) -> ModelThinkingLevel {
     match effort {
         ModelThinkingLevel::Xhigh | ModelThinkingLevel::Max => ModelThinkingLevel::High,
@@ -81,11 +105,18 @@ pub fn adjust_max_tokens_for_thinking(
     reasoning_level: ModelThinkingLevel,
     custom_budgets: Option<&ThinkingBudgets>,
 ) -> Result<(u64, u64), String> {
+    // The default ladder climbs to `max`. `xhigh` and `max` default to twice
+    // the tier below them rather than reusing `high`, so a caller selecting
+    // either tier reaches the wire with a budget that actually differs from
+    // `high`'s. A provider too small for the value clamps it server-side; the
+    // point here is to never flatten the tiers before the request is built.
     let default_budgets = ThinkingBudgets {
         minimal: Some(1024),
         low: Some(2048),
         medium: Some(8192),
         high: Some(16384),
+        xhigh: Some(32768),
+        max: Some(65536),
     };
     let budgets = match custom_budgets {
         Some(custom) => ThinkingBudgets {
@@ -93,19 +124,23 @@ pub fn adjust_max_tokens_for_thinking(
             low: custom.low.or(default_budgets.low),
             medium: custom.medium.or(default_budgets.medium),
             high: custom.high.or(default_budgets.high),
+            xhigh: custom.xhigh.or(default_budgets.xhigh),
+            max: custom.max.or(default_budgets.max),
         },
         None => default_budgets,
     };
     let min_output_tokens = MIN_OUTPUT_TOKENS;
-    let min_thinking_tokens = 1024u64;
-    let level = clamp_reasoning(reasoning_level);
-    let level_budget = match level {
+    let min_thinking_tokens = MIN_THINKING_TOKENS;
+    // Resolve the requested tier directly. Clamping first (the old
+    // `clamp_reasoning` call) mapped xhigh/max onto high, so both tiers sent
+    // high's budget and the selection was invisible upstream.
+    let level_budget = match reasoning_level {
         ModelThinkingLevel::Minimal => budgets.minimal,
         ModelThinkingLevel::Low => budgets.low,
         ModelThinkingLevel::Medium => budgets.medium,
-        ModelThinkingLevel::High | ModelThinkingLevel::Xhigh | ModelThinkingLevel::Max => {
-            budgets.high
-        }
+        ModelThinkingLevel::High => budgets.high,
+        ModelThinkingLevel::Xhigh => budgets.xhigh,
+        ModelThinkingLevel::Max => budgets.max,
         ModelThinkingLevel::Off => None,
     }
     .unwrap_or(min_thinking_tokens);
@@ -141,10 +176,12 @@ pub fn effective_request_max_tokens(model: &Model, reasoning: ModelThinkingLevel
         return base;
     }
     let budget_folds = match model.api.as_str() {
-        "anthropic" => !crate::providers::anthropic::supports_adaptive_thinking(&model.id),
+        crate::providers::anthropic::API_ANTHROPIC_MESSAGES => {
+            !crate::providers::anthropic::supports_adaptive_thinking(&model.id)
+        }
         // The Bedrock fold runs only on Claude models without adaptive thinking
         // (`streamSimpleBedrock`'s own gate).
-        "bedrock" => {
+        crate::providers::bedrock::API_BEDROCK_CONVERSE_STREAM => {
             crate::providers::bedrock::is_anthropic_claude_model(model)
                 && !crate::providers::bedrock::supports_adaptive_thinking(
                     &model.id,
@@ -229,7 +266,9 @@ mod tests {
         // must reserve the LARGER explicit budget, or a request can claim
         // input + 131072 > contextWindow while the trigger says "not due".
         // The thinking fold still caps at the model's declared max output.
-        let explicit = explicit_model("anthropic", "claude-sonnet-4-5", 131_072);
+        use crate::providers::anthropic::API_ANTHROPIC_MESSAGES;
+
+        let explicit = explicit_model(API_ANTHROPIC_MESSAGES, "claude-sonnet-4-5", 131_072);
         assert_eq!(
             effective_request_max_tokens(&explicit, ModelThinkingLevel::Off),
             131_072
@@ -241,7 +280,7 @@ mod tests {
         // The fold itself still caps at the model's declared max output:
         // an explicit base IS the model's max (the flag rides the same
         // value), so the thinking fold cannot exceed it.
-        let roomy = explicit_model("anthropic", "claude-sonnet-4-5", 96_000);
+        let roomy = explicit_model(API_ANTHROPIC_MESSAGES, "claude-sonnet-4-5", 96_000);
         assert_eq!(
             effective_request_max_tokens(&roomy, ModelThinkingLevel::Medium),
             96_000
@@ -253,7 +292,9 @@ mod tests {
         // An explicitly configured maxTokens may be any nonzero u64, so the
         // thinking fold's base + budget addition must saturate before the
         // model-max clamp.
-        let huge = explicit_model("anthropic", "claude-sonnet-4-5", u64::MAX);
+        use crate::providers::anthropic::API_ANTHROPIC_MESSAGES;
+
+        let huge = explicit_model(API_ANTHROPIC_MESSAGES, "claude-sonnet-4-5", u64::MAX);
         assert_eq!(
             effective_request_max_tokens(&huge, ModelThinkingLevel::High),
             u64::MAX
@@ -272,9 +313,12 @@ mod tests {
 
     #[test]
     fn budget_folding_providers_add_the_thinking_budget_on_top() {
+        use crate::providers::anthropic::API_ANTHROPIC_MESSAGES;
+        use crate::providers::bedrock::API_BEDROCK_CONVERSE_STREAM;
+
         // A non-adaptive Anthropic model: `high` folds 16_384 thinking tokens onto the 32_000 base
         // budget (adjustMaxTokensForThinking).
-        let anthropic = model("anthropic", "claude-sonnet-4-5", 65_536);
+        let anthropic = model(API_ANTHROPIC_MESSAGES, "claude-sonnet-4-5", 65_536);
         assert_eq!(
             effective_request_max_tokens(&anthropic, ModelThinkingLevel::Off),
             32_000
@@ -287,14 +331,46 @@ mod tests {
             effective_request_max_tokens(&anthropic, ModelThinkingLevel::High),
             32_000 + 16_384
         );
-        // Adaptive-thinking Anthropic models use effort, not budgets; OpenAI-style reasoning
-        // consumes the budget from within; the model's own ceiling binds before the sum; a model
-        // without a declared max output has no budget to fold.
+        // Non-adaptive Bedrock Claude models fold the same way; non-Claude Bedrock models do not.
+        let bedrock_claude = model(
+            API_BEDROCK_CONVERSE_STREAM,
+            "anthropic.claude-sonnet-4-5-20250929-v1:0",
+            65_536,
+        );
+        assert_eq!(
+            effective_request_max_tokens(&bedrock_claude, ModelThinkingLevel::Medium),
+            32_000 + 8_192
+        );
+        assert_eq!(
+            effective_request_max_tokens(&bedrock_claude, ModelThinkingLevel::High),
+            32_000 + 16_384
+        );
+        // Adaptive-thinking Anthropic/Bedrock models use effort, not budgets; OpenAI-style
+        // reasoning consumes the budget from within; the model's own ceiling binds before the sum;
+        // a model without a declared max output has no budget to fold.
         for (entry, expected) in [
-            (model("anthropic", "claude-opus-4-6", 65_536), 32_000),
+            (
+                model(API_ANTHROPIC_MESSAGES, "claude-opus-4-6", 65_536),
+                32_000,
+            ),
+            (
+                model(
+                    API_BEDROCK_CONVERSE_STREAM,
+                    "anthropic.claude-opus-4-6-v1",
+                    65_536,
+                ),
+                32_000,
+            ),
+            (
+                model(API_BEDROCK_CONVERSE_STREAM, "amazon.nova-pro-v1:0", 65_536),
+                32_000,
+            ),
             (model("openai-completions", "gpt-x", 65_536), 32_000),
-            (model("anthropic", "claude-sonnet-4-5", 36_000), 36_000),
-            (model("anthropic", "claude-sonnet-4-5", 0), 0),
+            (
+                model(API_ANTHROPIC_MESSAGES, "claude-sonnet-4-5", 36_000),
+                36_000,
+            ),
+            (model(API_ANTHROPIC_MESSAGES, "claude-sonnet-4-5", 0), 0),
         ] {
             assert_eq!(
                 effective_request_max_tokens(&entry, ModelThinkingLevel::High),
@@ -303,6 +379,82 @@ mod tests {
                 entry.id
             );
         }
+    }
+
+    #[test]
+    fn every_tier_above_high_reaches_the_wire_with_its_own_budget() {
+        // The regression this guards: `adjust_max_tokens_for_thinking` used to
+        // clamp xhigh/max onto high BEFORE resolving the budget, so a caller
+        // selecting `max` sent high's 16_384 and the selection never reached
+        // the provider. Each tier must now resolve to a distinct token count.
+        let roomy = model("anthropic", "claude-sonnet-4-5", 1_000_000);
+        let budget_for = |level: ModelThinkingLevel| {
+            adjust_max_tokens_for_thinking(32_000, roomy.max_tokens, level, None)
+                .expect("roomy model")
+                .1
+        };
+        let high = budget_for(ModelThinkingLevel::High);
+        let xhigh = budget_for(ModelThinkingLevel::Xhigh);
+        let max = budget_for(ModelThinkingLevel::Max);
+        assert_eq!(high, 16_384);
+        assert!(
+            xhigh > high,
+            "xhigh budget {xhigh} must exceed high's {high}"
+        );
+        assert!(max > xhigh, "max budget {max} must exceed xhigh's {xhigh}");
+    }
+
+    #[test]
+    fn a_configured_budget_for_the_wider_tiers_is_honoured() {
+        // A caller that configures `max` explicitly must get exactly that,
+        // not the default ladder's value.
+        let roomy = model("anthropic", "claude-sonnet-4-5", 1_000_000);
+        let configured = ThinkingBudgets {
+            max: Some(100_000),
+            ..Default::default()
+        };
+        let (_, budget) = adjust_max_tokens_for_thinking(
+            1_000,
+            roomy.max_tokens,
+            ModelThinkingLevel::Max,
+            Some(&configured),
+        )
+        .expect("roomy model");
+        assert_eq!(budget, 100_000);
+    }
+
+    #[test]
+    fn a_fifty_thousand_output_ceiling_keeps_every_tier_distinct() {
+        // The shape a `models.json` entry takes when it wants the upper tiers
+        // to be addressable: maxTokens 50_000 against the default ladder. The
+        // model ceiling still binds the top tier (65_536 > 50_000), but every
+        // tier must send a different budget -- that is what makes the
+        // selection observable upstream at all.
+        let fifty = model("anthropic", "deepseek-v4.1-flash", 50_000);
+        let budget_for = |level: ModelThinkingLevel| {
+            adjust_max_tokens_for_thinking(50_000, fifty.max_tokens, level, None)
+                .expect("fifty-thousand ceiling is roomy")
+                .1
+        };
+        let sent: Vec<u64> = [
+            ModelThinkingLevel::Minimal,
+            ModelThinkingLevel::Low,
+            ModelThinkingLevel::Medium,
+            ModelThinkingLevel::High,
+            ModelThinkingLevel::Xhigh,
+            ModelThinkingLevel::Max,
+        ]
+        .into_iter()
+        .map(budget_for)
+        .collect();
+        // Strictly increasing from minimal through max: no two tiers alias.
+        for pair in sent.windows(2) {
+            assert!(pair[1] > pair[0], "tier budgets must increase: {sent:?}");
+        }
+        assert_eq!(sent[3], 16_384, "high keeps the historical 16_384");
+        assert_eq!(sent[4], 32_768, "xhigh gets its own 32_768");
+        // max asks 65_536; the 50_000 ceiling binds it to 50_000 - 1_024.
+        assert_eq!(sent[5], 48_976);
     }
 
     #[test]

@@ -65,16 +65,38 @@ pub const SKILL_REFERENCE_PREFIX: &str = "/skill:";
 /// order, each once. A reference stands as its own word (start or
 /// whitespace before, end or whitespace after) and its name holds only
 /// skill-name characters, so an attached path (`/skill:x/SKILL.md`) or
-/// trailing punctuation is no reference; text inside triple-backtick fences
-/// or inline code spans never references.
+/// trailing punctuation is no reference; text inside triple-backtick fences,
+/// inline code spans, or Markdown blockquote lines never references.
 #[must_use]
 pub fn skill_references(text: &str) -> Vec<&str> {
     let mut names: Vec<&str> = Vec::new();
     let mut in_fence = false;
     let mut in_inline_code = false;
     let mut at_word_start = true;
+    let mut at_line_start = true;
+    let mut in_blockquote = false;
     let mut chars = text.char_indices();
     while let Some((index, ch)) = chars.next() {
+        if in_blockquote {
+            if ch == '\n' {
+                in_blockquote = false;
+                at_line_start = true;
+                at_word_start = true;
+            }
+            continue;
+        }
+        if at_line_start && (ch == ' ' || ch == '\t') {
+            at_word_start = true;
+            continue;
+        }
+        if at_line_start {
+            at_line_start = false;
+            if ch == '>' {
+                in_blockquote = true;
+                at_word_start = false;
+                continue;
+            }
+        }
         let rest = &text[index..];
         if rest.starts_with("```") {
             in_fence = !in_fence;
@@ -98,6 +120,9 @@ pub fn skill_references(text: &str) -> Vec<&str> {
             }
         }
         at_word_start = ch.is_whitespace();
+        if ch == '\n' {
+            at_line_start = true;
+        }
     }
     names
 }

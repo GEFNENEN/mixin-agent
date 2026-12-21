@@ -30,6 +30,8 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "append_custom_message"
         | "resume_queue"
         | "abort"
+        | "restart_kernel"
+        | "kernel_restart_status"
         | "abort_and_send_queued"
         | "start_side_question"
         | "abort_side_question"
@@ -40,6 +42,7 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "kill_kernel_bash"
         | "cancel_rlm_child"
         | "delete_rlm_subagent"
+        | "cleanup_rlm_subagents"
         | "wait_for_idle"
         | "wait_for_headless_completion"
         | "get_session_header"
@@ -47,14 +50,26 @@ pub fn command_plane(command_type: &str) -> DaemonCommandPlane {
         | "get_connection_state"
         | "get_messages"
         | "get_rlm_children"
+        | "get_swarm_board"
+        | "get_semantic_edges"
         | "get_session_stats"
         | "get_context_tree"
         | "get_commands"
+        | "harness_refinements"
+        | "review_get_state"
+        | "review_audit_now"
+        | "review_cancel"
+        | "review_set_stance"
+        | "review_delete"
+        | "review_cleanup_sessions"
+        | "review_update_session"
         | "get_resource_snapshot"
         | "get_mcp_connections"
         | "replace_acp_mcp_servers"
         | "get_model_catalog"
         | "get_available_models"
+        | "get_opencode_go_state"
+        | "switch_opencode_go_account"
         | "get_queue"
         | "mutate_queued_message"
         | "clear_queue"
@@ -113,6 +128,7 @@ const READ_ONLY_DAEMON_COMMANDS: &[&str] = &[
     "ack_result",
     "list",
     "list_saved_sessions",
+    "session_storage",
     "list_agent_peers",
     "get_direct_worker_transport",
     "attach",
@@ -132,9 +148,13 @@ const READ_ONLY_DAEMON_COMMANDS: &[&str] = &[
     "get_messages",
     "get_session_messages",
     "get_rlm_children",
+    "get_swarm_board",
+    "get_semantic_edges",
     "get_session_stats",
     "get_context_tree",
     "get_commands",
+    "review_get_state",
+    "review_get_settings",
     "get_resource_snapshot",
     "get_mcp_connections",
     "get_model_catalog",
@@ -142,8 +162,13 @@ const READ_ONLY_DAEMON_COMMANDS: &[&str] = &[
     "get_queue",
     "cron_list",
     "heartbeats_list",
+    "harness_refinements",
     "update_restore_status",
     "heartbeat_get",
+    "get_opencode_go_state",
+    "get_provider_signin_status",
+    "get_provider_auth_state",
+    "get_provider_usage",
     "get_session_context",
     "get_session_tree",
     "get_user_messages_for_forking",
@@ -151,6 +176,7 @@ const READ_ONLY_DAEMON_COMMANDS: &[&str] = &[
     "get_system_prompt",
     "get_rlm_max_depth_status",
     "get_tool_definition",
+    "kernel_restart_status",
 ];
 
 /// TS `isDaemonMutatingCommand`: mutates unless in the read-only table.
@@ -190,12 +216,24 @@ mod tests {
             "get_state",
             "get_last_assistant_text",
             "start_side_question",
+            "kernel_restart_status",
+            "get_opencode_go_state",
+            "switch_opencode_go_account",
+            "review_get_state",
+            "review_audit_now",
+            "review_cancel",
+            "review_set_stance",
+            "review_delete",
+            "review_cleanup_sessions",
+            "review_update_session",
+            "cleanup_rlm_subagents",
         ] {
             assert!(is_session_plane_daemon_command(session), "{session}");
         }
         for control in [
             "list",
             "get_direct_worker_transport",
+            "set_opencode_go_account",
             "create",
             "kill",
             "rename",
@@ -203,6 +241,8 @@ mod tests {
             "shutdown",
             "restart",
             "retry_worker",
+            "review_get_settings",
+            "review_update_settings",
         ] {
             assert!(!is_session_plane_daemon_command(control), "{control}");
         }
@@ -224,6 +264,9 @@ mod tests {
             "wait_for_idle",
             "heartbeats_list",
             "get_last_assistant_text",
+            "kernel_restart_status",
+            "review_get_state",
+            "review_get_settings",
         ] {
             assert!(!is_daemon_mutating_command(read_only), "{read_only}");
         }
@@ -240,9 +283,20 @@ mod tests {
             "rename",
             "prepare_update_restart",
             "commit_update_restart",
+            "review_set_stance",
+            "review_delete",
+            "review_cleanup_sessions",
+            "review_update_settings",
+            "cleanup_rlm_subagents",
         ] {
             assert!(is_daemon_mutating_command(mutating), "{mutating}");
         }
+    }
+
+    #[test]
+    fn provider_usage_is_control_plane_and_read_only() {
+        assert!(!is_session_plane_daemon_command("get_provider_usage"));
+        assert!(!is_daemon_mutating_command("get_provider_usage"));
     }
 
     #[test]

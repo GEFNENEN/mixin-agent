@@ -31,6 +31,8 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         abort_requested: false,
         turn_cancelled: false,
         turn_completed: false,
+        last_turn_error: None,
+        last_user_refine_error: None,
         suppress_aborted_row: false,
         shutdown_requested: false,
         supervisor_lost: false,
@@ -41,7 +43,10 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         rlm_depth: 0,
         runtime_kind: "top-level".to_string(),
         decision_child: false,
+        minted_board_path: None,
+        subagent_effort: None,
         rlm_child_id: None,
+        review_child: false,
         parent_active_session_id: None,
         parent_session_id: None,
         child_script: None,
@@ -52,9 +57,11 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         forced_all_steering: false,
         retry_abort_requested: false,
         queued_input_suspended: false,
+        abort_suspended_queue: false,
         pending_next_turn: Vec::new(),
         active_action: None,
         inbox_wake_due: None,
+        inbox_batch_allow_inline: true,
         inbox_shown_unaccepted: std::collections::BTreeSet::new(),
         run_cut_at_tool_boundary: false,
         running_tool_calls: std::collections::HashSet::new(),
@@ -83,6 +90,9 @@ fn burst_runner(engine: Arc<dyn SessionEngine>) -> TurnRunner {
         herdr: std::sync::Arc::new(std::sync::Mutex::new(crate::herdr::HerdrReporter::default())),
         inbox_arrivals: pa_core::session_engine::inbox::InboxArrivals::default(),
         inbox_engine: None,
+        ledger: std::sync::Arc::new(crate::review::ledger::LedgerRuntime::new(
+            std::path::PathBuf::from("/tmp"),
+        )),
     }
 }
 
@@ -138,6 +148,7 @@ struct GateProbeEngine {
     before_delivery: Mutex<Option<Box<dyn Fn() + Send>>>,
     boundaries: Mutex<Vec<Option<String>>>,
     turns_done: std::sync::atomic::AtomicUsize,
+    on_turn_done_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl SessionEngine for GateProbeEngine {
@@ -146,6 +157,9 @@ impl SessionEngine for GateProbeEngine {
     }
 
     fn on_turn_done(&self) {
+        if let Some(hook) = self.on_turn_done_hook.lock().unwrap().clone() {
+            hook();
+        }
         self.turns_done
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
@@ -815,9 +829,13 @@ async fn a_turns_tool_executions_count_onto_the_summary() {
                 model: None,
                 model_fallback_message: None,
                 bash_running: false,
+                running_kernel_bash: 0,
                 quota_parked: false,
                 subagents_running: false,
+                background_wake_work: false,
                 progress_note: None,
+                last_turn_error: None,
+                context_window: None,
             },
         )
     };
@@ -1022,4 +1040,52 @@ async fn prompt_restore_boundary_is_supplied_only_for_file_backed_stores() {
             "boundary capture must match durable ownership (file_backed={file_backed})"
         );
     }
+}
+
+#[tokio::test]
+async fn on_turn_done_runs_without_holding_session_core_lock() {
+    let engine = Arc::new(GateProbeEngine {
+        frames: vec![EngineEvent::Done(Ok(()))],
+        ..GateProbeEngine::default()
+    });
+    let dynamic: Arc<dyn SessionEngine> = engine.clone();
+    let runner = burst_runner(dynamic.clone());
+    let probe_core = Arc::clone(&runner.core);
+    let core_unlocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let core_unlocked_hook = Arc::clone(&core_unlocked);
+    *engine.on_turn_done_hook.lock().unwrap() = Some(Arc::new(move || {
+        let guard = probe_core
+            .try_lock()
+            .expect("SessionCore mutex must not be held across engine.on_turn_done()");
+        let _ = guard.busy;
+        core_unlocked_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+    }));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        runner.run_turn(
+            dynamic,
+            Lane::Steering,
+            vec![QueuedItem {
+                priority: QueuePriority::Human,
+                preview: None,
+                message: "go".to_string(),
+                custom_message: None,
+                agent_message: None,
+                queue_key: None,
+                admission_id: None,
+                images: Vec::new(),
+                done: None,
+                queue_visible: true,
+                policy: TurnPolicy::Queued,
+                forced_batch: false,
+            }],
+        ),
+    )
+    .await
+    .expect("run_turn must settle without deadlocking on SessionCore in on_turn_done");
+    assert!(core_unlocked.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        engine.turns_done.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
 }

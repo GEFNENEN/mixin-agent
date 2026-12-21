@@ -125,6 +125,63 @@ pub struct PromptInput {
     pub rlm_notice_nonce: Option<String>,
 }
 
+/// Keep an explicit JSON `null` distinct from an absent field: an absent
+/// update keeps the stored value, a `null` clears it.
+fn deserialize_some<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+/// The user's opinion about one finding. A stance never deletes a finding and
+/// never suppresses a future review. `None` clears the stance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonReviewStance {
+    #[default]
+    None,
+    NotIssue,
+    WontFix,
+}
+
+/// One session's automatic-review switch override (#79): follow the current
+/// connection default, or fix the switch on or off for this session. `On` and
+/// `Off` ignore later changes to the connection default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonReviewOverride {
+    #[default]
+    Inherit,
+    On,
+    Off,
+}
+
+/// One connection-level reviewer model selection (#52): an explicit provider
+/// and model id plus an optional reasoning level. Absent means the reviewer
+/// has no configured model, which makes a run `unavailable`, never `pass`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonReviewModel {
+    pub provider: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+}
+
+/// The language for human-readable review prose. Protocol tokens, paths,
+/// finding keys, and quoted evidence stay unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewOutputLanguage {
+    /// Match the latest human user message; fall back to English.
+    #[default]
+    Auto,
+    English,
+    SimplifiedChinese,
+}
+
 /// Client commands, tagged by `type`. Every variant carries `id` (bare
 /// commands) and a catch-all for unknown fields, so round-trips stay lossless.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -166,6 +223,23 @@ pub enum DaemonCommand {
         /// A previous response's `nextCursor`: the walk resumes after that file.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cursor: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// `session_storage`: selector-less disk-usage scan of top-level saved sessions.
+    SessionStorage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// `cleanup_saved_sessions`: selector-less age-based delete of inactive top-level sessions.
+    CleanupSavedSessions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        cleanup_hours: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exclude_session_path: Option<String>,
         #[serde(flatten)]
         rest: JsonMap,
     },
@@ -246,6 +320,22 @@ pub enum DaemonCommand {
         session_id: String,
         entry_id: String,
         usage: crate::ai::Usage,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Worker -> supervisor: the parent child registry's projected outcome for
+    /// one spawned child, stamped onto that child's roster summary.
+    WorkerChildOutcome {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        worker_token: String,
+        #[serde(default)]
+        child_active_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child_session_file: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child_session_id: Option<String>,
+        outcome: super::agent_roster::ChildOutcomeSummary,
         #[serde(flatten)]
         rest: JsonMap,
     },
@@ -514,6 +604,28 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// `restart_kernel` (capability `kernel_restart`): restart this session's
+    /// Python kernel without restarting the daemon. `mode: "restore"` keeps the
+    /// last saved namespace for the next boot; `"reset"` drops it and boots empty.
+    RestartKernel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// `kernel_restart_status` (capability `kernel_restart`): what a restart
+    /// would act on right now — whether a kernel process is actually running
+    /// and whether a complete saved namespace is available.
+    KernelRestartStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     /// `abort_and_send_queued` (schema 29, capability-gated in TS): abort the run and deliver the
     /// queued steering batch at the turn boundary (TS `AgentSession.abortAndSendQueued`).
     AbortAndSendQueued {
@@ -668,6 +780,16 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// Remove inactive subagent sessions older than `cleanup_hours` (1-168).
+    /// Running children are skipped.
+    CleanupRlmSubagents {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        cleanup_hours: u64,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     WaitForIdle {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -741,6 +863,21 @@ pub enum DaemonCommand {
         rest: JsonMap,
     },
     GetRlmChildren {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    GetSemanticEdges {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// The session tree's shared swarm board snapshot, read-only.
+    GetSwarmBoard {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         active_session_id: String,
@@ -892,6 +1029,127 @@ pub enum DaemonCommand {
         #[serde(flatten)]
         rest: JsonMap,
     },
+    /// The continual-harness refinement history visible to this session:
+    /// the session-local, project, and global stores, newest first.
+    HarnessRefinements {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// The session's review-ledger projection: findings, settings, audit
+    /// state, and revisions. Strictly read-only.
+    ReviewGetState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Manual Audit now (#71): re-audit the last completed agent turn against
+    /// the current ledger. The command carries no scope arguments.
+    ReviewAuditNow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Cancel the active ledger audit. Idempotent; a late child report is
+    /// fenced by its audit sequence.
+    ReviewCancel {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Set one finding's user stance and comment. `stance` is `none`,
+    /// `not_issue`, or `won't_fix`; the comment is plain editable text.
+    ReviewSetStance {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        finding_id: String,
+        stance: DaemonReviewStance,
+        #[serde(default)]
+        comment: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Delete one finding as a direct user action. No reason, tombstone,
+    /// archive, or undo is recorded.
+    ReviewDelete {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        finding_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Remove inactive reviewer subagent sessions for this session. An
+    /// explicit `cleanup_hours` overrides the stored cleanup age; absent keeps
+    /// the stored setting. Running children are skipped.
+    ReviewCleanupSessions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cleanup_hours: Option<u64>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Update one session's automatic-review switch override. Absent keeps the
+    /// stored value; `inherit`, `on`, or `off` are the three values.
+    ReviewUpdateSession {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enable_override: Option<DaemonReviewOverride>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// The connection-level reviewer settings: model, reasoning, format
+    /// retries, prose language, automatic review, and reviewer-session
+    /// cleanup. Connection-scoped, so it carries no session selector.
+    ReviewGetSettings {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Update the connection-level reviewer settings. Absent fields stay as
+    /// stored; a `null` `model` clears the selection.
+    ReviewUpdateSettings {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        /// `null` clears the reviewer model; an object is
+        /// `{provider, id, reasoning?}`; absent keeps the stored value.
+        #[allow(clippy::option_option)] // the tri-state IS the semantics
+        #[serde(
+            default,
+            deserialize_with = "deserialize_some",
+            skip_serializing_if = "Option::is_none"
+        )]
+        model: Option<Option<Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        format_retries: Option<u64>,
+        /// Human-readable review prose language. Absent keeps the stored value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_language: Option<ReviewOutputLanguage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_enabled: Option<bool>,
+        /// Whether reviewer sessions are cleaned before a review starts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cleanup_enabled: Option<bool>,
+        /// Reviewer-session cleanup age in hours (1-168).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cleanup_hours: Option<u64>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
     HeartbeatManage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
@@ -946,6 +1204,113 @@ pub enum DaemonCommand {
         id: Option<String>,
         active_session_id: String,
         action: Value,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Read the `OpenCode Go` account catalog plus the current quota windows.
+    /// Session-scoped; the worker answers from its own 30s quota cache.
+    GetOpencodeGoState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(default)]
+        refresh: bool,
+        #[serde(default)]
+        include_all_quotas: bool,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Read one provider's normalized usage from the active connection, ignoring session overrides.
+    /// Read-only control-plane; advertises `provider_usage`.
+    GetProviderUsage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        provider: String,
+        #[serde(default)]
+        refresh: bool,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Mutate the global `OpenCode Go` account catalog: add, `importCurrent`,
+    /// rename, remove, or setDefault. Control-plane.
+    SetOpencodeGoAccount {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_id: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Read stored/environment authentication metadata for `openai` and
+    /// `openai-codex` without returning tokens or refreshing credentials.
+    /// Read-only, control-plane.
+    GetProviderAuthState {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Remove the matching stored OAuth credential for a provider. Control-plane.
+    LogoutProvider {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        provider: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Start a daemon-owned subscription sign-in attempt for `openai`
+    /// (`Sign in with ChatGPT`) or `openai-codex` (Codex Subscription).
+    /// Control-plane, advertised by the `provider_signin` capability. Waits a
+    /// bounded time for the authorization URL; a pre-auth failure leaves no
+    /// attempt behind.
+    StartProviderSignin {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        provider: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Read one sign-in attempt's status: `pending`, `complete`, `failed`,
+    /// `cancelled`, or `expired`. Read-only, control-plane.
+    GetProviderSigninStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        attempt_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Submit the pasted redirect URL or authorization code for one pending
+    /// sign-in attempt. Single paste per attempt, control-plane.
+    SubmitProviderSigninCode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        attempt_id: String,
+        code: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Cancel one sign-in attempt. Idempotent on a terminal attempt; unknown
+    /// attempts error. Control-plane.
+    CancelProviderSignin {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        attempt_id: String,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Pin this session to one catalog account, or clear the pin with a null
+    /// `accountId`. Session-scoped.
+    SwitchOpencodeGoAccount {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_id: Option<String>,
         #[serde(flatten)]
         rest: JsonMap,
     },
@@ -1119,6 +1484,18 @@ pub enum DaemonCommand {
         rest: JsonMap,
     },
     Fork {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        active_session_id: String,
+        entry_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<ForkPosition>,
+        #[serde(flatten)]
+        rest: JsonMap,
+    },
+    /// Branch the session file at the entry's parent leaf without moving the
+    /// live worker; the caller opens the returned path as a separate session.
+    ForkPrepare {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         active_session_id: String,
@@ -1394,6 +1771,13 @@ mod tests {
     fn worker_register_roundtrip() {
         rt::<DaemonCommand>(
             r#"{"type":"worker_register","activeSessionId":"abc123def456","sessionId":"s-uuid","socketPath":"/tmp/w.sock","workerInstanceId":"inst-1","token":"tok","pid":4242}"#,
+        );
+    }
+
+    #[test]
+    fn provider_usage_roundtrip_is_connection_scoped() {
+        rt::<DaemonCommand>(
+            r#"{"type":"get_provider_usage","provider":"opencode-go","refresh":true}"#,
         );
     }
 

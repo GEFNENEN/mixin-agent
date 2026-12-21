@@ -42,6 +42,12 @@ pub struct RpcState {
     /// The context-rebuilding commands' serialization lane (`compact`,
     /// `refine`): they must not interleave.
     pub session_ops: Arc<tokio::sync::Mutex<()>>,
+    /// The session's cron/heartbeat scheduler (rebuilt on replacement).
+    pub(crate) cron_scheduler: Arc<
+        tokio::sync::Mutex<
+            Option<Arc<pa_core::cron::scheduler::AgentCronScheduler<super::cron::RpcCronHooks>>>,
+        >,
+    >,
 }
 
 impl RpcState {
@@ -160,6 +166,16 @@ pub fn kick_queue_pump(
             {
                 return;
             }
+            // The settled turn's threshold check (the daemon's
+            // `_checkCompaction` arm): run before the next queued batch so
+            // the queue delivers onto the compacted context, and after the
+            // last batch so an idle session compacts without a new prompt.
+            {
+                let handle = state.session.handle().await;
+                if std::sync::Arc::ptr_eq(&handle.engine, &engine) {
+                    super::compaction::auto_compact_if_due(&state, &handle).await;
+                }
+            }
             if !agent.has_queued_messages() {
                 break;
             }
@@ -275,6 +291,7 @@ async fn new_session(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseD
         return Err(error);
     }
     resume_pump(state);
+    super::cron::restart_cron_scheduler(state).await;
     Ok(ResponseData::Present(json!({ "cancelled": false })))
 }
 
@@ -440,7 +457,7 @@ async fn compact(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseData,
                 .await;
             ResponseData::Present(result)
         }
-        pa_core::session_engine::compact_session::CompactOutcome::Skipped(message) => {
+        pa_core::session_engine::compact_session::CompactOutcome::Skipped(skip) => {
             // TS `compaction_end` omits an undefined `result` (the skip
             // is observable, the result is not).
             state
@@ -451,7 +468,7 @@ async fn compact(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseData,
                     None,
                 ))
                 .await;
-            return Err(message.to_string());
+            return Err(skip.user_message().to_string());
         }
     };
     Ok(outcome_value)
@@ -463,14 +480,26 @@ async fn compact(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseData,
 /// aborted, willRetry, customInstructions?}`.
 #[must_use]
 pub fn compaction_frame(kind: &str, instructions: Option<&str>, result: Option<&Value>) -> Value {
+    compaction_frame_with_reason(kind, "requested", instructions, result)
+}
+
+/// The same frame with the caller's reason (`requested` for `/compact`,
+/// `threshold` for the automatic arm).
+#[must_use]
+pub fn compaction_frame_with_reason(
+    kind: &str,
+    reason: &str,
+    instructions: Option<&str>,
+    result: Option<&Value>,
+) -> Value {
     if kind == "compaction_start" {
-        let mut frame = json!({ "type": kind, "reason": "requested" });
+        let mut frame = json!({ "type": kind, "reason": reason });
         if let Some(instructions) = instructions {
             frame["customInstructions"] = json!(instructions);
         }
         frame
     } else {
-        let mut frame = json!({ "type": kind, "reason": "requested" });
+        let mut frame = json!({ "type": kind, "reason": reason });
         if let Some(result) = result {
             frame["result"] = result.clone();
         }
@@ -485,11 +514,29 @@ pub fn compaction_frame(kind: &str, instructions: Option<&str>, result: Option<&
 
 /// `refine`: run the refinement and answer with the `RefinementResult`.
 async fn refine(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseData, String> {
+    let scope = match payload.get("scope") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(
+            pa_core::refinement::HarnessScope::parse_name(value).ok_or_else(|| {
+                "refine scope must be 'local', 'project', or 'global'".to_string()
+            })?,
+        ),
+        Some(_) => return Err("refine scope must be a string".to_string()),
+    };
+    let global = match payload.get("global") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(*value),
+        Some(_) => return Err("refine global must be a boolean".to_string()),
+    };
+    if let (Some(scope), Some(global)) = (scope, global) {
+        if global != (scope == pa_core::refinement::HarnessScope::Global) {
+            return Err("refine scope and global disagree".to_string());
+        }
+    }
+    let global = global.unwrap_or(false);
     let options = pa_core::session_engine::refine::RefineOptions {
-        global: payload
-            .get("global")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        scope,
+        global,
         instructions: payload
             .get("instructions")
             .and_then(Value::as_str)

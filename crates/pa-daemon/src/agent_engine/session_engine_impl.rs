@@ -271,6 +271,16 @@ impl SessionEngine for AgentSessionEngine {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
     }
 
+    fn set_board_path(&self, path: Option<std::path::PathBuf>) {
+        self.board_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone_from(&path);
+        if let Some(children) = &self.children {
+            children.set_board_path(path);
+        }
+    }
+
     fn set_prompt_context_boundary(&self, leaf_id: Option<String>) {
         let boundary = match leaf_id {
             Some(leaf) => PromptContextBoundary::Leaf(leaf),
@@ -309,6 +319,11 @@ impl SessionEngine for AgentSessionEngine {
 
     /// The non-silent record of a revived session's model falling back.
     fn model_fallback_message(&self) -> Option<String> {
+        // An explicit model selection (a /model switch or a create flag)
+        // supersedes the startup fallback: the user has moved on.
+        if self.current_selection().model.is_some() {
+            return None;
+        }
         let decision = self
             .restored_model
             .lock()
@@ -339,6 +354,14 @@ impl SessionEngine for AgentSessionEngine {
         // The fully-qualified call names the inherent (async) apply over
         // this same-named trait method.
         Box::pin(async move { AgentSessionEngine::apply_pending_refine_outcome(self).await })
+    }
+
+    fn refine_outcome_owed(&self) -> bool {
+        AgentSessionEngine::refine_outcome_owed(self)
+    }
+
+    fn clear_refine_outcome_owed(&self) {
+        AgentSessionEngine::clear_refine_outcome_owed(self);
     }
 
     /// The worker's live session summary, rendered into the sender identity block.
@@ -381,6 +404,16 @@ impl SessionEngine for AgentSessionEngine {
         inbox: &std::sync::Arc<pa_core::session_engine::inbox::SessionInbox>,
     ) -> bool {
         self.is_live_inbox(inbox)
+    }
+
+    /// The last turn error and its epoch-ms recording time (operator
+    /// directive 2026-12-06): set when a turn settles with an error,
+    /// cleared by the next clean assistant reply.
+    fn last_turn_error(&self) -> Option<(String, i64)> {
+        self.last_turn_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn configure_service_tier(&self, tier: Option<pa_types::ai::ServiceTier>) {
@@ -429,6 +462,15 @@ impl SessionEngine for AgentSessionEngine {
         let _ = self.effective_thinking();
     }
 
+    fn set_request_api_key_override(&self, provider: &str, api_key: Option<String>) -> bool {
+        self.install_request_api_key_override(provider, api_key);
+        true
+    }
+
+    fn request_api_key_override(&self, provider: &str) -> Option<String> {
+        AgentSessionEngine::current_request_api_key_override(self, provider)
+    }
+
     fn configure_create_model(&self, selection: EngineModelSelection) {
         // The create's explicit flags fold into the runtime config (TS
         // `mergeAgentSessionRuntimeConfig`) and must survive the restore reset.
@@ -463,45 +505,60 @@ impl SessionEngine for AgentSessionEngine {
                 return false;
             }
         }
-        self.configure_model(selection);
-        let Ok(model) = self.resolve_model() else {
-            return false;
-        };
         self.rebuild_request_auth_registry();
-        {
-            // The switch's slot install serializes with the other slot
-            // writers' fence (the failover callbacks take the same lock),
-            // so a mid-switch turn never sees a half-swapped target.
-            let _reload_serialized = self
-                .reload_lock
+        let model = {
+            // Serialize the generation bump and every session-model write
+            // (`selection`, `provider_target`, live agent model/thinking,
+            // in-memory persistence, and turn-boundary model facts) under
+            // `reload_lock` with the failover callbacks and image-route
+            // swaps, so a concurrent failover switch or restore can never
+            // overtake or overwrite the user's selected model.
+            let _reload_serialized = self.reload_lock.blocking_lock();
+            self.configure_model(selection);
+            let Ok(model) = self.resolve_model() else {
+                return false;
+            };
+            self.model_switch_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            // When an image-model route is armed for an in-flight batch, keep
+            // the routed serving target active for this turn; `clear_image_route`
+            // installs the new session model as soon as the episode settles.
+            let image_route_armed = self
+                .image_route
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut target = self.provider_target.write().expect("provider target lock");
-            // The daemon's stream re-resolves request auth per provider
-            // call; the slot's auth half is write-only here.
-            *target = Some(ProviderTarget {
-                service_tier: *self.service_tier.read().expect("service tier lock"),
-                api_key: None,
-                model: model.clone(),
-                headers: None,
-            });
-        }
-        let session = self.session.blocking_lock();
-        if let Some(core) = session.as_deref() {
-            let provider = model.provider.clone();
-            let model_id = model.id.clone();
-            // ONE agent-lock acquisition updates model and level together
-            // (a mid-switch turn never sees a mismatch). No durable
-            // `thinking_level_change` row — `/thinking` owns it.
-            let level = map_thinking_level(self.effective_thinking());
-            let _ = self.runtime.block_on(
-                core.session
-                    .set_model_and_thinking_level(&model, &provider, &model_id, level),
-            );
-            // The turn-boundary model facts and the system prompt follow the
-            // switch. A core that is not built yet builds for the new model.
-            self.runtime.block_on(core.update_model_facts(&model));
-        }
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some();
+            if !image_route_armed {
+                let mut target = self.provider_target.write().expect("provider target lock");
+                // The daemon's stream re-resolves request auth per provider
+                // call; the slot's auth half is write-only here.
+                *target = Some(ProviderTarget {
+                    service_tier: *self.service_tier.read().expect("service tier lock"),
+                    api_key: None,
+                    model: model.clone(),
+                    headers: None,
+                });
+            }
+            let core = self.session.blocking_lock().clone();
+            if let Some(core) = core {
+                let provider = model.provider.clone();
+                let model_id = model.id.clone();
+                // ONE agent-lock acquisition updates model and level together
+                // (a mid-switch turn never sees a mismatch). No durable
+                // `thinking_level_change` row — `/thinking` owns it.
+                let level = map_thinking_level(self.effective_thinking());
+                self.runtime.block_on(async {
+                    let _ = core
+                        .session
+                        .set_model_and_thinking_level(&model, &provider, &model_id, level)
+                        .await;
+                    // The turn-boundary model facts and the system prompt follow the
+                    // switch. A core that is not built yet builds for the new model.
+                    core.update_model_facts(&model).await;
+                });
+            }
+            model
+        };
         if let Some(children) = &self.children {
             children.set_model(format!("{}/{}", model.provider, model.id));
         }
@@ -618,6 +675,19 @@ impl SessionEngine for AgentSessionEngine {
             .is_some_and(|children| children.has_running_children())
     }
 
+    fn running_kernel_bash(&self) -> u32 {
+        self.live_handles()
+            .and_then(|handles| handles.kernel_provisioner.upgrade())
+            .and_then(|provisioner| provisioner.manager())
+            .map_or(0, |manager| {
+                u32::try_from(manager.background_bash_handle_count()).unwrap_or(u32::MAX)
+            })
+    }
+
+    fn has_background_wake_work(&self) -> bool {
+        self.background_work_count() > 0
+    }
+
     /// `compact` over the hosted pa-core session: the session summarizes
     /// its own branch, persists the entry on its in-memory store, and
     /// rebuilds the loop context; the worker persists the durable entry.
@@ -694,9 +764,9 @@ impl SessionEngine for AgentSessionEngine {
             }
         };
         match compaction {
-            pa_core::session_engine::compact_session::CompactOutcome::Skipped(message) => {
+            pa_core::session_engine::compact_session::CompactOutcome::Skipped(skip) => {
                 CompactionOutcome::Skipped {
-                    message: message.to_string(),
+                    message: skip.user_message().to_string(),
                 }
             }
             pa_core::session_engine::compact_session::CompactOutcome::Ran(run) => {
@@ -909,6 +979,16 @@ impl SessionEngine for AgentSessionEngine {
             pa_ai::models::thinking_level_from_str(thinking)
                 .ok_or_else(|| anyhow::anyhow!("unknown thinking level \"{thinking}\""))?;
         }
+        // The session's delegation effort: the create flag or a spawn's
+        // stepped-down inheritance, else the settings default. Refinement
+        // children run a fixed prompt with no delegation machinery, so a
+        // configured default must not inject effort instructions there.
+        let subagent_effort = resolve_session_subagent_effort(
+            identity.subagent_effort,
+            identity.refine_child,
+            &pa_core::settings::SettingsManager::create(self.cwd(), &self.config.agent_dir),
+        );
+        *self.subagent_effort.write().expect("subagent effort lock") = subagent_effort;
         // The depth bound's precedence: chat override > inherited > global
         // setting > env > default (the shared resolver).
         let (max_depth, source) = pa_core::session_engine::rlm_host::resolve_rlm_max_depth(
@@ -967,6 +1047,7 @@ impl SessionEngine for AgentSessionEngine {
                 session_id: identity.session_id.clone(),
                 session_file: identity.session_file.clone(),
                 thinking: identity.thinking.clone(),
+                subagent_effort,
                 child_script: identity.child_script,
                 refine_child: identity.refine_child,
             };
@@ -977,12 +1058,15 @@ impl SessionEngine for AgentSessionEngine {
 
     /// An agent message from one of this session's children arrived: the
     /// registry records it so the child's no-reply notice is withheld.
-    fn mark_child_reply(&self, child_active_session_id: &str) {
+    fn mark_child_reply(&self, child_active_session_id: &str, child_session_id: Option<&str>) {
         if let Some(children) = &self.children {
             let children = Arc::clone(children);
             let child = child_active_session_id.to_string();
+            let durable = child_session_id.map(str::to_string);
             self.runtime.spawn(async move {
-                children.mark_replied(&child).await;
+                children
+                    .mark_replied_with_session(&child, durable.as_deref())
+                    .await;
             });
         }
     }
@@ -1093,6 +1177,73 @@ impl SessionEngine for AgentSessionEngine {
                 return Vec::new();
             };
             children.child_snapshots().await
+        })
+    }
+
+    fn rlm_child_display_snapshots(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Value>> + Send + '_>> {
+        let children = self.children.clone();
+        Box::pin(async move {
+            let Some(children) = children else {
+                return Vec::new();
+            };
+            children.display_snapshots().await
+        })
+    }
+
+    fn semantic_edges_export(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = pa_core::session_engine::semantic_edges::SemanticEdgeSet,
+                > + Send
+                + '_,
+        >,
+    > {
+        let children = self.children.clone();
+        let (fallback_session_id, fallback_ledger_path) = {
+            let guard = self
+                .semantic_identity
+                .lock()
+                .expect("semantic identity lock");
+            (
+                guard.as_ref().map(|identity| identity.session_id.clone()),
+                guard
+                    .as_ref()
+                    .and_then(|identity| identity.ledger_path.clone()),
+            )
+        };
+        let artifacts_root =
+            crate::context_tree_children::session_artifacts_dir(&self.config.agent_dir);
+        Box::pin(async move {
+            let root_recorder = {
+                let guard = self.session.lock().await;
+                guard
+                    .as_deref()
+                    .and_then(|engine| engine.session.semantic_edges())
+            };
+            let root_session_id = root_recorder
+                .as_ref()
+                .map(|recorder| recorder.session_id().to_string())
+                .or(fallback_session_id);
+            let root_events = root_recorder.map(|recorder| recorder.events());
+            let child_roots = match children {
+                Some(children) => children.semantic_edge_child_roots().await,
+                None => Vec::new(),
+            };
+            tokio::task::spawn_blocking(move || {
+                collect_and_fold_semantic_edges(
+                    root_events,
+                    fallback_ledger_path.as_deref(),
+                    root_session_id,
+                    &artifacts_root,
+                    child_roots,
+                )
+            })
+            .await
+            .unwrap_or_default()
         })
     }
 
@@ -1269,9 +1420,14 @@ impl SessionEngine for AgentSessionEngine {
         &self,
         options: pa_core::session_engine::refine::RefineOptions,
     ) -> anyhow::Result<Value> {
-        // The rollback plans without a model call; the commit waits for
-        // the session to go idle.
-        let model = self.resolve_model()?;
+        // Refine calls the provider directly (the refiner seam, not the
+        // session's switchable stream), so it takes the model the stream would
+        // use: `session_model` carries the target's auth headers, without which
+        // a provider that routes on one rejects the call (opencode-go answers
+        // 400 MissingSessionID, which reached the refiner as an empty reply).
+        // The rollback plans without a model call; the commit waits for the
+        // session to go idle.
+        let model = self.session_model()?;
         self.ensure_core_session(&model)?;
         let (model, api_key) = self.resolve_request_target(model);
         // The lock covers the clone only; the commit below must not ride it.
@@ -1515,6 +1671,7 @@ impl SessionEngine for AgentSessionEngine {
         if let Some(agent) = agent {
             agent.abort();
         }
+        self.turn_abort_notify.notify_waiters();
         // The session's kernel stops its current user cell too (attached or
         // detached): the run's own signal cannot reach a cell the run left
         // behind (an auto-backgrounded one), so the abort path targets the
@@ -1530,6 +1687,51 @@ impl SessionEngine for AgentSessionEngine {
     fn abort_background_cell(&self) -> bool {
         self.kernel_manager()
             .is_some_and(|manager| manager.abort_detached_execution())
+    }
+
+    /// Restart the kernel through the same provisioner the cell executor uses:
+    /// the Arc-cloned core session keeps reads free while the destructive
+    /// stop runs; the next cell boots lazily.
+    fn restart_kernel(
+        &self,
+        keep_snapshot: bool,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = anyhow::Result<pa_core::kernel::provisioner::KernelRestartOutcome>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let session = self.session.lock().await.clone();
+            match session {
+                Some(session) => Ok(session.restart_kernel(keep_snapshot).await),
+                None => Ok(pa_core::kernel::provisioner::KernelRestartOutcome::default()),
+            }
+        })
+    }
+
+    /// What a restart would act on right now, read from the same core session
+    /// the restart uses. A session that is not built yet has no kernel and no
+    /// namespace.
+    fn kernel_restart_status(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = anyhow::Result<pa_core::kernel::provisioner::KernelRestartStatus>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let session = self.session.lock().await.clone();
+            Ok(session.map_or_else(
+                pa_core::kernel::provisioner::KernelRestartStatus::default,
+                |session| session.kernel_restart_status(),
+            ))
+        })
     }
 
     /// `set_steering_mode` / `set_follow_up_mode`: the queue delivery modes
@@ -1587,4 +1789,461 @@ pub(crate) fn injected_custom_parse_failed_log_line(
          agent_message_id={agent_message_id:?} session_file={session_file:?} \
          customType={custom_type:?} keys={keys:?} bytes={bytes}"
     )
+}
+
+/// Collect the root session's ledger and every descendant child/grandchild
+/// ledger (including deleted children and multi-level descendants stored under
+/// `session-artifacts/<parent_session_id>/<child_id>`), then fold into a
+/// Verifiers [`pa_core::session_engine::semantic_edges::SemanticEdgeSet`].
+fn collect_and_fold_semantic_edges(
+    root_events: Option<Vec<pa_core::session_engine::semantic_edges::SemanticEdgeLedgerEvent>>,
+    fallback_ledger_path: Option<&std::path::Path>,
+    root_session_id: Option<String>,
+    artifacts_root: &std::path::Path,
+    child_roots: Vec<(std::path::PathBuf, Option<String>)>,
+) -> pa_core::session_engine::semantic_edges::SemanticEdgeSet {
+    use std::collections::{HashSet, VecDeque};
+    use std::path::{Path, PathBuf};
+
+    use pa_core::session_engine::semantic_edges::{
+        fold_semantic_edges, read_ledger_events, semantic_edge_ledger_path, SemanticEdgeLedgerEvent,
+    };
+
+    fn canonical_or_raw(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    fn enqueue_registered_session_ids(
+        events: &[SemanticEdgeLedgerEvent],
+        pending_session_ids: &mut VecDeque<String>,
+    ) {
+        for event in events {
+            if let SemanticEdgeLedgerEvent::SessionRegistered { session_id, .. } = event {
+                pending_session_ids.push_back(session_id.clone());
+            }
+        }
+    }
+
+    let mut ledgers = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut visited_session_ids: HashSet<String> = HashSet::new();
+    let mut pending_session_ids: VecDeque<String> = VecDeque::new();
+    let mut pending_dirs: VecDeque<PathBuf> = VecDeque::new();
+
+    if let Some(path) = fallback_ledger_path {
+        seen_paths.insert(canonical_or_raw(path));
+    }
+    if let Some(events) = root_events {
+        enqueue_registered_session_ids(&events, &mut pending_session_ids);
+        if !events.is_empty() {
+            ledgers.push(events);
+        }
+    } else if let Some(path) = fallback_ledger_path {
+        let events = read_ledger_events(path);
+        enqueue_registered_session_ids(&events, &mut pending_session_ids);
+        if !events.is_empty() {
+            ledgers.push(events);
+        }
+    }
+    if let Some(session_id) = root_session_id {
+        pending_session_ids.push_back(session_id);
+    }
+
+    for (dir, session_id) in child_roots {
+        pending_dirs.push_back(dir);
+        if let Some(session_id) = session_id {
+            pending_session_ids.push_back(session_id);
+        }
+    }
+
+    while !pending_dirs.is_empty() || !pending_session_ids.is_empty() {
+        while let Some(dir) = pending_dirs.pop_front() {
+            if let Some(ledger_path) = semantic_edge_ledger_path(Some(&dir), None) {
+                if seen_paths.insert(canonical_or_raw(&ledger_path)) {
+                    let events = read_ledger_events(&ledger_path);
+                    if !events.is_empty() {
+                        enqueue_registered_session_ids(&events, &mut pending_session_ids);
+                        ledgers.push(events);
+                    }
+                }
+            }
+        }
+        while let Some(session_id) = pending_session_ids.pop_front() {
+            if visited_session_ids.insert(session_id.clone()) {
+                pending_dirs.extend(crate::context_tree_children::child_session_dirs(
+                    &artifacts_root.join(&session_id),
+                ));
+            }
+        }
+    }
+
+    fold_semantic_edges(&ledgers)
+}
+
+/// The session's delegation effort: the create flag or a spawn's
+/// stepped-down inheritance, else the settings default. Refinement
+/// children run a fixed prompt with no delegation machinery, so a
+/// configured default (`defaultSubagentEffort`) must not inject effort
+/// instructions there.
+fn resolve_session_subagent_effort(
+    subagent_effort: Option<pa_types::ai::SubagentEffort>,
+    refine_child: bool,
+    settings: &pa_core::settings::SettingsManager,
+) -> Option<pa_types::ai::SubagentEffort> {
+    if refine_child {
+        None
+    } else {
+        subagent_effort.or_else(|| settings.get_default_subagent_effort())
+    }
+}
+
+#[cfg(test)]
+mod semantic_edges_export_tests {
+    use super::collect_and_fold_semantic_edges;
+    use pa_core::session_engine::semantic_edges::{
+        ChildCancelledReason, SemanticEdge, SemanticEdgeLedgerEvent, SEMANTIC_EDGES_LEDGER_FILENAME,
+    };
+
+    fn write_ledger(dir: &std::path::Path, events: &[SemanticEdgeLedgerEvent]) {
+        std::fs::create_dir_all(dir).expect("create ledger dir");
+        let body = events
+            .iter()
+            .map(|event| serde_json::to_string(event).expect("serialize ledger event"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(
+            dir.join(SEMANTIC_EDGES_LEDGER_FILENAME),
+            format!("{body}\n"),
+        )
+        .expect("write ledger");
+    }
+
+    #[test]
+    fn export_walks_grandchildren_under_session_artifacts_and_retains_deleted_children() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let artifacts_root = tmp.path().join("session-artifacts");
+        let root_dir = artifacts_root.join("root-sess");
+        let child_live_dir = artifacts_root.join("root-sess").join("sub-live");
+        let child_deleted_dir = artifacts_root.join("root-sess").join("sub-deleted");
+        let grandchild_dir = artifacts_root
+            .join("child-live-sess")
+            .join("sub-grandchild");
+        let great_grandchild_dir = artifacts_root
+            .join("grandchild-sess")
+            .join("sub-great-grandchild");
+        // Non-child sibling artifact directory must be ignored cleanly.
+        std::fs::create_dir_all(root_dir.join("harness")).expect("harness dir");
+
+        let root_events = vec![
+            SemanticEdgeLedgerEvent::SessionRegistered {
+                session_id: "root-sess".to_string(),
+                parent_session_id: None,
+                spawned_by_request_id: None,
+            },
+            SemanticEdgeLedgerEvent::RequestStarted {
+                request_id: "r1".to_string(),
+                session_id: "root-sess".to_string(),
+                compaction_id: None,
+            },
+            SemanticEdgeLedgerEvent::RequestFinished {
+                request_id: "r1".to_string(),
+            },
+            SemanticEdgeLedgerEvent::RequestStarted {
+                request_id: "r2".to_string(),
+                session_id: "root-sess".to_string(),
+                compaction_id: None,
+            },
+            SemanticEdgeLedgerEvent::RequestFinished {
+                request_id: "r2".to_string(),
+            },
+            SemanticEdgeLedgerEvent::ChildCancelled {
+                session_id: "root-sess".to_string(),
+                child_session_id: "child-deleted-sess".to_string(),
+                request_id: "r2".to_string(),
+                reason: ChildCancelledReason::ParentDelete,
+            },
+        ];
+        write_ledger(&root_dir, &root_events);
+
+        write_ledger(
+            &child_live_dir,
+            &[
+                SemanticEdgeLedgerEvent::SessionRegistered {
+                    session_id: "child-live-sess".to_string(),
+                    parent_session_id: Some("root-sess".to_string()),
+                    spawned_by_request_id: Some("r1".to_string()),
+                },
+                SemanticEdgeLedgerEvent::RequestStarted {
+                    request_id: "c1".to_string(),
+                    session_id: "child-live-sess".to_string(),
+                    compaction_id: None,
+                },
+                SemanticEdgeLedgerEvent::RequestFinished {
+                    request_id: "c1".to_string(),
+                },
+            ],
+        );
+
+        write_ledger(
+            &child_deleted_dir,
+            &[
+                SemanticEdgeLedgerEvent::SessionRegistered {
+                    session_id: "child-deleted-sess".to_string(),
+                    parent_session_id: Some("root-sess".to_string()),
+                    spawned_by_request_id: Some("r1".to_string()),
+                },
+                SemanticEdgeLedgerEvent::RequestStarted {
+                    request_id: "d1".to_string(),
+                    session_id: "child-deleted-sess".to_string(),
+                    compaction_id: None,
+                },
+                SemanticEdgeLedgerEvent::RequestFinished {
+                    request_id: "d1".to_string(),
+                },
+                SemanticEdgeLedgerEvent::RequestStarted {
+                    request_id: "d2".to_string(),
+                    session_id: "child-deleted-sess".to_string(),
+                    compaction_id: None,
+                },
+                SemanticEdgeLedgerEvent::RequestFinished {
+                    request_id: "d2".to_string(),
+                },
+            ],
+        );
+
+        write_ledger(
+            &grandchild_dir,
+            &[
+                SemanticEdgeLedgerEvent::SessionRegistered {
+                    session_id: "grandchild-sess".to_string(),
+                    parent_session_id: Some("child-live-sess".to_string()),
+                    spawned_by_request_id: Some("c1".to_string()),
+                },
+                SemanticEdgeLedgerEvent::RequestStarted {
+                    request_id: "g1".to_string(),
+                    session_id: "grandchild-sess".to_string(),
+                    compaction_id: None,
+                },
+                SemanticEdgeLedgerEvent::RequestFinished {
+                    request_id: "g1".to_string(),
+                },
+            ],
+        );
+
+        write_ledger(
+            &great_grandchild_dir,
+            &[
+                SemanticEdgeLedgerEvent::SessionRegistered {
+                    session_id: "great-grandchild-sess".to_string(),
+                    parent_session_id: Some("grandchild-sess".to_string()),
+                    spawned_by_request_id: Some("g1".to_string()),
+                },
+                SemanticEdgeLedgerEvent::RequestStarted {
+                    request_id: "gg1".to_string(),
+                    session_id: "great-grandchild-sess".to_string(),
+                    compaction_id: None,
+                },
+                SemanticEdgeLedgerEvent::RequestFinished {
+                    request_id: "gg1".to_string(),
+                },
+            ],
+        );
+
+        // Pass only the live child via `child_roots` to prove both deleted
+        // sibling discovery and multi-level grandchild discovery via
+        // `session-artifacts/<session_id>/<child_id>`.
+        let root_ledger = root_dir.join(SEMANTIC_EDGES_LEDGER_FILENAME);
+        let edge_set = collect_and_fold_semantic_edges(
+            Some(root_events),
+            Some(root_ledger.as_path()),
+            Some("root-sess".to_string()),
+            &artifacts_root,
+            vec![(child_live_dir, Some("child-live-sess".to_string()))],
+        );
+
+        for expected in [
+            SemanticEdge {
+                source_request_id: "r1".to_string(),
+                target_request_id: "r2".to_string(),
+                edge_type: "continuation".to_string(),
+            },
+            SemanticEdge {
+                source_request_id: "r1".to_string(),
+                target_request_id: "c1".to_string(),
+                edge_type: "subagent_call".to_string(),
+            },
+            SemanticEdge {
+                source_request_id: "r1".to_string(),
+                target_request_id: "d1".to_string(),
+                edge_type: "subagent_call".to_string(),
+            },
+            SemanticEdge {
+                source_request_id: "d1".to_string(),
+                target_request_id: "d2".to_string(),
+                edge_type: "continuation".to_string(),
+            },
+            SemanticEdge {
+                source_request_id: "r2".to_string(),
+                target_request_id: "d2".to_string(),
+                edge_type: "subagent_cancel".to_string(),
+            },
+            SemanticEdge {
+                source_request_id: "c1".to_string(),
+                target_request_id: "g1".to_string(),
+                edge_type: "subagent_call".to_string(),
+            },
+            SemanticEdge {
+                source_request_id: "g1".to_string(),
+                target_request_id: "gg1".to_string(),
+                edge_type: "subagent_call".to_string(),
+            },
+        ] {
+            assert!(
+                edge_set.edges.contains(&expected),
+                "missing expected edge {expected:?} in {:?}",
+                edge_set.edges
+            );
+        }
+    }
+
+    #[test]
+    fn export_retains_deleted_no_session_temp_child_and_its_grandchildren() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let artifacts_root = tmp.path().join("session-artifacts");
+        // In `--no-session` mode, a direct child lives outside `session-artifacts/<root>`
+        // (e.g. a temp dir) and is only reachable via `child_roots` (live + deleted).
+        let deleted_temp_child_dir = tmp.path().join("prime-agent-rlm-sub-temp");
+        let grandchild_dir = artifacts_root.join("temp-child-sess").join("sub-gc");
+
+        let root_events = vec![
+            SemanticEdgeLedgerEvent::SessionRegistered {
+                session_id: "ephemeral-root".to_string(),
+                parent_session_id: None,
+                spawned_by_request_id: None,
+            },
+            SemanticEdgeLedgerEvent::RequestStarted {
+                request_id: "r1".to_string(),
+                session_id: "ephemeral-root".to_string(),
+                compaction_id: None,
+            },
+            SemanticEdgeLedgerEvent::RequestFinished {
+                request_id: "r1".to_string(),
+            },
+            SemanticEdgeLedgerEvent::ChildCancelled {
+                session_id: "ephemeral-root".to_string(),
+                child_session_id: "temp-child-sess".to_string(),
+                request_id: "r1".to_string(),
+                reason: ChildCancelledReason::ParentDelete,
+            },
+        ];
+
+        write_ledger(
+            &deleted_temp_child_dir,
+            &[
+                SemanticEdgeLedgerEvent::SessionRegistered {
+                    session_id: "temp-child-sess".to_string(),
+                    parent_session_id: Some("ephemeral-root".to_string()),
+                    spawned_by_request_id: Some("r1".to_string()),
+                },
+                SemanticEdgeLedgerEvent::RequestStarted {
+                    request_id: "tc1".to_string(),
+                    session_id: "temp-child-sess".to_string(),
+                    compaction_id: None,
+                },
+                SemanticEdgeLedgerEvent::RequestFinished {
+                    request_id: "tc1".to_string(),
+                },
+            ],
+        );
+
+        write_ledger(
+            &grandchild_dir,
+            &[
+                SemanticEdgeLedgerEvent::SessionRegistered {
+                    session_id: "gc-sess".to_string(),
+                    parent_session_id: Some("temp-child-sess".to_string()),
+                    spawned_by_request_id: Some("tc1".to_string()),
+                },
+                SemanticEdgeLedgerEvent::RequestStarted {
+                    request_id: "gc1".to_string(),
+                    session_id: "gc-sess".to_string(),
+                    compaction_id: None,
+                },
+                SemanticEdgeLedgerEvent::RequestFinished {
+                    request_id: "gc1".to_string(),
+                },
+            ],
+        );
+
+        let edge_set = collect_and_fold_semantic_edges(
+            Some(root_events),
+            None,
+            Some("ephemeral-root".to_string()),
+            &artifacts_root,
+            vec![(deleted_temp_child_dir, Some("temp-child-sess".to_string()))],
+        );
+
+        for expected in [
+            SemanticEdge {
+                source_request_id: "r1".to_string(),
+                target_request_id: "tc1".to_string(),
+                edge_type: "subagent_call".to_string(),
+            },
+            SemanticEdge {
+                source_request_id: "r1".to_string(),
+                target_request_id: "tc1".to_string(),
+                edge_type: "subagent_cancel".to_string(),
+            },
+            SemanticEdge {
+                source_request_id: "tc1".to_string(),
+                target_request_id: "gc1".to_string(),
+                edge_type: "subagent_call".to_string(),
+            },
+        ] {
+            assert!(
+                edge_set.edges.contains(&expected),
+                "missing expected edge {expected:?} in {:?}",
+                edge_set.edges
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod subagent_effort_resolution_tests {
+    use super::resolve_session_subagent_effort;
+    use pa_core::settings::{Settings, SettingsManager};
+    use pa_types::ai::SubagentEffort;
+
+    fn settings_with_default(effort: Option<SubagentEffort>) -> SettingsManager {
+        SettingsManager::in_memory(&Settings {
+            default_subagent_effort: effort,
+            ..Settings::default()
+        })
+    }
+
+    #[test]
+    fn an_ordinary_session_falls_back_to_the_settings_default() {
+        let settings = settings_with_default(Some(SubagentEffort::High));
+        assert_eq!(
+            resolve_session_subagent_effort(None, false, &settings),
+            Some(SubagentEffort::High)
+        );
+        assert_eq!(
+            resolve_session_subagent_effort(Some(SubagentEffort::Low), false, &settings),
+            Some(SubagentEffort::Low)
+        );
+    }
+
+    #[test]
+    fn a_refinement_child_never_receives_the_settings_default() {
+        let settings = settings_with_default(Some(SubagentEffort::High));
+        assert_eq!(resolve_session_subagent_effort(None, true, &settings), None);
+        // Even an explicitly carried effort is dropped: the refinement
+        // prompt has no delegation layer.
+        assert_eq!(
+            resolve_session_subagent_effort(Some(SubagentEffort::High), true, &settings),
+            None
+        );
+    }
 }

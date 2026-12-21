@@ -138,6 +138,7 @@ fn host(
     FactoryHost::new(FactoryHostConfig {
         agent_dir: dir.to_path_buf(),
         global_harness_dir: crate::refinement::get_global_harness_state_dir(dir),
+        project_harness_dir: None,
         local_harness_dir: local.then(|| dir.join("local-harness")),
         session_model,
         allowed_models,

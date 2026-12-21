@@ -135,6 +135,49 @@ pub trait SessionEngine: Send + Sync {
         false
     }
 
+    /// Restart the session's Python kernel without restarting the daemon.
+    /// `keep_snapshot` leaves the last saved namespace for the next boot;
+    /// `false` drops it and makes the next boot start empty. The outcome names
+    /// what the next boot can restore and any failed discard. Engines without a
+    /// kernel no-op.
+    fn restart_kernel(
+        &self,
+        _keep_snapshot: bool,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<pa_core::kernel::provisioner::KernelRestartOutcome>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async {
+            Ok::<pa_core::kernel::provisioner::KernelRestartOutcome, anyhow::Error>(
+                pa_core::kernel::provisioner::KernelRestartOutcome::default(),
+            )
+        })
+    }
+
+    /// What a kernel restart would act on now: whether a kernel process is
+    /// actually running and whether a complete saved namespace is available.
+    /// Engines without a kernel report neither.
+    fn kernel_restart_status(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<pa_core::kernel::provisioner::KernelRestartStatus>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async {
+            Ok::<pa_core::kernel::provisioner::KernelRestartStatus, anyhow::Error>(
+                pa_core::kernel::provisioner::KernelRestartStatus::default(),
+            )
+        })
+    }
+
     /// Switch the queue delivery modes live: apply the persisted mode to
     /// the engine's agent-level queues too.
     fn set_queue_modes(&self, steering: Option<&str>, follow_up: Option<&str>) {
@@ -183,6 +226,17 @@ pub trait SessionEngine: Send + Sync {
     fn apply_pending_refine_outcome(&self) -> PendingRefineApply<'_> {
         Box::pin(async { None })
     }
+
+    /// Whether a settled refinement outcome is still owed to the session:
+    /// parked for the runner's idle-boundary apply, or mid-apply/mid-emit.
+    /// `Worker::wait_until_idle` and `wait_until_quiescent` hold on this debt.
+    fn refine_outcome_owed(&self) -> bool {
+        false
+    }
+
+    /// Release one owed refinement outcome after the runner has emitted its
+    /// durable rows and event.
+    fn clear_refine_outcome_owed(&self) {}
 
     /// Run one branch summary (`navigate_tree` with `summarize`): summarize
     /// the abandoned branch's entries; the engine owns the model call.
@@ -262,6 +316,12 @@ pub trait SessionEngine: Send + Sync {
         let _ = path;
     }
 
+    /// Tell the engine which ephemeral tree-scoped swarm board path a
+    /// `--no-session` tree shares (inherited by spawned descendants).
+    fn set_board_path(&self, path: Option<std::path::PathBuf>) {
+        let _ = path;
+    }
+
     /// Capture the worker-owned durable leaf before the current prompt rows
     /// persist. Lazy engines restore model context only through this boundary;
     /// admission supplies the current rows once. This must not build a session.
@@ -292,6 +352,19 @@ pub trait SessionEngine: Send + Sync {
     /// Adopt the explicit model selection carried by the create command:
     /// the flags are authoritative and survive every session replacement.
     fn configure_create_model(&self, _selection: EngineModelSelection) {}
+
+    /// Pin the next requests for `provider` to `api_key`, or clear the pin
+    /// with `None`. The key is process-only and never serialized. Engines
+    /// without a live request-auth resolver (the scripted harness) return
+    /// `false`.
+    fn set_request_api_key_override(&self, _provider: &str, _api_key: Option<String>) -> bool {
+        false
+    }
+
+    /// The current process-only account key pinned for `provider`.
+    fn request_api_key_override(&self, _provider: &str) -> Option<String> {
+        None
+    }
 
     /// The create's model selection settled (after the saved-model restore),
     /// plus whether the session continues an existing file.
@@ -360,6 +433,22 @@ pub trait SessionEngine: Send + Sync {
         false
     }
 
+    /// The number of live kernel `bash()` handles for the session: ordinary
+    /// shell commands, excluding persistent shells (the kernel registry counts
+    /// those separately). Engines without a kernel report zero.
+    fn running_kernel_bash(&self) -> u32 {
+        0
+    }
+
+    /// Live background work whose completion wakes this session:
+    /// non-persistent background `bash(...)` jobs plus detached or
+    /// auto-backgrounded Python cells. Persistent shells are excluded —
+    /// they may run indefinitely (a server), so they must not hold a
+    /// "working" status open; their exit still notifies the session.
+    fn has_background_wake_work(&self) -> bool {
+        false
+    }
+
     /// Apply a live model switch (the daemon `set_model` command, TS
     /// `session.setModel`): the selection merges over the current one and
     /// a built session's agent and provider stream follow the new model on
@@ -384,6 +473,14 @@ pub trait SessionEngine: Send + Sync {
     /// The session's newest accepted progress note; engines without a note
     /// store report `None`.
     fn progress_note(&self) -> Option<String> {
+        None
+    }
+
+    /// The session's last turn error and its epoch-ms recording time
+    /// (operator directive 2026-12-06): set when a turn settles with an
+    /// error, cleared by the next clean assistant reply. Engines without
+    /// turn tracking report `None`.
+    fn last_turn_error(&self) -> Option<(String, i64)> {
         None
     }
 
@@ -438,7 +535,7 @@ pub trait SessionEngine: Send + Sync {
 
     /// An agent message from one of this session's RLM children reached this
     /// session: the child's terminal no-reply notice can be withheld.
-    fn mark_child_reply(&self, _child_active_session_id: &str) {}
+    fn mark_child_reply(&self, _child_active_session_id: &str, _child_session_id: Option<&str>) {}
 
     /// The session's RLM children as wire snapshots (the `get_rlm_children`
     /// response and the context-tree children).
@@ -446,6 +543,30 @@ pub trait SessionEngine: Send + Sync {
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Value>> + Send + '_>> {
         Box::pin(async { Vec::new() })
+    }
+
+    /// The `get_rlm_children` rows with each child's latest display status.
+    /// The default keeps the cached rows for engines without a child
+    /// registry.
+    fn rlm_child_display_snapshots(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<Value>> + Send + '_>> {
+        self.rlm_child_snapshots()
+    }
+
+    /// Fold this session's semantic-edge ledger (and any descendant child
+    /// ledgers) into a Verifiers `SemanticEdgeSet`.
+    fn semantic_edges_export(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = pa_core::session_engine::semantic_edges::SemanticEdgeSet,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async { pa_core::session_engine::semantic_edges::SemanticEdgeSet::default() })
     }
 
     /// The connection-surface command catalog: prompt templates, then

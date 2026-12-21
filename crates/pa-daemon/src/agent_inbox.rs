@@ -104,16 +104,42 @@ impl AgentSessionEngine {
     /// `create` replacement that installs the next session's store — either
     /// waits for this append (the replacement's build can only open the
     /// journal after the clear, with the record already on disk) or lands
-    /// first and this call answers `None` (the sender retries into the
-    /// replacement store). A retired store never takes an append that could
-    /// race the next build's reopen and compaction of the same journal, and
-    /// a delivery can never succeed against a store the replacement cannot
-    /// read.
+    /// first and this call refuses with "Target session is closed". A
+    /// retired store never takes an append that could race the next build's
+    /// reopen and compaction of the same journal, and a delivery can never
+    /// succeed against a store the replacement cannot read. A live store
+    /// over its quota refuses too ([`SessionInbox::try_push`]).
     ///
     /// # Panics
     ///
     /// Panics when the inbox slot lock is poisoned.
     pub(crate) fn push_to_live_inbox(
+        &self,
+        inbox: &Arc<SessionInbox>,
+        notice: pa_core::session_engine::inbox::InboxNotice,
+        at_ms: u64,
+    ) -> Result<pa_core::session_engine::inbox::InboxMessage, String> {
+        let slot = self
+            .inbox
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !slot
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, inbox))
+        {
+            return Err("Target session is closed".to_string());
+        }
+        inbox.try_push(notice, at_ms)
+    }
+
+    /// Durable live-inbox append that bypasses external fan-in quotas for
+    /// local kernel completion notices on an orphaned worker (`supervisor_lost`)
+    /// so completions are preserved without starting an unmonitored model turn.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the inbox slot lock is poisoned.
+    pub(crate) fn push_to_live_inbox_unbounded(
         &self,
         inbox: &Arc<SessionInbox>,
         notice: pa_core::session_engine::inbox::InboxNotice,
@@ -156,12 +182,22 @@ impl AgentSessionEngine {
         {
             return None;
         }
-        Some(inbox.withdraw_heartbeat(job_id))
+        Some(inbox.remove_where(|message| message.is_heartbeat_fire(job_id)))
+    }
+}
+
+impl AgentSessionEngine {
+    /// Current count of active (unsettled) child subagents for this session.
+    pub(crate) fn active_agent_count(&self) -> usize {
+        self.children
+            .as_ref()
+            .map_or(0, |children| children.active_child_count())
     }
 }
 
 /// `agentInbox.enabled` (default on): the kill switch that restores
-/// direct notice-row steering.
+/// direct notice-row steering. Deliveries past the direct route's pending
+/// cap still spill into the inbox.
 pub(crate) fn inbox_enabled(cwd: &Path, agent_dir: &Path) -> bool {
     pa_core::settings::SettingsManager::create(cwd, agent_dir).get_agent_inbox_enabled()
 }
@@ -170,6 +206,47 @@ pub(crate) fn inbox_enabled(cwd: &Path, agent_dir: &Path) -> bool {
 pub(crate) fn reminder_interval_ms(cwd: &Path, agent_dir: &Path) -> u64 {
     pa_core::settings::SettingsManager::create(cwd, agent_dir)
         .get_agent_inbox_reminder_interval_ms()
+}
+
+/// Resolve the frequency-based inbox routing configuration from settings.
+pub(crate) fn routing_config(
+    cwd: &Path,
+    agent_dir: &Path,
+) -> pa_core::session_engine::inbox::InboxRoutingConfig {
+    let settings = pa_core::settings::SettingsManager::create(cwd, agent_dir);
+    pa_core::session_engine::inbox::InboxRoutingConfig {
+        enabled: settings.get_agent_inbox_enabled(),
+        mode: settings.get_agent_inbox_mode(),
+        swarm_agent_threshold: settings.get_agent_inbox_swarm_agent_threshold(),
+        burst_threshold: settings.get_agent_inbox_burst_threshold(),
+        burst_window_ms: settings.get_agent_inbox_burst_window_ms(),
+    }
+}
+
+/// Record one inbox arrival in `engine.inbox_router` and report whether the
+/// queued wake row may inline 1-2 items (`true` in quiet `Auto` mode; `false`
+/// under explicit `Pull`, swarms `>= swarmAgentThreshold`, or bursts).
+pub(crate) fn record_arrival_allow_inline(engine: &AgentSessionEngine) -> bool {
+    let config = routing_config(&engine.cwd(), &engine.config.agent_dir);
+    *engine.inbox_routing.lock().unwrap() = config;
+    let now_ms = pa_core::autonomous::now_millis();
+    engine
+        .inbox_router
+        .record_arrival(now_ms, config.burst_window_ms);
+    engine
+        .inbox_router
+        .allow_inline(now_ms, engine.active_agent_count(), &config)
+}
+
+/// Read-only check at wake-row delivery: whether the delivered wake row may
+/// inline 1-2 items and auto-mark them read, or must stay summary-only for
+/// `rlm.inbox.read()`. Uses the routing settings the latest arrival read.
+pub(crate) fn allow_inline_delivery(engine: &AgentSessionEngine) -> bool {
+    let config = *engine.inbox_routing.lock().unwrap();
+    let now_ms = pa_core::autonomous::now_millis();
+    engine
+        .inbox_router
+        .allow_inline(now_ms, engine.active_agent_count(), &config)
 }
 
 /// The periodic unread reminder: while the session's inbox stays

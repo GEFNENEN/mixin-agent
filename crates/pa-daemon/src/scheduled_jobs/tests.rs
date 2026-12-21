@@ -230,13 +230,120 @@ async fn heartbeat_fire_parks_the_labeled_preview_on_its_lane() {
             assert_eq!(content, "nightly sweep");
             assert_eq!(item.preview, None);
             assert_eq!(item.custom_message, None);
-            assert_eq!(item.queue_key, None);
+            assert_eq!(item.queue_key.as_deref(), Some("scheduled:cron-1"));
             assert_eq!(lane, "follow_up");
         }
         drop(item);
         let outcome = run.await.unwrap().expect("run_job");
         assert_eq!(outcome, None);
     }
+}
+
+/// A plain one-shot still parked in a lane when the settle window expires is
+/// withdrawn before the skip is answered: the prompt cannot run once the busy
+/// turn ends, so the `skipped` record never lies.
+#[tokio::test(start_paused = true)]
+async fn a_timed_out_queued_one_shot_is_withdrawn_so_it_cannot_run_later() {
+    let dir = std::env::temp_dir().join(format!("pa-sched-timeout-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let session = write_active_session(&dir);
+    let core = Arc::new(std::sync::Mutex::new(
+        crate::worker::SessionCore::test_core(None, "/w".to_string()),
+    ));
+    let hooks = Arc::new(QueueHooks {
+        core: Arc::clone(&core),
+        work_notify: Arc::new(crate::worker::WorkNotify::new(Arc::default())),
+        user_bash: Arc::new(crate::user_bash::UserBash::new()),
+        store: Arc::new(AgentCronJobStore::for_session_artifacts()),
+        recovery: Arc::new(std::sync::Mutex::new(None)),
+        events: Arc::new(crate::worker::EventPump::new()),
+        inbox_seam: Mutex::new(None),
+    });
+    let job = AgentCronJob {
+        source: Some("cron".to_string()),
+        ..heartbeat_job("cron-1", "nightly sweep", DeliveryMode::Steer, &session)
+    };
+    let hooks_for_run = Arc::clone(&hooks);
+    let spawned_job = job.clone();
+    let run = tokio::spawn(async move {
+        pa_core::cron::scheduler::AgentCronSchedulerHooks::run_job(&*hooks_for_run, &spawned_job)
+            .await
+    });
+    let park_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let parked = {
+            let core = core.lock().unwrap();
+            core.steering.len() + core.follow_up.len()
+        };
+        if parked > 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < park_deadline, "never parked");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let outcome = run.await.unwrap().expect("run_job");
+    assert_eq!(outcome, Some("skipped"));
+    let core = core.lock().unwrap();
+    assert!(
+        core.steering.is_empty() && core.follow_up.is_empty(),
+        "the timed-out fire must be withdrawn from the queue"
+    );
+}
+
+/// A fire already dequeued into a running turn is gone from the lanes when the
+/// settle window expires: nothing is withdrawn and the outcome stays unset, so
+/// the record never claims a skip that can still run.
+#[tokio::test(start_paused = true)]
+async fn a_timed_out_fire_already_dequeued_is_not_recorded_skipped() {
+    let dir = std::env::temp_dir().join(format!("pa-sched-dequeued-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let session = write_active_session(&dir);
+    let core = Arc::new(std::sync::Mutex::new(
+        crate::worker::SessionCore::test_core(None, "/w".to_string()),
+    ));
+    let hooks = Arc::new(QueueHooks {
+        core: Arc::clone(&core),
+        work_notify: Arc::new(crate::worker::WorkNotify::new(Arc::default())),
+        user_bash: Arc::new(crate::user_bash::UserBash::new()),
+        store: Arc::new(AgentCronJobStore::for_session_artifacts()),
+        recovery: Arc::new(std::sync::Mutex::new(None)),
+        events: Arc::new(crate::worker::EventPump::new()),
+        inbox_seam: Mutex::new(None),
+    });
+    let job = AgentCronJob {
+        source: Some("cron".to_string()),
+        ..heartbeat_job("cron-2", "nightly sweep", DeliveryMode::Steer, &session)
+    };
+    let hooks_for_run = Arc::clone(&hooks);
+    let spawned_job = job.clone();
+    let run = tokio::spawn(async move {
+        pa_core::cron::scheduler::AgentCronSchedulerHooks::run_job(&*hooks_for_run, &spawned_job)
+            .await
+    });
+    let park_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    // Pop the parked row the way the runner dequeues it, and hold it so the
+    // settle sender stays alive: the wait must expire, not error out.
+    let dequeued = loop {
+        let popped = {
+            let mut core = core.lock().unwrap();
+            core.steering
+                .pop_front()
+                .or_else(|| core.follow_up.pop_front())
+        };
+        if let Some(item) = popped {
+            break item;
+        }
+        assert!(std::time::Instant::now() < park_deadline, "never parked");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    let outcome = run.await.unwrap().expect("run_job");
+    assert_eq!(outcome, None);
+    let core = core.lock().unwrap();
+    assert!(
+        core.steering.is_empty() && core.follow_up.is_empty(),
+        "the dequeued fire is not re-queued"
+    );
+    drop(dequeued);
 }
 
 /// The failure propagation behind the backoff (dogfood incident: a failing
@@ -280,7 +387,9 @@ async fn settles_classify_ran_failed_or_skipped() {
                     .or_else(|| core.follow_up.pop_front())
             };
             if let Some(item) = popped {
-                let done = item.done.expect("a fire settles through done");
+                let Some(crate::worker::TurnWaiter::Settled(done)) = item.done else {
+                    panic!("a fire settles through done");
+                };
                 let _ = done.send(settle.clone());
                 break;
             }
@@ -593,8 +702,8 @@ async fn a_seam_set_heartbeat_fire_routes_into_the_inbox() {
     let (count, _, classes) = inbox.count();
     assert_eq!(count, 1, "one waiting fire per job");
     assert_eq!(classes["heartbeat"], 1);
-    let messages = inbox.drain();
-    assert_eq!(messages[0].sender.as_deref(), Some(steer.id.as_str()));
+    let messages = inbox.read(&pa_core::session_engine::inbox::InboxReadFilter::default());
+    assert!(messages[0].is_heartbeat_fire(&steer.id));
     assert!(messages[0].text.contains("[heartbeat: every 10s run#0]"));
     assert!(messages[0].text.contains("steer the new mission"));
     assert_eq!(messages[0].meta["jobId"], steer.id);
@@ -743,7 +852,7 @@ async fn a_retired_slot_refuses_the_heartbeat_withdrawal() {
     engine.set_inbox(Arc::clone(&inbox));
     let job = heartbeat_job("hb-1", "steer the mission", DeliveryMode::Steer, &session);
     let row = pa_core::session_engine::messages::create_heartbeat_prompt_message(&job, 1);
-    let fields = pa_core::session_engine::inbox::heartbeat_notice_fields(&job.id, &row).unwrap();
+    let fields = pa_core::session_engine::inbox::heartbeat_notice_fields(&row).unwrap();
     inbox.push(fields, 1);
 
     engine.clear_inbox();
@@ -758,4 +867,89 @@ async fn a_retired_slot_refuses_the_heartbeat_withdrawal() {
         .withdraw_heartbeat_from_live_inbox(&inbox, &job.id)
         .is_none());
     assert_eq!(inbox.count().0, 1, "the retired store stayed untouched");
+}
+
+#[tokio::test]
+async fn corrupt_cron_store_surfaces_errors_on_worker_arms_without_clobbering() {
+    let dir = std::env::temp_dir().join(format!("pa-sched-corrupt-{}", uuid::Uuid::new_v4()));
+    let sessions_dir = dir.join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let worker = Arc::new(Worker::new(persisted_worker_config(&dir), None));
+    let created = worker
+        .dispatch(
+            "create",
+            &json!({
+                "cwd": dir.to_string_lossy(),
+                "sessionDir": sessions_dir.to_string_lossy(),
+            }),
+        )
+        .await;
+    assert!(created.success, "create failed: {created:?}");
+
+    let added = worker
+        .dispatch(
+            "cron_add",
+            &json!({ "prompt": "check build", "schedule": "every 10m" }),
+        )
+        .await;
+    assert!(added.success, "cron_add failed: {added:?}");
+    let job_id = added.data.as_ref().unwrap()["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let jobs_file = worker
+        .scheduled
+        .store()
+        .session_artifacts()
+        .into_iter()
+        .next()
+        .expect("registered session artifact")
+        .1;
+    let corrupt = b"{corrupt scheduled jobs";
+    std::fs::write(&jobs_file, corrupt).unwrap();
+
+    for (cmd, payload) in [
+        ("cron_list", json!({})),
+        ("heartbeats_list", json!({})),
+        (
+            "cron_add",
+            json!({ "prompt": "another", "schedule": "every 5m" }),
+        ),
+        ("cron_cancel", json!({ "jobId": job_id })),
+        (
+            "heartbeat_manage",
+            json!({
+                "activeSessionId": "hb-fire-session",
+                "jobId": job_id,
+                "action": "pause",
+            }),
+        ),
+        (
+            "heartbeat_get",
+            json!({ "activeSessionId": "hb-fire-session" }),
+        ),
+        (
+            "heartbeat_set",
+            json!({ "schedule": "every 5m", "prompt": "watch" }),
+        ),
+        (
+            "heartbeat_update",
+            json!({ "activeSessionId": "hb-fire-session", "action": "pause" }),
+        ),
+    ] {
+        let resp = worker.dispatch(cmd, &payload).await;
+        assert!(!resp.success, "{cmd} must fail closed: {resp:?}");
+        let err = resp.error.as_deref().unwrap_or_default();
+        assert!(
+            !err.contains("No cron job found") && !err.contains("No active heartbeat found"),
+            "{cmd} must surface store error, not missing-job error: {err}"
+        );
+    }
+
+    assert_eq!(
+        std::fs::read(&jobs_file).unwrap(),
+        corrupt,
+        "corrupt scheduled-jobs.json must stay untouched across all worker arms"
+    );
 }

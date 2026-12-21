@@ -362,23 +362,32 @@ async fn session_end_then_resume_prewarms_and_revives_the_namespace() {
         panic!("the notice content is text");
     };
     assert!(content.contains("[python-state-restored]"), "{content}");
+    let summary_idx = content
+        .find("Kernel restarted \u{b7}")
+        .expect("the notice must lead with the restart summary");
+    let reset_idx = content
+        .find("The working directory and environment variables were reset to the session defaults; re-apply any os.chdir(...) or os.environ[...] changes you still need.")
+        .expect("the notice must disclose the cwd/env reset");
+    let marker_idx = content
+        .find("marker")
+        .expect("the notice names what returned");
+    assert!(
+        summary_idx < reset_idx && reset_idx < marker_idx,
+        "summary and cwd/env reset must precede restored names: {content}"
+    );
     assert!(
         content.contains("revived from your previous session"),
         "{content}"
     );
     assert!(
-        content.contains("marker"),
-        "the notice names what returned: {content}"
+        !content.contains("PA_RESTORE_PROBE"),
+        "the notice must not expose environment variables: {content}"
     );
-    assert!(
-        content.contains("The working directory and environment variables were reset to the session defaults; re-apply any os.chdir(...) or os.environ[...] changes you still need."),
-        "the notice must disclose the cwd/env reset: {content}"
-    );
-    assert_eq!(
-        notice.details,
-        Some(serde_json::json!({ "restored": true })),
-        "the notice's details flag the revive"
-    );
+    let details = notice
+        .details
+        .as_ref()
+        .expect("the notice carries restore details");
+    assert_eq!(details["restored"], serde_json::json!(true));
     assert!(notice.display, "the notice is user-visible");
     resumed.dispose_kernel().await;
 }

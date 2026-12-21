@@ -1412,3 +1412,173 @@ fn a_failed_refresh_with_an_environment_key_resolves() {
     .unwrap();
     assert!(registry.get_api_key_and_headers(&model, None).ok);
 }
+
+#[test]
+fn refresh_oauth_reloads_latest_refresh_token_after_waiting_on_flight() {
+    // Caller 1 refreshes R1 -> (A2, R2, expires = now + 5s).
+    // Caller 2 entered refresh_oauth_ahead(now + 60s) with pre-lock data holding R1,
+    // waited on the flight, and still needs a refresh because A2 expires before now + 60s.
+    // Caller 2 MUST re-read the post-lock credential and pass R2, never stale R1.
+    struct RotatingOAuth {
+        seen_refresh_tokens: std::sync::Mutex<Vec<String>>,
+        first_entered: std::sync::Barrier,
+        second_loaded_rx: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+
+    struct LoadSignalingBackend {
+        inner: Arc<dyn crate::auth::storage::AuthStorageBackend>,
+        reads: std::sync::atomic::AtomicUsize,
+        signal_on_read: usize,
+        tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    }
+
+    impl crate::auth::storage::AuthStorageBackend for LoadSignalingBackend {
+        fn read(&self) -> anyhow::Result<Option<String>> {
+            let content = self.inner.read()?;
+            let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if n == self.signal_on_read {
+                if let Some(tx) = self.tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+            Ok(content)
+        }
+
+        fn with_lock(
+            &self,
+            update: &mut dyn FnMut(Option<String>) -> anyhow::Result<((), Option<String>)>,
+        ) -> anyhow::Result<()> {
+            self.inner.with_lock(update)
+        }
+
+        fn refresh_lock(
+            &self,
+            provider: &str,
+        ) -> anyhow::Result<Option<crate::auth::storage::RefreshLock>> {
+            self.inner.refresh_lock(provider)
+        }
+    }
+
+    impl OAuthIntegration for RotatingOAuth {
+        fn api_key_for(&self, _provider: &str, credential: &AuthCredential) -> Option<String> {
+            match credential {
+                AuthCredential::Oauth { access, .. } => Some(access.clone()),
+                _ => None,
+            }
+        }
+
+        fn refresh(
+            &self,
+            provider_id: &str,
+            credentials: &AuthStorageData,
+        ) -> Result<AuthCredential, String> {
+            let Some(AuthCredential::Oauth {
+                refresh: Some(token),
+                ..
+            }) = credentials.credential(provider_id)
+            else {
+                return Err("missing oauth refresh token".to_string());
+            };
+            let call_idx = {
+                let mut seen = self.seen_refresh_tokens.lock().unwrap();
+                seen.push(token);
+                seen.len()
+            };
+            if call_idx == 1 {
+                self.first_entered.wait();
+                self.second_loaded_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("caller 2 must complete its pre-lock LOAD before caller 1 commits R2");
+                Ok(AuthCredential::Oauth {
+                    access: "a-2".into(),
+                    refresh: Some("r-2".into()),
+                    expires: now_epoch_ms() + 5_000,
+                    account_id: None,
+                    enterprise_url: None,
+                    endpoint: None,
+                    token_endpoint: None,
+                    client_id: None,
+                    resource: None,
+                    issuer: None,
+                    audience_mode: None,
+                })
+            } else {
+                Ok(AuthCredential::Oauth {
+                    access: "a-3".into(),
+                    refresh: Some("r-3".into()),
+                    expires: now_epoch_ms() + 3_600_000,
+                    account_id: None,
+                    enterprise_url: None,
+                    endpoint: None,
+                    token_endpoint: None,
+                    client_id: None,
+                    resource: None,
+                    issuer: None,
+                    audience_mode: None,
+                })
+            }
+        }
+    }
+
+    let provider = "mcp:notion-stale-reload-test";
+    let (second_loaded_tx, second_loaded_rx) = std::sync::mpsc::channel();
+    let oauth = Arc::new(RotatingOAuth {
+        seen_refresh_tokens: std::sync::Mutex::new(Vec::new()),
+        first_entered: std::sync::Barrier::new(2),
+        second_loaded_rx: std::sync::Mutex::new(second_loaded_rx),
+    });
+    let initial = AuthCredential::Oauth {
+        access: "a-1".into(),
+        refresh: Some("r-1".into()),
+        expires: now_epoch_ms() - 1_000,
+        account_id: None,
+        enterprise_url: None,
+        endpoint: None,
+        token_endpoint: None,
+        client_id: None,
+        resource: None,
+        issuer: None,
+        audience_mode: None,
+    };
+    let backend: Arc<dyn crate::auth::storage::AuthStorageBackend> =
+        Arc::new(crate::auth::storage::InMemoryAuthStorageBackend::default());
+    let mut seed = AuthStorageData::default();
+    seed.insert(provider, &initial);
+    let seed_json = serde_json::to_string_pretty(&seed.0).unwrap();
+    backend
+        .with_lock(&mut |_| Ok(((), Some(seed_json.clone()))))
+        .unwrap();
+
+    let b1 = Arc::clone(&backend);
+    let o1 = Arc::clone(&oauth) as Arc<dyn OAuthIntegration>;
+    let t1 = std::thread::spawn(move || {
+        let mut auth = AuthStorage::from_storage(b1, o1);
+        auth.get_api_key(provider)
+    });
+
+    // Wait until t1 is inside the first refresh flight (before it commits R2),
+    // then start t2; its 2nd backend read (refresh_oauth's unlocked LOAD of R1)
+    // releases t1 deterministically with no fixed sleep.
+    oauth.first_entered.wait();
+    let o2 = Arc::clone(&oauth) as Arc<dyn OAuthIntegration>;
+    let b2: Arc<dyn crate::auth::storage::AuthStorageBackend> = Arc::new(LoadSignalingBackend {
+        inner: Arc::clone(&backend),
+        reads: std::sync::atomic::AtomicUsize::new(0),
+        signal_on_read: 2,
+        tx: std::sync::Mutex::new(Some(second_loaded_tx)),
+    });
+    let mut auth2 = AuthStorage::from_storage(b2, o2);
+    let refreshed2 = auth2.refresh_oauth_ahead(provider, now_epoch_ms() + 60_000);
+    let key1 = t1.join().unwrap();
+    assert_eq!(key1.as_deref(), Some("a-2"));
+    assert!(refreshed2.is_some());
+
+    let observed = oauth.seen_refresh_tokens.lock().unwrap().clone();
+    assert_eq!(
+        observed,
+        vec!["r-1".to_string(), "r-2".to_string()],
+        "second refresh must use the rotated R2 reloaded after waiting on the flight, never stale R1"
+    );
+}

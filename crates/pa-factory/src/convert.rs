@@ -104,6 +104,12 @@ pub fn convert_spec(spec: &Value, meta: &MachineMeta) -> Result<Vec<DirFile>, Ve
             content: machine_toml(meta, &run, &order),
         },
     );
+    if let Err(diagnostics) = crate::load::load_machine_files(&files) {
+        return Err(diagnostics
+            .into_iter()
+            .map(|diagnostic| diagnostic.to_string())
+            .collect());
+    }
     Ok(files)
 }
 
@@ -152,6 +158,10 @@ fn attach_transitions(transitions: &[Value], order: &mut [StateOut], problems: &
                     .filter_map(Value::as_str)
                     .map(str::to_string)
                     .collect();
+                if members.is_empty() {
+                    problems.push(format!("the join ending at state {to:?} has no members"));
+                    continue;
+                }
                 for member in &members {
                     if let Some(&at) = index.get(member) {
                         order[at].next.push(to.clone());

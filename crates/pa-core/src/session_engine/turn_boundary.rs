@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 
 use crate::kernel::shared::{host_handler, HostRequestHandlers};
+use crate::refinement::HarnessScope;
 use crate::session::manager::SessionManager;
 
 use pa_types::usage::{calculate_context_tokens, estimate_tokens, valid_assistant_usage};
@@ -28,7 +29,7 @@ pub struct PendingCompaction {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingRefine {
     pub instructions: Option<String>,
-    pub global: bool,
+    pub scope: HarnessScope,
 }
 
 /// The model facts `model.info` reports (TS answers nulls when the session
@@ -346,12 +347,35 @@ impl TurnBoundaryRequests {
                         "instructions",
                         "refine.run instructions must be a string when provided",
                     )?;
+                    let scope = match payload.data.get("scope") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::String(value)) => match value.as_str() {
+                            "local" => Some(HarnessScope::Local),
+                            "project" => Some(HarnessScope::Project),
+                            "global" => Some(HarnessScope::Global),
+                            _ => anyhow::bail!(
+                                "refine.run scope must be 'local', 'project', or 'global' when provided"
+                            ),
+                        },
+                        Some(_) => anyhow::bail!(
+                            "refine.run scope must be a string when provided"
+                        ),
+                    };
                     let global = match payload.data.get("global") {
                         None | Some(Value::Null) => None,
                         Some(Value::Bool(value)) => Some(*value),
                         Some(_) => anyhow::bail!(
                             "refine.run global must be a boolean when provided"
                         ),
+                    };
+                    let scope = match (scope, global) {
+                        (Some(scope), Some(global)) if (scope == HarnessScope::Global) != global => {
+                            anyhow::bail!("refine.run scope and global disagree")
+                        }
+                        (Some(scope), _) => Some(scope),
+                        (None, Some(true)) => Some(HarnessScope::Global),
+                        (None, Some(false)) => Some(HarnessScope::Local),
+                        (None, None) => None,
                     };
                     let Some(runtime) = requests.bound() else {
                         return Ok(no_active_turn(
@@ -375,11 +399,11 @@ impl TurnBoundaryRequests {
                         Some(current) => PendingRefine {
                             instructions: instructions
                                 .or_else(|| current.instructions.clone()),
-                            global: global.unwrap_or(current.global),
+                            scope: scope.unwrap_or(current.scope),
                         },
                         None => PendingRefine {
                             instructions,
-                            global: global.unwrap_or(false),
+                            scope: scope.unwrap_or(HarnessScope::Local),
                         },
                     };
                     *slot = Some(merged);
@@ -422,7 +446,8 @@ impl SessionEngine {
         let pending = self.turn_boundary.take_refine().await?;
         Some(self.session.start_refinement(
             super::refine::RefineOptions {
-                global: pending.global,
+                scope: Some(pending.scope),
+                global: pending.scope == HarnessScope::Global,
                 instructions: pending.instructions,
                 rollback_id: None,
             },

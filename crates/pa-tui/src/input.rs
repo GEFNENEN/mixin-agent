@@ -95,8 +95,8 @@ where
 
 /// The shared reader body: one reader per process, joined across surfaces. Each
 /// chunk — one terminal write — is repaired ([`merge_legacy_meta_escapes`], then
-/// the [`SequenceGuard`]) and classified ([`filter_enhanced_key_events`]) before
-/// any of it reaches the surface.
+/// the [`SequenceGuard`]) and filtered ([`forward`]) before any of it reaches the
+/// surface.
 fn spawn_reader<F>(mut on_input: F)
 where
     F: FnMut(ReaderInput) -> bool + Send + 'static,
@@ -340,73 +340,20 @@ fn forward(outputs: Vec<GuardOutput>, on_input: &mut dyn FnMut(ReaderInput) -> b
     if let Some((text, _)) = burst_text(&outputs).filter(|(text, _)| is_raw_multiline_paste(text)) {
         return on_input(ReaderInput::BurstPaste(text));
     }
-    // The dispatch filters run after the guard — a reassembled sequence can complete mid-round, and
-    // its synthesized form must pass them like a parsed event. Mouse reports keep their stream
-    // slots.
-    let mut inputs = Vec::with_capacity(outputs.len());
-    let mut key_run: Vec<Event> = Vec::new();
+    // The dispatch filter runs after the guard: a reassembled sequence can complete mid-round, and
+    // its synthesized form must pass it like a parsed event. Key releases drop (no surface opts
+    // in); everything else forwards in stream order.
     for output in outputs {
-        match output {
-            GuardOutput::Event(event) => key_run.push(event),
-            GuardOutput::Mouse(report) => {
-                inputs.extend(
-                    filter_enhanced_key_events(std::mem::take(&mut key_run))
-                        .into_iter()
-                        .map(ReaderInput::Event),
-                );
-                inputs.push(ReaderInput::Mouse(report));
-            }
-        }
-    }
-    inputs.extend(
-        filter_enhanced_key_events(key_run)
-            .into_iter()
-            .map(ReaderInput::Event),
-    );
-    for input in inputs {
+        let input = match output {
+            GuardOutput::Event(event) if is_key_release(&event) => continue,
+            GuardOutput::Event(event) => ReaderInput::Event(event),
+            GuardOutput::Mouse(report) => ReaderInput::Mouse(report),
+        };
         if !on_input(input) {
             return false;
         }
     }
     true
-}
-
-/// The TS enhanced-key dispatch filters, applied to one terminal write:
-///
-/// - Key releases are dropped before any surface sees them (no surface opts in).
-/// - The kitty-printable dedup (TS `StdinBuffer` `pendingKittyPrintableCodepoint`): a
-///   duplicate-reporting kitty terminal sends BOTH the plain CSI-u form and the raw character for
-///   one keypress (TS #3780). crossterm folds both into the same unmodified `Char` key event, so
-///   the port drops an identical back-to-back plain-character pair — only within one terminal
-///   write, and only while the kitty protocol is active.
-///
-/// The pending state is chunk-local where TS keeps it across `process` calls: a cross-chunk pending
-/// would eat a fast-typed double character.
-fn filter_enhanced_key_events(events: Vec<Event>) -> Vec<Event> {
-    if !crate::enhanced_keys::kitty_active() {
-        return events
-            .into_iter()
-            .filter(|event| !is_key_release(event))
-            .collect();
-    }
-    let mut out = Vec::with_capacity(events.len());
-    let mut pending: Option<char> = None;
-    for event in events {
-        if is_key_release(&event) {
-            // The release also clears the pending: it never keeps a dedup alive.
-            pending = None;
-            continue;
-        }
-        let plain_press = plain_press_char(&event);
-        if plain_press.is_some_and(|c| pending == Some(c)) {
-            // The raw-text duplicate of the CSI-u form (one keypress).
-            pending = None;
-            continue;
-        }
-        pending = plain_press;
-        out.push(event);
-    }
-    out
 }
 
 /// macOS-Terminal legacy-meta repair (TS `matchesKey`'s double-ESC branch): with "use option as
@@ -576,22 +523,6 @@ fn is_key_release(event: &Event) -> bool {
         event,
         Event::Key(key) if key.kind == KeyEventKind::Release
     )
-}
-
-/// The event shape the kitty CSI-u plain-printable form and its raw-text duplicate both parse
-/// to: an unmodified character press (the TS regex admits only modifier-free, event-type-free
-/// sequences, so lock states never join the dedup).
-fn plain_press_char(event: &Event) -> Option<char> {
-    let Event::Key(key) = event else {
-        return None;
-    };
-    if key.kind != KeyEventKind::Press || !key.modifiers.is_empty() || !key.state.is_empty() {
-        return None;
-    }
-    match key.code {
-        KeyCode::Char(c) => Some(c),
-        _ => None,
-    }
 }
 
 /// The plain-text contribution of one event for a marker-less burst: the bytes a paste carries.
@@ -771,12 +702,14 @@ mod tests {
             KeyModifiers::CONTROL,
             KeyEventKind::Release,
         );
-        let chunk = vec![press('a'), release, up_release, ctrl_c_release, press('b')];
-        let filtered = filter_enhanced_key_events(chunk);
-        let ids: Vec<String> = filtered
+        let outputs = [press('a'), release, up_release, ctrl_c_release, press('b')]
+            .into_iter()
+            .map(GuardOutput::Event)
+            .collect();
+        let ids: Vec<String> = collect_forwarded(outputs)
             .iter()
-            .map(|event| {
-                let Event::Key(key) = event else {
+            .map(|input| {
+                let ReaderInput::Event(Event::Key(key)) = input else {
                     unreachable!()
                 };
                 crate::keys::key_event_to_id(key).unwrap()
@@ -785,69 +718,43 @@ mod tests {
         assert_eq!(ids, vec!["a", "b"]);
     }
 
-    /// The kitty-printable dedup (TS #3780): a duplicate-reporting kitty terminal sends the
-    /// CSI-u form and the raw character for one keypress, so the pair collapses. After a drop
-    /// the pending clears (a triple renders as two, never one).
+    /// Identical plain presses arriving in one chunk (dictation, IME commits, batched repeats,
+    /// or multiplexer writes) must survive intact in both kitty and legacy modes (#3250).
+    /// Kitty-printable twin dedup runs at the byte layer in vendored crossterm instead.
     #[test]
-    fn kitty_printable_duplicates_collapse_within_a_chunk() {
+    fn doubled_characters_survive_in_both_kitty_modes() {
         let _guard = crate::enhanced_keys::TEST_STATE_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::enhanced_keys::set_kitty_active_for_tests(true);
-        // `CSI 64u` + `@` (the TS regression case): one press.
-        let filtered = filter_enhanced_key_events(vec![press('@'), press('@')]);
-        assert_eq!(filtered.len(), 1);
-        // A triple (`CSI 97u a a`): pending clears after the drop, so two presses survive.
-        let triple = filter_enhanced_key_events(vec![press('a'), press('a'), press('a')]);
-        assert_eq!(triple.len(), 2);
-        // A non-matching char after the CSI-u form is kept.
-        let mixed = filter_enhanced_key_events(vec![press('a'), press('b')]);
-        assert_eq!(mixed.len(), 2);
-        // A modified press never joins the dedup (the TS regex admits only modifier-free
-        // sequences — `CSI 97;5u` is ctrl+a).
-        let modified_then_plain = filter_enhanced_key_events(vec![
-            key_with_kind(
-                KeyCode::Char('a'),
-                KeyModifiers::CONTROL,
-                KeyEventKind::Press,
-            ),
-            press('a'),
-        ]);
-        assert_eq!(modified_then_plain.len(), 2);
-        // A repeat event (`CSI 97;1:2u`) overwrites the pending, so the raw char after it is kept.
-        let repeat = key_with_kind(KeyCode::Char('a'), KeyModifiers::NONE, KeyEventKind::Repeat);
-        let after_repeat = filter_enhanced_key_events(vec![press('a'), repeat, press('a')]);
-        assert_eq!(after_repeat.len(), 3);
-        // A release between the pair breaks it (the pending never spans them).
-        let release = key_with_kind(
-            KeyCode::Char('a'),
-            KeyModifiers::NONE,
-            KeyEventKind::Release,
-        );
-        let spanned = filter_enhanced_key_events(vec![press('a'), release, press('a')]);
-        assert_eq!(spanned.len(), 2);
-        // Lock states ride the modifier mask in CSI-u (`CSI 97;65u`): TS never dedups them.
-        let caps_lock = Event::Key(KeyEvent {
-            code: KeyCode::Char('a'),
-            modifiers: KeyModifiers::NONE,
-            kind: KeyEventKind::Press,
-            state: crossterm::event::KeyEventState::CAPS_LOCK,
-        });
-        let with_caps = filter_enhanced_key_events(vec![caps_lock, press('a')]);
-        assert_eq!(with_caps.len(), 2);
+        for kitty in [true, false] {
+            crate::enhanced_keys::set_kitty_active_for_tests(kitty);
+            for sample in [
+                "--version",
+                "~/a//b",
+                "will",
+                "coffee",
+                "aaaa",
+                "1,000,000",
+                "session",
+            ] {
+                let outputs: Vec<GuardOutput> = sample
+                    .chars()
+                    .map(|c| GuardOutput::Event(press(c)))
+                    .collect();
+                let got: String = collect_forwarded(outputs)
+                    .into_iter()
+                    .map(|input| match input {
+                        ReaderInput::Event(Event::Key(KeyEvent {
+                            code: KeyCode::Char(c),
+                            ..
+                        })) => c,
+                        other => panic!("unexpected input: {other:?}"),
+                    })
+                    .collect();
+                assert_eq!(got, sample, "kitty={kitty}: sample {sample:?} lost chars");
+            }
+        }
         crate::enhanced_keys::set_kitty_active_for_tests(false);
-    }
-
-    /// Without the kitty protocol the dedup is off: a plain terminal's identical pair is real
-    /// input (TS never sees a CSI-u form in legacy mode).
-    #[test]
-    fn plain_terminals_keep_identical_pairs() {
-        let _guard = crate::enhanced_keys::TEST_STATE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        crate::enhanced_keys::set_kitty_active_for_tests(false);
-        let filtered = filter_enhanced_key_events(vec![press('a'), press('a')]);
-        assert_eq!(filtered.len(), 2);
     }
 
     #[test]

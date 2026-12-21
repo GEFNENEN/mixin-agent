@@ -657,7 +657,16 @@ fn scan_cache_recency_tracks_updates_and_removals_without_growth() {
     let paths: Vec<PathBuf> = (0..3)
         .map(|index| dir.join(format!("lru-{index}.jsonl")))
         .collect();
-    let generation = SessionInfoGeneration::from_metadata(&fs::metadata(&dir).unwrap());
+    let generation = SessionInfoGeneration {
+        len: 0,
+        dev: 0,
+        ino: 0,
+        mtime: 0,
+        mtime_ns: 0,
+        ctime: 0,
+        ctime_ns: 0,
+        file_id: None,
+    };
     let mut cache = SessionInfoScanCache::default();
     for path in &paths {
         cache.store_state(path, SessionScanState::fresh(generation));
@@ -1175,6 +1184,135 @@ fn borrowed_metadata_reads_match_full_parse_across_shape_matrix() {
         fs::remove_dir_all(abort_dir).unwrap();
     }
 
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Windows certifies a sidecar with `FILE_ID_INFO`: an unchanged file is
+/// served without a second fold, and the persisted generation carries the
+/// 128-bit id.
+#[cfg(windows)]
+#[test]
+fn a_windows_sidecar_with_a_stable_file_id_skips_the_fold() {
+    let dir = test_dir();
+    let path = dir.join("windows-stable.jsonl");
+    append_rows(
+        &path,
+        &[
+            json!({"type":"session","id":"stable","timestamp":"2026-09-23T00:00:00.000Z","cwd":"/test"}),
+            json!({"type":"message","id":"u1","timestamp":"2026-09-23T00:00:00.000Z",
+                "message":{"role":"user","content":"cached","timestamp":1_790_110_000_000_u64}}),
+        ],
+    );
+    let first = read_session_info(&path).unwrap();
+    super::persist_info_sidecar(&path);
+    let sidecar = path.with_extension("info-cache.json");
+    let state: Value = serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
+    assert!(
+        state["state"]["generation"]["file_id"].is_array(),
+        "a Windows sidecar records its FILE_ID_INFO id: {state}"
+    );
+    super::session_info_cache()
+        .lock()
+        .unwrap()
+        .drop_state(&path);
+
+    let mut file = fs::File::open(&path).unwrap();
+    let (second, behind) = read_session_info_from(&mut file, &path).unwrap();
+    assert!(!behind, "the sidecar covers the unchanged file");
+    assert_eq!(second, first);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A replaced file has a new id, and an old sidecar without one cannot
+/// certify either: both fall back to a full fold and rebuild the sidecar.
+#[cfg(windows)]
+#[test]
+fn a_windows_sidecar_rejects_a_replaced_file_and_a_missing_file_id() {
+    let dir = test_dir();
+    let path = dir.join("windows-replaced.jsonl");
+    append_rows(
+        &path,
+        &[
+            json!({"type":"session","id":"first","timestamp":"2026-09-23T00:00:00.000Z","cwd":"/test"}),
+            json!({"type":"message","id":"u1","timestamp":"2026-09-23T00:00:00.000Z",
+                "message":{"role":"user","content":"first","timestamp":1_790_110_000_000_u64}}),
+        ],
+    );
+    let first = read_session_info(&path).unwrap();
+    super::persist_info_sidecar(&path);
+    let sidecar = path.with_extension("info-cache.json");
+
+    // An old sidecar written before Windows had a stable id.
+    let mut state: Value = serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
+    state["state"]["generation"]["file_id"] = Value::Null;
+    fs::write(&sidecar, serde_json::to_vec(&state).unwrap()).unwrap();
+    super::session_info_cache()
+        .lock()
+        .unwrap()
+        .drop_state(&path);
+    let mut file = fs::File::open(&path).unwrap();
+    let (rebuilt, behind) = read_session_info_from(&mut file, &path).unwrap();
+    assert!(behind, "an id-less sidecar cannot certify a Windows file");
+    assert_eq!(rebuilt, first);
+    super::persist_info_sidecar(&path);
+    let state: Value = serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
+    assert!(state["state"]["generation"]["file_id"].is_array());
+
+    // Replace the file at the same path with a new id and different content.
+    let replacement = dir.join("replacement.jsonl");
+    append_rows(
+        &replacement,
+        &[
+            json!({"type":"session","id":"second","timestamp":"2026-09-23T00:00:00.000Z","cwd":"/test"}),
+            json!({"type":"message","id":"u2","timestamp":"2026-09-23T00:00:00.000Z",
+                "message":{"role":"user","content":"second","timestamp":1_790_110_000_000_u64}}),
+        ],
+    );
+    fs::remove_file(&path).unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    super::session_info_cache()
+        .lock()
+        .unwrap()
+        .drop_state(&path);
+    let mut file = fs::File::open(&path).unwrap();
+    let (replaced, behind) = read_session_info_from(&mut file, &path).unwrap();
+    assert!(
+        behind,
+        "a replaced file cannot resume through the old sidecar"
+    );
+    assert_eq!(replaced.id, "second");
+    assert_eq!(replaced.first_message, "second");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// A catalog-style read backfills the sidecar after a cold fold; the next
+/// process reads the sidecar instead of rescanning the transcript.
+#[test]
+fn a_persisting_read_backfills_the_sidecar() {
+    let dir = test_dir();
+    let path = dir.join("persisting.jsonl");
+    append_rows(
+        &path,
+        &[
+            json!({"type":"session","id":"sc","timestamp":"2026-09-23T00:00:00.000Z","cwd":"/test"}),
+            json!({"type":"message","id":"u1","timestamp":"2026-09-23T00:00:00.000Z",
+                "message":{"role":"user","content":"hi","timestamp":1_790_110_000_000_u64}}),
+        ],
+    );
+    let first = super::read_session_info_persisting(&path).unwrap();
+    assert_eq!(first.message_count, 1);
+    assert!(
+        path.with_extension("info-cache.json").is_file(),
+        "a catalog-style read persists the certified state"
+    );
+    super::session_info_cache()
+        .lock()
+        .unwrap()
+        .drop_state(&path);
+    let mut file = fs::File::open(&path).unwrap();
+    let (second, behind) = read_session_info_from(&mut file, &path).unwrap();
+    assert!(!behind, "the sidecar covers the whole transcript");
+    assert_eq!(second, first);
     fs::remove_dir_all(dir).unwrap();
 }
 

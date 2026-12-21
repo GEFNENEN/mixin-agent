@@ -5,6 +5,27 @@
 
 use super::{AgentSessionEngine, EngineModelSelection, Model, RestoredSessionModel, SessionEngine};
 
+/// Attach auth-resolved provider-request headers to a model.
+///
+/// The session's stream applies `ProviderTarget::headers` per call, so a turn
+/// needs nothing from this; the direct-call seams (slash commands, compaction,
+/// refinement, image routing) reach the provider themselves and have only the
+/// model to carry them. A provider that routes on a required header rejects the
+/// request without one: opencode-go answers `400 MissingSessionID`, which the
+/// refiner reported as an empty reply.
+pub(crate) fn model_with_headers(
+    mut model: Model,
+    headers: Option<std::collections::BTreeMap<String, String>>,
+) -> Model {
+    if let Some(headers) = headers {
+        model
+            .headers
+            .get_or_insert_with(std::collections::BTreeMap::new)
+            .extend(headers);
+    }
+    model
+}
+
 impl AgentSessionEngine {
     /// The startup chain: the saved settings default, then the preferred
     /// default, then the first available model; when no provider has
@@ -301,6 +322,15 @@ impl AgentSessionEngine {
             .shown = Some(warning);
     }
 
+    /// Pin every request this session makes to an explicit output cap.
+    /// `None` (and `0`) restores the model's own advertised budget.
+    pub(crate) fn set_request_max_tokens(&self, max_tokens: Option<u64>) {
+        *self
+            .request_max_tokens
+            .write()
+            .expect("request max tokens lock") = max_tokens.filter(|tokens| *tokens > 0);
+    }
+
     /// Test seam: a scripted faux provider (same script contract as pa-cli's
     /// print runtime) drives the engine without the network. The provider
     /// registers once per engine: its queued responses then span the whole
@@ -353,9 +383,34 @@ impl AgentSessionEngine {
             .expect("provider target lock")
             .clone()
         {
-            return Ok(target.model);
+            // The target's auth headers ride on the model it returns: the
+            // direct-call seams (slash commands, compaction, refinement,
+            // image routing) reach the provider themselves, so the model is
+            // their only carrier for them. The turn path applies the same
+            // target headers through the stream adapter, which merges.
+            return Ok(model_with_headers(target.model, target.headers));
         }
         self.resolve_model()
+    }
+
+    /// The session's resolved delegation effort (the create flag, a
+    /// spawn's stepped-down inheritance, or the settings default): the
+    /// prompt layer's input and the spawn step-down seed.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the subagent-effort lock is poisoned.
+    #[must_use]
+    pub fn subagent_effort(&self) -> Option<pa_types::ai::SubagentEffort> {
+        *self.subagent_effort.read().expect("subagent effort lock")
+    }
+
+    /// Whether this session runs as a refinement child: the fixed-prompt
+    /// lane that refuses spawns, so its identity must never resolve a
+    /// delegation-effort layer.
+    #[must_use]
+    pub fn refine_child(&self) -> bool {
+        self.refine_child.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The effective session thinking level: the create-config flag, then the
@@ -409,7 +464,18 @@ impl AgentSessionEngine {
     }
 
     /// The selection's explicit key when it was configured for `provider`.
+    /// A session account override wins over the create-time key.
     pub(crate) fn selection_api_key_for(&self, provider: &str) -> Option<String> {
+        if let Some((bound_provider, key)) = self
+            .request_api_key_override
+            .read()
+            .expect("request api key override lock")
+            .as_ref()
+        {
+            if bound_provider == provider {
+                return Some(key.clone());
+            }
+        }
         let bound = self
             .selection_api_key_provider
             .read()
@@ -418,6 +484,27 @@ impl AgentSessionEngine {
             return None;
         }
         self.current_selection().api_key
+    }
+
+    /// Set or clear the session-scoped account override. Kept separate from
+    /// [`Self::selection_api_key_for`]'s create-time key so clearing restores
+    /// the create selection rather than losing it.
+    pub(super) fn install_request_api_key_override(&self, provider: &str, api_key: Option<String>) {
+        let mut slot = self
+            .request_api_key_override
+            .write()
+            .expect("request api key override lock");
+        *slot = api_key.map(|key| (provider.to_string(), key));
+    }
+
+    /// The current session override for `provider`, if any.
+    pub(crate) fn current_request_api_key_override(&self, provider: &str) -> Option<String> {
+        self.request_api_key_override
+            .read()
+            .expect("request api key override lock")
+            .as_ref()
+            .filter(|(bound_provider, _)| bound_provider == provider)
+            .map(|(_, key)| key.clone())
     }
 
     /// The full request-auth resolution: the registry's single lookup —

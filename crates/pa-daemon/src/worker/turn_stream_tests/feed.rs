@@ -25,7 +25,7 @@ async fn the_waiting_prompt_resolves_only_after_the_turn_settles() {
                     queue_key: None,
                     admission_id: None,
                     images: Vec::new(),
-                    done: Some(done_tx),
+                    done: Some(TurnWaiter::Settled(done_tx)),
                     queue_visible: true,
                     policy: TurnPolicy::Queued,
                     forced_batch: false,
@@ -91,6 +91,9 @@ fn live_feed_runner(engine: Arc<dyn SessionEngine>, socket: std::path::PathBuf) 
         herdr: std::sync::Arc::new(std::sync::Mutex::new(crate::herdr::HerdrReporter::default())),
         inbox_arrivals: pa_core::session_engine::inbox::InboxArrivals::default(),
         inbox_engine: None,
+        ledger: std::sync::Arc::new(crate::review::ledger::LedgerRuntime::new(
+            std::path::PathBuf::from("/tmp"),
+        )),
     }
 }
 

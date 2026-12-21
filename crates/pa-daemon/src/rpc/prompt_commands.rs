@@ -25,6 +25,10 @@ use super::protocol::{self, ResponseData};
 /// # Errors
 /// Returns the admission error (a missing message, a refused turn) and the admitted session
 /// command's own error.
+///
+/// # Panics
+/// Panics when the provider-target lock is poisoned (a holder panicked while
+/// writing the live target); the state is unrecoverable at that point.
 pub async fn prompt(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseData, String> {
     let message = payload
         .get("message")
@@ -34,6 +38,15 @@ pub async fn prompt(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseDa
     let behavior = protocol::command_streaming_behavior(payload);
     let handle = state.session.handle().await;
     let engine = handle.engine.clone();
+    // A compaction in flight settles before admission; then an idle
+    // over-threshold context compacts before the new turn (the daemon's
+    // `_runPreTurnCompaction`).
+    if state.compacting.load(Ordering::SeqCst) > 0 {
+        let _ops = state.session_ops.lock().await;
+    }
+    if !engine.session.agent().state().await.is_streaming {
+        super::compaction::auto_compact_if_due(state, &handle).await;
+    }
     let admission = engine
         .session
         .prompt_with_images(
@@ -58,7 +71,19 @@ pub async fn prompt(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseDa
     // replacement can never dispose the kernel mid-command. The model
     // and key pass THROUGH: a re-acquisition behind a waiting writer
     // would deadlock.
-    let model = handle.model.clone();
+    // The slash-command executor reaches the provider directly, so the
+    // session target's auth headers must ride on the model (the same merge
+    // `session_model` performs): a provider routing on a required header
+    // rejects the call without them.
+    let model = crate::agent_engine::model::model_with_headers(
+        handle.model.clone(),
+        handle
+            .provider_target
+            .read()
+            .expect("provider target lock")
+            .as_ref()
+            .and_then(|target| target.headers.clone()),
+    );
     let api_key = handle.api_key.clone();
     let command_result =
         run_session_command(state, engine.clone(), &command, model, api_key, &images).await;
@@ -72,7 +97,7 @@ pub async fn prompt(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseDa
 
 /// One durable session-command row as its `message_start`/`message_end`
 /// pair (the loop's event shape for persisted rows).
-async fn write_command_row(state: &RpcState, message: &CustomMessage) {
+pub(crate) async fn write_command_row(state: &RpcState, message: &CustomMessage) {
     // The row's loop shape: the `custom` role rides BESIDE the row's
     // own fields (a bare round-trip cannot recover it, the session row
     // type carries no role).

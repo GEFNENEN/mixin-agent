@@ -211,15 +211,15 @@ pub fn format_harness_state_for_prompt(
     let mut lines: Vec<String> = vec![
         "# Continual Harness State".to_string(),
         String::new(),
-        "Local continual harness entries belong to this Prime Agent session. Global continual harness entries persist across Prime Agent sessions.".to_string(),
+        "Local continual harness entries belong to this Prime Agent session. Project continual harness entries persist across sessions in this project. Global continual harness entries persist across all Prime Agent sessions and projects.".to_string(),
         "The continual harness entries below are compact summaries, not full descriptions. Use them as routing/context hints; inspect or refine the underlying continual harness entry only when detail matters.".to_string(),
-        "Default to local continual harness refinement for current task progress, temporary blockers, and session coordination. Use global continual harness refinement only for stable cross-session lessons, durable user preferences, reusable skills/subagents, or explicitly project-qualified facts.".to_string(),
+        "Default to local continual harness refinement for current task progress, temporary blockers, and session coordination. Use project continual harness refinement for repository-specific facts, conventions, commands, and reusable project workflows. Use global continual harness refinement only for durable user preferences, cross-project tool/environment facts, and reusable skills/subagents that apply outside this project.".to_string(),
         "Use these continual harness prompt notes, memories, skills, and subagent specs when they are relevant. The base system prompt is immutable; prompt entries below are supplemental notes only.".to_string(),
         String::new(),
         if include_refine {
-            "When to call `await refine.run()`: after a repeated failure, a reusable tactic emerges, a repeated delegation role should become a subagent spec, a repeated procedure should become a skill, a durable fact/preference should become a memory, a narrow behavioral policy should become a prompt addendum, a user corrects behavior that should persist locally or globally, validation shows a continual harness entry is wrong, or a skill/subagent/memory/prompt note should be created, updated, deleted, or rolled back. Keep `await refine.run()` continual harness edits small and evidence-backed.".to_string()
+            "When to call `await refine.run()`: after a repeated failure, a reusable tactic emerges, a repeated delegation role should become a subagent spec, a repeated procedure should become a skill, a durable fact/preference should become a memory, a narrow behavioral policy should become a prompt addendum, a user corrects behavior that should persist locally, in this project, or globally, validation shows a continual harness entry is wrong, or a skill/subagent/memory/prompt note should be created, updated, deleted, or rolled back. Keep `await refine.run()` continual harness edits small and evidence-backed.".to_string()
         } else {
-            "When to refine the continual harness: after a repeated failure, a reusable tactic emerges, a repeated delegation role should become a subagent spec, a repeated procedure should become a skill, a durable fact/preference should become a memory, a narrow behavioral policy should become a prompt addendum, a user corrects behavior that should persist locally or globally, validation shows a continual harness entry is wrong, or a skill/subagent/memory/prompt note should be created, updated, deleted, or rolled back. Keep continual harness edits small and evidence-backed.".to_string()
+            "When to refine the continual harness: after a repeated failure, a reusable tactic emerges, a repeated delegation role should become a subagent spec, a repeated procedure should become a skill, a durable fact/preference should become a memory, a narrow behavioral policy should become a prompt addendum, a user corrects behavior that should persist locally, in this project, or globally, validation shows a continual harness entry is wrong, or a skill/subagent/memory/prompt note should be created, updated, deleted, or rolled back. Keep continual harness edits small and evidence-backed.".to_string()
         },
         String::new(),
         if include_ipython {
@@ -305,10 +305,7 @@ pub fn format_harness_state_for_prompt(
                 } else {
                     String::new()
                 };
-            let scope = match entry.scope {
-                Some(super::HarnessScope::Local) => "local",
-                _ => "global",
-            };
+            let scope = entry.scope.unwrap_or(super::HarnessScope::Global).as_str();
             lines.push(format!(
                 "- [{}:{}] {} ({}, v{}){}{}: {}",
                 scope,
@@ -384,10 +381,7 @@ pub struct HarnessDigestRenderFlags {
 }
 
 fn scope_name(entry: &HarnessEntry) -> &'static str {
-    match entry.scope {
-        Some(super::HarnessScope::Local) => "local",
-        _ => "global",
-    }
+    entry.scope.unwrap_or(super::HarnessScope::Global).as_str()
 }
 
 fn refinement_kind_name(kind: RefinementKind) -> &'static str {

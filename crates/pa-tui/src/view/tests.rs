@@ -75,13 +75,13 @@ fn injected_terminal_links_are_not_clickable() {
             ..Default::default()
         })),
         ChatEntry::AgentMessage(Box::new(crate::custom_message::AgentMessageRow {
-            direction: crate::custom_message::AgentMessageDirection::Received,
             counterpart: "lane".to_string(),
             message: format!("{injected}\n{nested}"),
+            expanded_only: false,
         })),
         ChatEntry::ShellCompletion(Box::new(crate::custom_message::ShellCompletionRow {
             label: "Background shell command finished".to_string(),
-            failed: false,
+            outcome: crate::custom_message::ShellCompletionOutcome::Finished,
             content: format!("[bash-done] {injected}"),
         })),
         ChatEntry::CompactionSummary {
@@ -1140,16 +1140,253 @@ fn thinking_tool_assistant() -> ChatEntry {
 
 fn agent_message_row() -> ChatEntry {
     ChatEntry::AgentMessage(Box::new(crate::custom_message::AgentMessageRow {
-        direction: crate::custom_message::AgentMessageDirection::Received,
         counterpart: "lane".to_string(),
         message: "hi".to_string(),
+        expanded_only: false,
     }))
+}
+
+#[test]
+fn bash_leading_space_tracks_visible_agent_message_across_detail_modes() {
+    let bash_card = || {
+        ChatEntry::BashExecution(Box::new(crate::bash_card::BashExecutionCard {
+            id: "b1".to_string(),
+            command: "echo hi".to_string(),
+            excluded: false,
+            output: "hi".to_string(),
+            running: false,
+            exit_code: Some(0),
+            cancelled: false,
+            error_message: None,
+            truncated: false,
+            full_output_path: None,
+        }))
+    };
+    let hidden_notice = ChatEntry::InboxNotice(Box::new(crate::custom_message::InboxNoticeRow {
+        sender: "Agent inbox".to_string(),
+        class: "arrival".to_string(),
+        text: "[inbox] 1 new".to_string(),
+    }));
+    let expanded_mail = ChatEntry::AgentMessage(Box::new(crate::custom_message::AgentMessageRow {
+        counterpart: "worker".to_string(),
+        message: "done".to_string(),
+        expanded_only: true,
+    }));
+
+    // In Overview, a hidden inbox notice between a visible agent message and bash must not break suppression.
+    let mut masked = view_with(vec![agent_message_row(), hidden_notice, bash_card()]);
+    masked.detail = Detail::Overview;
+    let painted_overview = masked.render_entry(2, &masked.chat[2], 80, false, true);
+    assert_eq!(painted_overview.len(), masked.count_entry_rows(2, 80));
+    assert!(
+        !painted_overview[0].is_empty(),
+        "bash should sit flush after visible agent message"
+    );
+
+    // In Overview, a hidden expanded_only mail after User keeps the leading blank; in All it suppresses it.
+    let mut after_mail = view_with(vec![
+        ChatEntry::User {
+            text: "hi".to_string(),
+        },
+        expanded_mail,
+        bash_card(),
+    ]);
+    after_mail.detail = Detail::Overview;
+    let overview_rows = after_mail.render_entry(2, &after_mail.chat[2], 80, false, false);
+    assert_eq!(overview_rows.len(), after_mail.count_entry_rows(2, 80));
+    assert!(
+        overview_rows[0].is_empty(),
+        "bash keeps leading blank when preceding mail is hidden"
+    );
+
+    after_mail.detail = Detail::All;
+    let expanded_rows = after_mail.render_entry(2, &after_mail.chat[2], 80, false, true);
+    assert_eq!(expanded_rows.len(), after_mail.count_entry_rows(2, 80));
+    assert!(
+        !expanded_rows[0].is_empty(),
+        "bash suppresses leading blank after visible received mail"
+    );
+}
+
+#[test]
+fn paused_bash_cursor_tracks_leading_blank_on_prepend_and_drop() {
+    let hidden_notice = ChatEntry::InboxNotice(Box::new(crate::custom_message::InboxNoticeRow {
+        sender: "Agent inbox".to_string(),
+        class: "arrival".to_string(),
+        text: "[inbox] 1 new".to_string(),
+    }));
+    let bash_card = ChatEntry::BashExecution(Box::new(crate::bash_card::BashExecutionCard {
+        id: "b1".to_string(),
+        command: "echo hi".to_string(),
+        excluded: false,
+        output: "line 1\nline 2\nline 3\nline 4".to_string(),
+        running: false,
+        exit_code: Some(0),
+        cancelled: false,
+        error_message: None,
+        truncated: false,
+        full_output_path: None,
+    }));
+    let mut view = view_with(vec![
+        hidden_notice,
+        bash_card,
+        ChatEntry::User {
+            text: "tail".to_string(),
+        },
+    ]);
+    view.detail = Detail::Overview;
+    let _ = view.visible_transcript_window(80, 4);
+    view.scroll_to_entry(1, 2);
+    let _ = view.visible_transcript_window(80, 4);
+    assert_eq!(view.reader_position(), Some((1, 2)));
+
+    // Prepending a visible AgentMessage above the hidden notice removes the bash card's leading blank.
+    view.prepend_entries(vec![agent_message_row()]);
+    assert_eq!(view.reader_position(), Some((2, 1)));
+
+    // Dropping that prepended AgentMessage restores the bash card's leading blank.
+    view.drop_leading_entries(1);
+    assert_eq!(view.reader_position(), Some((1, 2)));
+
+    // Top-anchored paused cursor adjusts when an earlier entry mutates to render nothing.
+    let end_turn_card = ChatEntry::Tool(Box::new(ToolCallCard {
+        id: "et1".to_string(),
+        name: "python_repl".to_string(),
+        args: serde_json::json!({ "code": "x = 1" }),
+        started: true,
+        ..Default::default()
+    }));
+    let bash_card2 = ChatEntry::BashExecution(Box::new(crate::bash_card::BashExecutionCard {
+        id: "b2".to_string(),
+        command: "echo hi".to_string(),
+        excluded: false,
+        output: "line 1\nline 2\nline 3\nline 4".to_string(),
+        running: false,
+        exit_code: Some(0),
+        cancelled: false,
+        error_message: None,
+        truncated: false,
+        full_output_path: None,
+    }));
+    let mut top_view = view_with(vec![
+        agent_message_row(),
+        end_turn_card,
+        bash_card2,
+        ChatEntry::User {
+            text: "tail".to_string(),
+        },
+    ]);
+    let _ = top_view.visible_transcript_window(80, 4);
+    top_view.scroll_to_entry(2, 2);
+    let _ = top_view.visible_transcript_window(80, 4);
+    assert_eq!(top_view.reader_position(), Some((2, 2)));
+
+    top_view.prepare_entry_mutation(1);
+    if let ChatEntry::Tool(card) = &mut top_view.chat[1] {
+        card.args = serde_json::json!({ "code": "await rlm.end_turn()" });
+        card.result = Some(ToolResultView {
+            content: Vec::new(),
+            details: serde_json::json!({ "status": "ok", "durationMs": 1 }),
+            is_error: false,
+        });
+    }
+    top_view.mark_entry_stale(1);
+    assert_eq!(top_view.reader_position(), Some((2, 1)));
+}
+
+#[test]
+fn inbox_entries_hide_in_overview_and_render_with_geometry_parity_when_expanded() {
+    let agent_mail = ChatEntry::AgentMessage(Box::new(crate::custom_message::AgentMessageRow {
+        counterpart: "worker-a".to_string(),
+        message: "finished build\nall green".to_string(),
+        expanded_only: true,
+    }));
+    let inbox_notice = ChatEntry::InboxNotice(Box::new(crate::custom_message::InboxNoticeRow {
+        sender: "Agent inbox".to_string(),
+        class: "arrival".to_string(),
+        text: "[inbox 19:14 UTC] 1 new message (bash-done)".to_string(),
+    }));
+    let mut view = view_with(vec![
+        ChatEntry::User {
+            text: "check status".to_string(),
+        },
+        agent_mail,
+        inbox_notice,
+        ChatEntry::Assistant(Box::new(AssistantMessage {
+            blocks: vec![MessageBlock::Text("done".to_string())],
+            has_tool_calls: false,
+            streaming: false,
+            error: None,
+            aborted: false,
+        })),
+    ]);
+
+    for detail in [Detail::Overview, Detail::Details, Detail::All] {
+        view.detail = detail;
+        let layout = view.layout_pass(80);
+        let mut total_painted = 0;
+        for index in 0..view.chat.len() {
+            let preceded = view.preceded_by_tool_activity(index);
+            let first = view.paints_first(index);
+            let painted = view.render_entry(index, &view.chat[index], 80, first, preceded);
+            let counted = view.count_entry_rows(index, 80);
+            assert_eq!(counted, painted.len(), "{detail:?} entry {index}");
+            total_painted += painted.len();
+        }
+        let transcript = view.render_transcript(80);
+        assert_eq!(
+            layout.total,
+            transcript.len(),
+            "{detail:?} layout total mismatch"
+        );
+        assert!(total_painted <= transcript.len());
+        let flat: String = transcript
+            .iter()
+            .map(|line| line.iter().map(|s| s.content.as_str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if detail == Detail::Overview {
+            assert!(
+                !flat.contains("worker-a"),
+                "overview leaked agent mail: {flat}"
+            );
+            assert!(
+                !flat.contains("Agent inbox"),
+                "overview leaked inbox notice: {flat}"
+            );
+            assert!(
+                !flat.contains("finished build"),
+                "overview leaked mail body: {flat}"
+            );
+        } else {
+            assert!(
+                flat.contains("worker-a"),
+                "{detail:?} missing sender: {flat}"
+            );
+            assert!(
+                flat.contains("finished build"),
+                "{detail:?} missing body line 1: {flat}"
+            );
+            assert!(
+                flat.contains("all green"),
+                "{detail:?} missing body line 2: {flat}"
+            );
+            assert!(
+                flat.contains("Agent inbox"),
+                "{detail:?} missing inbox header: {flat}"
+            );
+            assert!(
+                flat.contains("[inbox 19:14 UTC] 1 new message (bash-done)"),
+                "{detail:?} missing notice text: {flat}"
+            );
+        }
+    }
 }
 
 fn shell_completion_row() -> ChatEntry {
     ChatEntry::ShellCompletion(Box::new(crate::custom_message::ShellCompletionRow {
         label: "Background shell command finished".to_string(),
-        failed: false,
+        outcome: crate::custom_message::ShellCompletionOutcome::Finished,
         content: "[bash-done]".to_string(),
     }))
 }
@@ -1332,7 +1569,6 @@ fn hidden_thinking_after_a_bash_card_renders_zero_height() {
             error_message: None,
             truncated: false,
             full_output_path: None,
-            suppress_leading_space: false,
         })),
         thinking_tool_assistant(),
         settled_tool_card("c1"),
@@ -1736,10 +1972,6 @@ fn a_landing_result_with_receipts_settles_the_card() {
         "the settled cell renders its own rows: {text}"
     );
     assert!(
-        text.contains("Agent message"),
-        "the landed receipt's notice row renders: {text}"
-    );
-    assert!(
         !text.contains("tool calls"),
         "no condensed block forms on the landing: {text}"
     );
@@ -1753,6 +1985,52 @@ fn a_landing_result_with_receipts_settles_the_card() {
         collapsed_body, details_body,
         "the collapsed view renders the activity exactly as details does"
     );
+}
+
+fn python_cell(code: &str) -> ChatEntry {
+    ChatEntry::Tool(Box::new(ToolCallCard {
+        id: format!("cell-{code}"),
+        name: "python_repl".to_string(),
+        args: serde_json::json!({ "code": code }),
+        started: true,
+        result: Some(ToolResultView {
+            content: Vec::new(),
+            details: serde_json::json!({"status": "ok", "durationMs": 1}),
+            is_error: false,
+        }),
+        ..Default::default()
+    }))
+}
+
+/// A bare `rlm.end_turn()` cell leaves the transcript exactly as if it were
+/// absent: no rows, no spacer, and no effect on its neighbors' spacing.
+#[test]
+fn a_bare_end_turn_cell_is_invisible_to_the_transcript() {
+    let user = || ChatEntry::User {
+        text: "go".to_string(),
+    };
+    let sequences = [
+        vec![user(), python_cell("x = 1")],
+        vec![thinking_only(), python_cell("x = 1")],
+        vec![user(), thinking_only(), settled_tool_card("card0"), user()],
+    ];
+    for detail in [Detail::Overview, Detail::Details, Detail::All] {
+        for base in &sequences {
+            for at in 0..=base.len() {
+                let mut with_cell = base.clone();
+                with_cell.insert(at, python_cell("await rlm.end_turn()"));
+                let mut expected = view_with(base.clone());
+                expected.detail = detail;
+                let mut actual = view_with(with_cell);
+                actual.detail = detail;
+                assert_eq!(
+                    transcript_text(&mut actual, 80),
+                    transcript_text(&mut expected, 80),
+                    "{detail:?}, end_turn cell at {at} of {base:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

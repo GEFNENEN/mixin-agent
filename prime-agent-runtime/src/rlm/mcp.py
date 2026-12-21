@@ -35,7 +35,6 @@ from .mcp_base import (
     McpToolError,
     _parse_result,
     _read_auth,
-    _resolve_config_value,
     _resolve_streamable_http,
 )
 
@@ -172,6 +171,7 @@ class _Generation:
         self.session: Any = None
         self.tools: dict[str, dict[str, Any]] = {}
         self.closed = False
+        self.session_expired = False
         self._call_lock = asyncio.Lock()
         self._stderr: _StderrTail | None = None
         self._stderr_secrets: tuple[str, ...] = ()
@@ -292,6 +292,15 @@ class _Generation:
             # This SDK shape requires its companion httpx2 client (the transport calls client.sse()).
             import httpx2
 
+            async def _on_http_response(response: Any) -> None:
+                # Per Streamable HTTP spec, HTTP 404 to a request carrying Mcp-Session-Id means the session expired.
+                if (
+                    response.status_code == 404
+                    and response.request.method == "POST"
+                    and response.request.headers.get("mcp-session-id")
+                ):
+                    self.session_expired = True
+
             # SDK-factory timeouts (30s ops / 300s SSE reads); reads must also outlast the session-enforced call timeout.
             # No redirects: a redirecting endpoint must not receive configured secret headers.
             client = await self.stack.enter_async_context(
@@ -299,6 +308,7 @@ class _Generation:
                     headers=headers,
                     timeout=httpx2.Timeout(30.0, read=max(300.0, self.call_timeout + 30.0)),
                     follow_redirects=False,
+                    event_hooks={"response": [_on_http_response]},
                 )
             )
             streams = await self.stack.enter_async_context(transport(url, http_client=client))
@@ -388,6 +398,11 @@ class _Generation:
             return False
         return not (isinstance(disabled, list) and tool in disabled)
 
+    def is_session_expired_error(self, exc: BaseException) -> bool:
+        from mcp.shared.exceptions import MCPError
+
+        return self.session_expired and isinstance(exc, MCPError)
+
     async def call(self, tool: str, arguments: dict[str, Any]) -> Any:
         if not self.allows(tool):
             raise PermissionError(f"MCP tool '{tool}' is disabled for server '{self.server}'")
@@ -460,17 +475,20 @@ class _Registry:
         async with lock:
             return await self._get_locked(server)
 
+    async def _discard_locked(self, server: str, generation: _Generation) -> None:
+        await generation.close()
+        if self._generations.get(server) is generation:
+            self._generations.pop(server, None)
+
     async def _get_locked(self, server: str) -> _Generation:
         self._accepting_work()
         current = self._generations.get(server)
         config = await _config(server)
         self._accepting_work()
-        if current and current.config == config and not current.closed:
+        if current and current.config == config and not current.closed and not current.session_expired:
             return current
         if current:
-            await current.close()
-            if self._generations.get(server) is current:
-                self._generations.pop(server, None)
+            await self._discard_locked(server, current)
         self._accepting_work()
         generation = _Generation(server, config)
         self._generations[server] = generation
@@ -516,7 +534,19 @@ class _Registry:
             lock = self._locks.setdefault(server, asyncio.Lock())
             async with lock:
                 generation = await self._get_locked(server)
-                return await generation.call(tool, arguments)
+                try:
+                    return await generation.call(tool, arguments)
+                except Exception as exc:
+                    if not generation.is_session_expired_error(exc):
+                        raise
+                    await self._discard_locked(server, generation)
+                    generation = await self._get_locked(server)
+                    try:
+                        return await generation.call(tool, arguments)
+                    except Exception as retry_exc:
+                        if generation.is_session_expired_error(retry_exc):
+                            await self._discard_locked(server, generation)
+                        raise
 
         return await self._tracked(operation)
 
@@ -931,17 +961,38 @@ async def _auth_identity(server: str, config: dict[str, Any]) -> str:
         cred = _bound_auth(provider, config)
         expires = (cred or {}).get("expires")
         if isinstance(expires, (int, float)) and expires <= time.time() * 1000 + _EXPIRY_SKEW_SECONDS * 1000:
+            refresh_error: Exception | None = None
             try:
                 await host_request("mcp.refresh", {"server": server})
             except Exception as exc:
-                raise RuntimeError(f"Could not refresh MCP credentials for '{server}'") from exc
+                refresh_error = exc
             cred = _bound_auth(provider, config)
-        token = _resolve_config_value(str((cred or {}).get("access") or (cred or {}).get("key") or ""))
+            if refresh_error is not None:
+                reloaded_expires = (cred or {}).get("expires")
+                reloaded_access = _stored_bearer(cred)
+                if not (
+                    reloaded_access
+                    and isinstance(reloaded_expires, (int, float))
+                    and time.time() * 1000 < reloaded_expires
+                ):
+                    raise RuntimeError(
+                        f"Could not refresh MCP credentials for '{server}'"
+                    ) from refresh_error
+        token = _stored_bearer(cred)
     if not token:
         if config.get("oauth") is True or env_name:
             raise _credentials_unavailable(server)
         return "anonymous"
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+def _stored_bearer(cred: dict[str, Any] | None) -> str:
+    if cred is None:
+        return ""
+    access = cred.get("access")
+    if not isinstance(access, str):
+        return ""
+    return access.strip()
 
 
 def _static_token(server: str, config: dict[str, Any]) -> str:
@@ -975,7 +1026,7 @@ async def _headers(server: str, config: dict[str, Any]) -> dict[str, str]:
     token = os.environ.get(env_name, "").strip() if isinstance(env_name, str) else ""
     if config.get("oauth") is True and not token:
         cred = _bound_auth(f"mcp:{server}", config)
-        token = _resolve_config_value(str((cred or {}).get("access") or (cred or {}).get("key") or ""))
+        token = _stored_bearer(cred)
     if token:
         headers["Authorization"] = f"Bearer {token}"
     elif config.get("oauth") is True or env_name:
@@ -994,12 +1045,24 @@ def _stdio_env(config: dict[str, Any]) -> dict[str, str]:
         env.update(raw)
         return env
     for key, reference in raw.items():
-        if not isinstance(key, str) or not isinstance(reference, dict) or set(reference) != {"env"}:
-            raise ValueError("MCP stdio env values must use {\"env\": \"NAME\"} references")
-        source = reference["env"]
-        if not isinstance(source, str) or source not in os.environ:
-            raise ValueError(f"MCP stdio environment reference for '{key}' is unavailable")
-        env[key] = os.environ[source]
+        if not isinstance(key, str) or not isinstance(reference, dict):
+            raise ValueError(
+                'MCP stdio env values must use {"env": "NAME"} or {"value": "..."} entries'
+            )
+        if set(reference) == {"env"}:
+            source = reference["env"]
+            if not isinstance(source, str) or source not in os.environ:
+                raise ValueError(f"MCP stdio environment reference for '{key}' is unavailable")
+            env[key] = os.environ[source]
+        elif set(reference) == {"value"}:
+            literal = reference["value"]
+            if not isinstance(literal, str):
+                raise ValueError(f"MCP stdio literal environment for '{key}' must be a string")
+            env[key] = literal
+        else:
+            raise ValueError(
+                'MCP stdio env values must use {"env": "NAME"} or {"value": "..."} entries'
+            )
     return env
 
 

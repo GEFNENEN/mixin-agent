@@ -216,7 +216,7 @@ fn prepare_branch_entries_with_refinements(
 
 const BRANCH_SUMMARY_PREAMBLE: &str = "The user explored a different conversation branch before returning here.\nSummary of that exploration:\n\n";
 
-const BRANCH_SUMMARY_PROMPT: &str = "Create a structured summary of this conversation branch for context when returning later.\n\nUse this EXACT format:\n\n## Goal\n[What was the user trying to accomplish in this branch?]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Work that was started but not finished]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Outstanding Work\n- [Running subagents: name / task / status (recovery pointer: rlm.list_subagents())]\n- [Background bash handles: command / status (recovery: the [bash-done] notification; a lost handle cannot be re-awaited)]\n- [Active heartbeats and the goal: schedule / objective (recovery pointers: rlm_heartbeat.list() and goal.get())]\n- [Or \"(none)\" if nothing is in flight]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [What should happen next to continue this work]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages.";
+const BRANCH_SUMMARY_PROMPT: &str = "Create a structured summary of this conversation branch for context when returning later.\n\nUse this EXACT format:\n\n## Goal\n[What was the user trying to accomplish in this branch?]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Work that was started but not finished]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Outstanding Work\n- [Running subagents: name / task / status (recovery pointer: rlm.list_subagents())]\n- [Background bash handles: command / status (recovery: the background shell completion notice; a lost handle cannot be re-awaited)]\n- [Active heartbeats and the goal: schedule / objective (recovery pointers: rlm_heartbeat.list() and goal.get())]\n- [Or \"(none)\" if nothing is in flight]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [What should happen next to continue this work]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages.";
 
 /// Build the branch-summary request messages for the model.
 #[must_use]
@@ -505,7 +505,7 @@ pub async fn generate_branch_summary(
         .collect::<Vec<_>>()
         .join("\n");
     let mut result = finalize_branch_summary(&response_text, &preparation);
-    result.usage = (response.usage.total_tokens > 0).then_some(response.usage);
+    result.usage = super::model_usage::billed_usage(response.usage);
     result.model = Some((model.provider.clone(), model.id.clone()));
     result
 }
@@ -673,7 +673,7 @@ mod tests {
         };
         assert!(text.contains("## Outstanding Work"));
         assert!(text.contains("rlm.list_subagents()"));
-        assert!(text.contains("the [bash-done] notification"));
+        assert!(text.contains("the background shell completion notice"));
         assert!(text.contains("rlm_heartbeat.list()"));
     }
 
@@ -748,6 +748,85 @@ mod tests {
         );
         assert!(summary.contains("## Goal"));
         registration.unregister();
+    }
+
+    /// Replies with fixed bucket usage and a zero total.
+    struct ZeroTotalProvider;
+
+    const ZERO_TOTAL_API: &str = "branch-summary-zero-total-test";
+
+    impl pa_ai::registry::Provider for ZeroTotalProvider {
+        fn api(&self) -> &str {
+            ZERO_TOTAL_API
+        }
+
+        fn stream(
+            &self,
+            _model: &pa_types::ai::Model,
+            _context: &pa_ai::types::Context,
+            _options: Option<&pa_ai::types::StreamOptions>,
+        ) -> pa_ai::AssistantMessageEventStream {
+            let (writer, stream) = pa_ai::AssistantMessageEventStream::new();
+            let mut message = pa_ai::faux::faux_assistant_text_message(
+                "## Goal\nexplore the tree",
+                pa_ai::faux::FauxAssistantMessageOptions::default(),
+            );
+            message.usage = pa_types::ai::Usage {
+                input: 10,
+                output: 5,
+                ..Default::default()
+            };
+            writer.push(pa_types::ai::AssistantMessageEvent::Done {
+                reason: pa_types::ai::DoneStopReason::Stop,
+                message: message.clone(),
+            });
+            writer.end(Some(message));
+            stream
+        }
+
+        fn stream_simple(
+            &self,
+            model: &pa_types::ai::Model,
+            context: &pa_ai::types::Context,
+            _options: Option<&pa_ai::types::SimpleStreamOptions>,
+        ) -> pa_ai::AssistantMessageEventStream {
+            self.stream(model, context, None)
+        }
+    }
+
+    /// A summary reply with token buckets but a zero total still bills the
+    /// branch summary, with the total derived from the buckets (#4500).
+    #[tokio::test]
+    async fn branch_summary_keeps_bucket_usage_when_the_total_is_zero() {
+        pa_ai::registry::register_api_provider(
+            std::sync::Arc::new(ZeroTotalProvider),
+            Some(ZERO_TOTAL_API),
+        );
+        let model: pa_types::ai::Model = serde_json::from_value(serde_json::json!({
+            "id": "m", "name": "m", "api": ZERO_TOTAL_API, "provider": "test",
+            "baseUrl": "http://localhost", "reasoning": false, "input": ["text"],
+            "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+            "contextWindow": 1000, "maxTokens": 100
+        }))
+        .unwrap();
+        let entries = vec![entry("e0", None, user("explore the widget"))];
+        let result = generate_branch_summary(
+            &entries,
+            GenerateBranchSummaryOptions {
+                model: &model,
+                api_key: None,
+                custom_instructions: None,
+                replace_instructions: false,
+                reserve_tokens: 100,
+                auxiliary: None,
+                session_id: None,
+            },
+        )
+        .await;
+        pa_ai::registry::unregister_api_providers(ZERO_TOTAL_API);
+        assert!(result.error.is_none(), "error: {:?}", result.error);
+        let usage = result.usage.expect("the bucket usage is billed");
+        assert_eq!((usage.input, usage.output, usage.total_tokens), (10, 5, 15));
     }
 
     #[tokio::test]

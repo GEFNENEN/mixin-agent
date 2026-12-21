@@ -281,7 +281,7 @@ fn a_turn_settling_with_the_shutdown_does_not_stall_the_recovery() {
     let attach_requests = Arc::new(Mutex::new(Vec::new()));
     let recorder = Arc::clone(&attach_requests);
     let successor_socket = socket.clone();
-    let successor_version = env!("CARGO_PKG_VERSION").to_string();
+    let successor_version = pa_types::BUILD_VERSION.to_string();
     let handle = std::thread::spawn(move || {
         // The first daemon's lifetime, then the successor's — the stop-and-restart the operator
         // performs.
@@ -328,7 +328,7 @@ fn a_turn_settling_with_the_shutdown_does_not_stall_the_recovery() {
     );
     let equal_banner = format!(
         "Daemon restarted (v{}) - reconnected",
-        env!("CARGO_PKG_VERSION")
+        pa_types::BUILD_VERSION
     );
     assert!(
         all.contains(&equal_banner),

@@ -9,7 +9,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::install::{current_platform_alias, KNOWN_PLATFORMS};
-use super::version::{normalize_release_version, UpdateChannel};
+use super::version::normalize_release_version;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ReleaseArtifact {
@@ -57,6 +57,18 @@ pub fn update_user_agent(version: &str) -> String {
     )
 }
 
+/// `PI_SKIP_VERSION_CHECK` skips the update check by presence (even `=0`).
+/// The single spelling of that predicate so callers cannot drift from
+/// [`latest_release`]'s short-circuit.
+#[must_use]
+pub fn version_check_skipped() -> bool {
+    std::env::var("PI_SKIP_VERSION_CHECK").is_ok()
+}
+
+/// The channel manifest file under the download base
+/// (`releases/latest/download/latest.json`).
+pub const CHANNEL_MANIFEST_FILE: &str = "latest.json";
+
 /// Fetch and validate the channel's latest release.
 /// `PI_SKIP_VERSION_CHECK`/`PI_OFFLINE` short-circuit to `None`; a missing or
 /// malformed manifest is `None`, never an error - `Planning` decides skip.
@@ -72,16 +84,13 @@ pub fn update_user_agent(version: &str) -> String {
 /// Panics if the HTTP client cannot be built.
 pub async fn latest_release(
     current_version: &str,
-    channel: Option<UpdateChannel>,
     base_url: &str,
     timeout: Duration,
 ) -> Result<Option<LatestRelease>> {
-    if std::env::var("PI_SKIP_VERSION_CHECK").is_ok() || std::env::var("PI_OFFLINE").is_ok() {
+    if version_check_skipped() || pa_models::offline::is_catalog_offline() {
         return Ok(None);
     }
-    let manifest_path =
-        super::version::resolve_update_channel(current_version, channel).manifest_path();
-    let url = format!("{}/{manifest_path}", base_url.trim_end_matches('/'));
+    let url = super::latest_channel_asset_url(base_url, CHANNEL_MANIFEST_FILE);
     // The manifest carries the archive digests: fetching it over plaintext
     // would let the same party serve the archive and vouch for it.
     anyhow::ensure!(
@@ -134,7 +143,7 @@ pub fn parse_channel_manifest(body: &[u8]) -> Option<LatestRelease> {
         if !KNOWN_PLATFORMS.contains(&artifact.platform.as_str()) {
             continue;
         }
-        let file = format!("prime-agent-{version}-{}.tar.gz", artifact.platform);
+        let file = format!("mixin-agent-{version}-{}.tar.gz", artifact.platform);
         let sha_valid =
             artifact.sha256.len() == 64 && artifact.sha256.bytes().all(|b| b.is_ascii_hexdigit());
         if artifact.file != file || !sha_valid || !seen.insert(artifact.platform.clone()) {
@@ -185,7 +194,7 @@ mod tests {
             version: "1.2.3".into(),
             artifacts: vec![ReleaseArtifact {
                 platform: "linux-x64".into(),
-                file: "prime-agent-1.2.3-linux-x64.tar.gz".into(),
+                file: "mixin-agent-1.2.3-linux-x64.tar.gz".into(),
                 sha256: "a".repeat(64),
             }],
         };
@@ -209,7 +218,7 @@ mod tests {
         let row = |platform: &str| {
             serde_json::json!({
                 "platform": platform,
-                "file": format!("prime-agent-1.2.3-{platform}.tar.gz"),
+                "file": format!("mixin-agent-1.2.3-{platform}.tar.gz"),
                 "sha256": sha,
             })
         };
@@ -234,7 +243,7 @@ mod tests {
             "version": "v1.2.3",
             "binaries": [{
                 "platform": "linux-x64",
-                "file": "prime-agent-1.2.3-x86_64-unknown-linux-gnu.tar.gz",
+                "file": "mixin-agent-1.2.3-x86_64-unknown-linux-gnu.tar.gz",
                 "sha256": "b".repeat(64),
             }],
         });
@@ -293,63 +302,177 @@ mod tests {
         (format!("http://127.0.0.1:{port}"), head_rx)
     }
 
-    #[tokio::test]
-    async fn latest_release_fetches_the_channel_manifest_over_http() {
-        let manifest = serde_json::json!({
-            "version": "1.2.3",
-            "binaries_v2": [{
-                "platform": "linux-x64",
-                "file": "prime-agent-1.2.3-linux-x64.tar.gz",
-                "sha256": "a".repeat(64),
-            }],
-        })
-        .to_string();
-        let (base_url, head_rx) = fake_release_endpoint("200 OK", manifest).await;
-        let release = latest_release(
-            "1.2.2",
-            Some(UpdateChannel::Stable),
-            &base_url,
-            std::time::Duration::from_secs(5),
-        )
-        .await
-        .expect("the endpoint answered")
-        .expect("the manifest parses");
-        assert_eq!(release.version, "1.2.3");
-        assert_eq!(release.artifacts.len(), 1);
-        assert_eq!(release.artifacts[0].platform, "linux-x64");
-        let head = head_rx.await.expect("the head was captured").to_lowercase();
-        assert!(
-            head.starts_with("get /latest.json http/1.1"),
-            "the fetch hits the stable manifest path: {head}"
-        );
-        assert!(
-            head.contains(&format!("user-agent: {}", update_user_agent("1.2.2"))),
-            "the request identifies the release updater: {head}"
-        );
+    /// Serializes `PI_OFFLINE` / `PI_SKIP_VERSION_CHECK` env access with the
+    /// crate's other env-mutating tests and restores the prior values on drop.
+    struct ReleaseEnvGuard {
+        saved: Vec<(&'static str, Option<String>)>,
+        _env_lock: std::sync::MutexGuard<'static, ()>,
     }
 
-    #[tokio::test]
-    async fn an_insecure_manifest_url_is_refused_with_the_reason() {
-        let error = latest_release(
-            "1.2.2",
-            None,
-            "http://example.com",
-            std::time::Duration::from_secs(5),
-        )
-        .await
-        .expect_err("a plaintext manifest URL is refused");
-        assert_eq!(
-            error.to_string(),
-            crate::update::INSECURE_UPDATE_URL_MESSAGE
-        );
+    impl ReleaseEnvGuard {
+        fn clean() -> Self {
+            let env_lock = crate::packages::test_support::ENV_MUTEX
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let saved = ["PI_OFFLINE", "PI_SKIP_VERSION_CHECK"]
+                .into_iter()
+                .map(|var| {
+                    let prev = std::env::var(var).ok();
+                    std::env::remove_var(var);
+                    (var, prev)
+                })
+                .collect();
+            Self {
+                saved,
+                _env_lock: env_lock,
+            }
+        }
     }
 
-    #[tokio::test]
-    async fn an_endpoint_error_is_no_release_never_a_planning_failure() {
-        let (base_url, _) = fake_release_endpoint("500 Internal Server Error", String::new()).await;
-        let release = latest_release("1.2.2", None, &base_url, std::time::Duration::from_secs(5))
+    impl Drop for ReleaseEnvGuard {
+        fn drop(&mut self) {
+            for (var, value) in self.saved.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(var, value),
+                    None => std::env::remove_var(var),
+                }
+            }
+        }
+    }
+
+    fn run_async<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread runtime")
+            .block_on(future)
+    }
+
+    #[test]
+    fn an_insecure_manifest_url_is_refused_with_the_reason() {
+        let _env = ReleaseEnvGuard::clean();
+        run_async(async {
+            let error = latest_release(
+                "1.2.2",
+                "http://example.com",
+                std::time::Duration::from_secs(5),
+            )
             .await
-            .expect("the fetch resolves");
-        assert!(release.is_none(), "a failed endpoint is nothing to install");
+            .expect_err("a plaintext manifest URL is refused");
+            assert_eq!(
+                error.to_string(),
+                crate::update::INSECURE_UPDATE_URL_MESSAGE
+            );
+        });
+    }
+
+    #[test]
+    fn latest_release_fetches_the_channel_manifest_over_http() {
+        let _env = ReleaseEnvGuard::clean();
+        run_async(async {
+            let manifest = serde_json::json!({
+                "version": "1.2.3",
+                "binaries_v2": [{
+                    "platform": "linux-x64",
+                    "file": "mixin-agent-1.2.3-linux-x64.tar.gz",
+                    "sha256": "a".repeat(64),
+                }],
+            })
+            .to_string();
+            let (base_url, head_rx) = fake_release_endpoint("200 OK", manifest).await;
+            let release = latest_release("1.2.2", &base_url, std::time::Duration::from_secs(5))
+                .await
+                .expect("the endpoint answered")
+                .expect("the manifest parses");
+            assert_eq!(release.version, "1.2.3");
+            assert_eq!(release.artifacts.len(), 1);
+            assert_eq!(release.artifacts[0].platform, "linux-x64");
+            let head = head_rx.await.expect("the head was captured").to_lowercase();
+            assert!(
+                head.starts_with("get /releases/latest/download/latest.json http/1.1"),
+                "the fetch hits the stable manifest path: {head}"
+            );
+            assert!(
+                head.contains(&format!("user-agent: {}", update_user_agent("1.2.2"))),
+                "the request identifies the release updater: {head}"
+            );
+        });
+    }
+
+    #[test]
+    fn an_endpoint_error_is_no_release_never_a_planning_failure() {
+        let _env = ReleaseEnvGuard::clean();
+        run_async(async {
+            let (base_url, _) =
+                fake_release_endpoint("500 Internal Server Error", String::new()).await;
+            let release = latest_release("1.2.2", &base_url, std::time::Duration::from_secs(5))
+                .await
+                .expect("the fetch resolves");
+            assert!(release.is_none(), "a failed endpoint is nothing to install");
+        });
+    }
+
+    #[test]
+    fn latest_release_parses_pi_offline_with_catalog_boolean_rules() {
+        let _env = ReleaseEnvGuard::clean();
+        run_async(async {
+            let manifest = serde_json::json!({ "version": "999.0.0" }).to_string();
+
+            // Falsy and empty values must NOT disable the release manifest fetch.
+            for raw in ["0", "false", "FALSE", "no", "off", "", "   "] {
+                std::env::set_var("PI_OFFLINE", raw);
+                let (base_url, head_rx) = fake_release_endpoint("200 OK", manifest.clone()).await;
+                let release = latest_release("1.2.2", &base_url, std::time::Duration::from_secs(5))
+                    .await
+                    .expect("the endpoint answered");
+                assert_eq!(
+                    release.as_ref().map(|r| r.version.as_str()),
+                    Some("999.0.0"),
+                    "PI_OFFLINE={raw:?} must not skip the release check"
+                );
+                let head = head_rx
+                    .await
+                    .expect("falsy PI_OFFLINE must send an HTTP request")
+                    .to_lowercase();
+                assert!(
+                    head.starts_with("get /releases/latest/download/latest.json http/1.1"),
+                    "PI_OFFLINE={raw:?} should fetch /releases/latest/download/latest.json: {head}"
+                );
+            }
+
+            // Truthy values (trimmed, ASCII case-insensitive) must short-circuit without HTTP.
+            for raw in ["1", "true", "TRUE", "yes", "YES", "on", " ON ", " yes "] {
+                std::env::set_var("PI_OFFLINE", raw);
+                let (base_url, mut head_rx) =
+                    fake_release_endpoint("200 OK", manifest.clone()).await;
+                let release = latest_release("1.2.2", &base_url, std::time::Duration::from_secs(5))
+                    .await
+                    .expect("offline short-circuit resolves");
+                assert!(
+                    release.is_none(),
+                    "PI_OFFLINE={raw:?} must short-circuit the release check"
+                );
+                assert!(
+                    head_rx.try_recv().is_err(),
+                    "PI_OFFLINE={raw:?} must not contact the release endpoint"
+                );
+            }
+
+            // PI_SKIP_VERSION_CHECK keeps its presence-based short-circuit semantics.
+            std::env::remove_var("PI_OFFLINE");
+            std::env::set_var("PI_SKIP_VERSION_CHECK", "0");
+            let (base_url, mut head_rx) = fake_release_endpoint("200 OK", manifest).await;
+            let release = latest_release("1.2.2", &base_url, std::time::Duration::from_secs(5))
+                .await
+                .expect("skip-check short-circuit resolves");
+            assert!(
+                release.is_none(),
+                "PI_SKIP_VERSION_CHECK must keep presence-based short-circuit"
+            );
+            assert!(
+                head_rx.try_recv().is_err(),
+                "PI_SKIP_VERSION_CHECK must not contact the release endpoint"
+            );
+        });
     }
 }

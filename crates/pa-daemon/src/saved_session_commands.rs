@@ -331,6 +331,7 @@ impl Supervisor {
         attached: &Arc<crate::supervisor::subscribers::ClientSubscriptions>,
         command_id: &str,
         type_name: &str,
+        enqueue_done: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> (Vec<Value>, bool) {
         let DaemonCommand::RenameSavedSession {
             active_session_id,
@@ -409,13 +410,14 @@ impl Supervisor {
                 }
                 // The live form forwards to the owning worker (TS rewrites
                 // the selector onto the resolved summary's ids).
-                self.route_client_command(
+                self.route_client_command_ordered(
                     command,
                     client_id,
                     attached,
                     command_id.to_string(),
                     type_name.to_string(),
                     None,
+                    enqueue_done,
                 )
                 .await
             })
@@ -491,7 +493,80 @@ impl Supervisor {
         scope.ok_or_else(|| format!("Unknown active session: {active_session_id}"))
     }
 
-    fn rewrite_roster_session_name(&self, session_path: &str, name: &str) {
+    pub(crate) fn apply_live_rename_summary(
+        &self,
+        active_session_id: &str,
+        response: &DaemonResponse,
+        fallback_name: &str,
+    ) {
+        let persisted_name = response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("sessionName"))
+            .and_then(Value::as_str)
+            .unwrap_or(fallback_name);
+        let counter = response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("rosterDeltaSequence"))
+            .and_then(Value::as_u64);
+        let instance = response
+            .data
+            .as_ref()
+            .and_then(|data| data.get("workerInstanceId"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let changed = {
+            let mut roster = self
+                .roster
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !roster.accept_roster_pull(active_session_id, instance, counter) {
+                return;
+            }
+            let Some(entry) = roster.by_active_session_id(active_session_id).cloned() else {
+                return;
+            };
+            let mut summary = match response.data.as_ref().filter(|data| data.is_object()) {
+                Some(fresh) if fresh.get("sessionId").and_then(Value::as_str).is_some() => {
+                    fresh.clone()
+                }
+                _ => entry.summary.clone(),
+            };
+            if summary.get("telemetryDisabled").is_none() {
+                if let Some(disabled) = entry.summary.get("telemetryDisabled") {
+                    summary["telemetryDisabled"] = disabled.clone();
+                }
+            }
+            summary["sessionName"] = json!(persisted_name);
+            let worker_id = entry.worker_id.clone();
+            let status_label = entry.status_label;
+            Some(roster.write_summary(summary, worker_id.as_deref(), status_label.as_deref()))
+        };
+        if let Some(entry) = changed {
+            self.push_roster_update(vec![entry], Vec::new());
+        }
+    }
+
+    pub(crate) fn apply_rename_saved_session_roster_update(
+        &self,
+        worker_id: &str,
+        session_path: &str,
+        trimmed_name: &str,
+        response: &mut DaemonResponse,
+    ) {
+        if !response.success {
+            return;
+        }
+        if response.data.is_some() {
+            self.apply_live_rename_summary(worker_id, response, trimmed_name);
+            response.data = None;
+        } else {
+            self.rewrite_roster_session_name(session_path, trimmed_name);
+        }
+    }
+
+    pub(crate) fn rewrite_roster_session_name(&self, session_path: &str, name: &str) {
         let canonical = canonical_session_path(Path::new(session_path))
             .to_string_lossy()
             .to_string();
@@ -512,6 +587,247 @@ impl Supervisor {
         if let Some(entry) = changed {
             self.push_roster_update(vec![entry], Vec::new());
         }
+    }
+
+    /// Live session files the supervisor currently knows about: resident
+    /// workers' files plus roster rows that still carry an active session id.
+    async fn live_session_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for resident in self.registry.list().await {
+            let descriptor = resident.descriptor.lock().await;
+            if let Some(file) = descriptor
+                .session_file
+                .as_deref()
+                .filter(|file| !file.is_empty())
+            {
+                paths.push(PathBuf::from(file));
+            } else if let Some(file) = descriptor
+                .create_command
+                .session_path
+                .as_deref()
+                .filter(|file| !file.is_empty())
+            {
+                paths.push(PathBuf::from(file));
+            }
+        }
+        {
+            let roster = self
+                .roster
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for entry in roster.entries() {
+                let active = entry
+                    .summary
+                    .get("activeSessionId")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty());
+                if !active {
+                    continue;
+                }
+                if let Some(file) = entry.summary.get("sessionFile").and_then(Value::as_str) {
+                    if !file.is_empty() {
+                        paths.push(PathBuf::from(file));
+                    }
+                }
+            }
+        }
+        paths
+    }
+
+    /// `session_storage`: selector-less top-level session disk usage scan.
+    pub(crate) async fn handle_session_storage(
+        self: &Arc<Self>,
+        command_id: &str,
+        type_name: &str,
+    ) -> Vec<Value> {
+        let Some(sessions_dir) = self.sessions_dir_path() else {
+            return vec![response_line(&response_failure(
+                Some(command_id),
+                type_name,
+                "Session directory is unavailable",
+                None,
+            ))];
+        };
+        let live_paths = self.live_session_paths().await;
+        let scanned = tokio::task::spawn_blocking(move || {
+            crate::session_storage::scan_session_storage(&sessions_dir, &live_paths)
+        })
+        .await;
+        match scanned {
+            Ok(data) => vec![response_line(&response_success(
+                Some(command_id),
+                type_name,
+                Some(data),
+            ))],
+            Err(error) => vec![response_line(&response_failure(
+                Some(command_id),
+                type_name,
+                &format!("Session storage scan failed: {error}"),
+                None,
+            ))],
+        }
+    }
+
+    /// `cleanup_saved_sessions`: delete inactive top-level sessions whose last
+    /// activity is at least `cleanup_hours` old, leaving live and current
+    /// sessions alone and reusing the saved-session delete path per candidate.
+    pub(crate) async fn handle_cleanup_saved_sessions(
+        self: &Arc<Self>,
+        command: &DaemonCommand,
+        command_id: &str,
+        type_name: &str,
+    ) -> Vec<Value> {
+        let DaemonCommand::CleanupSavedSessions {
+            cleanup_hours,
+            exclude_session_path,
+            ..
+        } = command
+        else {
+            return vec![response_line(&response_failure(
+                Some(command_id),
+                type_name,
+                "invalid command",
+                None,
+            ))];
+        };
+        let hours = match crate::review::validate_cleanup_hours(*cleanup_hours) {
+            Ok(hours) => hours,
+            Err(error) => {
+                return vec![response_line(&response_failure(
+                    Some(command_id),
+                    type_name,
+                    &error,
+                    None,
+                ))]
+            }
+        };
+        let Some(sessions_dir) = self.sessions_dir_path() else {
+            return vec![response_line(&response_failure(
+                Some(command_id),
+                type_name,
+                "Session directory is unavailable",
+                None,
+            ))];
+        };
+        let cutoff_ms =
+            crate::session_storage::now_ms().saturating_sub(hours.saturating_mul(3_600_000));
+        let live_paths = self.live_session_paths().await;
+        let exclude = exclude_session_path.clone();
+        let dir = sessions_dir.clone();
+        let scan = tokio::task::spawn_blocking(move || {
+            crate::session_storage::scan_cleanup_candidates(
+                &dir,
+                &live_paths,
+                cutoff_ms,
+                exclude.as_deref(),
+            )
+        })
+        .await;
+        let scan = match scan {
+            Ok(scan) => scan,
+            Err(error) => {
+                return vec![response_line(&response_failure(
+                    Some(command_id),
+                    type_name,
+                    &format!("Session cleanup scan failed: {error}"),
+                    None,
+                ))]
+            }
+        };
+        let mut removed = 0u64;
+        let mut skipped_running = scan.skipped_active;
+        let skipped_recent = scan.skipped_recent;
+        let mut freed_bytes = 0u64;
+        let mut removed_session_paths = Vec::new();
+        let mut failed = 0u64;
+        let mut first_error: Option<String> = None;
+        for (index, candidate) in scan.candidates.into_iter().enumerate() {
+            let mut protected = self.live_session_paths().await;
+            if let Some(exclude) = exclude_session_path
+                .as_deref()
+                .filter(|path| !path.is_empty())
+            {
+                protected.push(PathBuf::from(exclude));
+            }
+            if crate::session_storage::session_path_is_protected(
+                Path::new(&candidate.session_path),
+                &protected,
+            ) {
+                skipped_running += 1;
+                continue;
+            }
+            let synthetic_id = format!("cleanup-{command_id}-{index}");
+            let delete_command = DaemonCommand::DeleteSavedSession {
+                id: Some(synthetic_id.clone()),
+                active_session_id: None,
+                session_path: candidate.session_path.clone(),
+                rest: Map::new(),
+            };
+            let lines = self
+                .handle_delete_saved_session(
+                    &delete_command,
+                    "session-cleanup",
+                    &synthetic_id,
+                    "delete_saved_session",
+                )
+                .await
+                .0;
+            let response = lines.iter().find_map(|line| {
+                let value = line
+                    .as_str()
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok())?;
+                value.get("success").is_some().then_some(value)
+            });
+            let success = response
+                .as_ref()
+                .and_then(|value| value.get("success"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            let ok = response
+                .as_ref()
+                .and_then(|value| value.get("data"))
+                .and_then(|data| data.get("ok"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            if success && ok {
+                removed += 1;
+                freed_bytes = freed_bytes.saturating_add(candidate.total_bytes);
+                removed_session_paths.push(candidate.session_path);
+                continue;
+            }
+            let error = response
+                .as_ref()
+                .and_then(|value| value.get("error"))
+                .and_then(Value::as_str)
+                .filter(|error| !error.is_empty());
+            if error.is_some_and(|error| {
+                error.contains("currently active")
+                    || error.contains("Unknown active session")
+                    || error.contains("worker is recovering")
+            }) {
+                skipped_running += 1;
+            } else {
+                failed += 1;
+                if first_error.is_none() {
+                    first_error = Some(error.unwrap_or("Failed to delete session").to_string());
+                }
+            }
+        }
+        let data = json!({
+            "removed": removed,
+            "skippedRunning": skipped_running,
+            "skippedRecent": skipped_recent,
+            "hours": hours,
+            "freedBytes": freed_bytes,
+            "removedSessionPaths": removed_session_paths,
+            "failed": failed,
+            "error": first_error,
+        });
+        vec![response_line(&response_success(
+            Some(command_id),
+            type_name,
+            Some(data),
+        ))]
     }
 
     /// `delete_saved_session` selector-less: refuse the active session, let a live connected worker
@@ -765,6 +1081,14 @@ fn agent_peer_summary(summary: &Value) -> Value {
             .get("isStreaming")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        "activity": summary
+            .get("activity")
+            .and_then(Value::as_str)
+            .unwrap_or("idle"),
+        "isSessionActive": summary
+            .get("isSessionActive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         "unfinishedActionCount": summary
             .get("unfinishedActionCount")
             .and_then(Value::as_u64)
@@ -781,6 +1105,7 @@ fn agent_peer_summary(summary: &Value) -> Value {
         // parent registry's roster read joins them onto its subagent rows.
         "progressNote",
         "toolUseCount",
+        "hasRunningSubagents",
         "workerInstanceId",
         "rosterDeltaSequence",
     ] {
@@ -842,13 +1167,12 @@ impl Worker {
             })
         };
         if own_file {
-            // The live form answers success with no data, unlike the
-            // `rename` command's summary.
+            // Return the stamped rename summary so the supervisor can update
+            // and fence its live roster synchronously; the supervisor strips
+            // `data` before sending the client response.
             let mut payload = Map::new();
             payload.insert("name".to_string(), json!(name));
-            let mut response = self.handle_rename("rename_saved_session", &Value::Object(payload));
-            response.data = None;
-            return response;
+            return self.handle_rename("rename_saved_session", &Value::Object(payload));
         }
         let path = Path::new(session_path);
         if read_session_info(path).is_none() {
@@ -1012,6 +1336,7 @@ mod tombstone_usage_tests {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .unwrap();
         // The delete goes through a final-component symlink: the capture
@@ -1058,6 +1383,7 @@ mod tombstone_usage_tests {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .unwrap();
         let capture = capture_saved_session_delete(&fifo.to_string_lossy(), None);

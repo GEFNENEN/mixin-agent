@@ -11,13 +11,6 @@ pub enum MermaidRenderingMode {
     Streaming,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum UpdateChannel {
-    Stable,
-    Nightly,
-}
-
 /// Thinking levels in wire form ("off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -288,14 +281,30 @@ pub struct FactorySettings {
     pub enabled: Option<bool>,
 }
 
-/// `agentInbox` (the machine-notification inbox): enabled by default;
-/// `enabled: false` is the kill switch that restores direct notice-row
-/// steering. `reminderIntervalMs` (default 10 minutes, `0` disables)
-/// repeats the waiting count while the inbox stays unread.
-/// `idleDebounceMs` (default 5 s) is the window an idle agent's wake
-/// waits to cover every notice that arrives in it. `successHoldMs`
-/// (default 30 s) is how long a wake caused only by successful bash
-/// completions is held before it delivers.
+/// Wake-row routing mode for `agentInbox`:
+/// - `auto` (default): buffer notices in the held, coalescing inbox store,
+///   showing 1–2 items inline in the wake row (and marking them read) when
+///   concurrency and arrival rate are low, and keeping wake rows summary-only
+///   (`rlm.inbox.read()`) under large swarms (`>= swarmAgentThreshold`) or
+///   rapid bursts (`>= burstThreshold` within `burstWindowMs`).
+/// - `pull`: always keep wake rows summary-only so every notice waits for
+///   `rlm.inbox.read()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AgentInboxMode {
+    #[default]
+    Auto,
+    Pull,
+}
+
+/// `agentInbox` (the machine-notification inbox): enabled by default in
+/// frequency-based `auto` mode. `enabled: false` is the kill switch that
+/// restores direct notice-row steering. `reminderIntervalMs` (default
+/// 10 minutes, `0` disables) repeats the waiting count while the inbox stays
+/// unread. `idleDebounceMs` (default 5 s) is the window an idle agent's wake
+/// waits to cover every notice that arrives in it. `successHoldMs` (default
+/// 30 s) is how long a wake caused only by successful bash completions is held
+/// before it delivers.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentInboxSettings {
@@ -303,6 +312,10 @@ pub struct AgentInboxSettings {
     pub reminder_interval_ms: Option<u64>,
     pub idle_debounce_ms: Option<u64>,
     pub success_hold_ms: Option<u64>,
+    pub mode: Option<AgentInboxMode>,
+    pub swarm_agent_threshold: Option<usize>,
+    pub burst_threshold: Option<usize>,
+    pub burst_window_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -327,6 +340,91 @@ pub const DEFAULT_AGENT_INBOX_IDLE_DEBOUNCE_MS: u64 = 5_000;
 /// The default hold of a success-only idle wake: 30 seconds.
 pub const DEFAULT_AGENT_INBOX_SUCCESS_HOLD_MS: u64 = 30_000;
 
+/// The settings `turnHook` (the TS `before_agent_start` extension
+/// parity): a shell command the session runs before each admitted user
+/// turn with a `{prompt, cwd, session_id}` JSON payload on stdin; the
+/// `hookSpecificOutput.additionalContext` of its stdout JSON is appended
+/// to that turn's system prompt. Fail-open: absent, failing, timed-out,
+/// or empty output injects nothing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnHookSettings {
+    /// Shell command line the hook runs through the platform shell.
+    pub command: Option<String>,
+    /// Wall-clock bound per turn in milliseconds (default 30000: the
+    /// console-side hook caps a first-turn reflect at 25s).
+    pub timeout_ms: Option<u64>,
+}
+
+/// The settings `stopHook` (the TS `agent_end` extension parity): a shell
+/// command the session runs once per finished run with a
+/// `{session_id, transcript_path, cwd}` JSON payload on stdin — the
+/// write-back direction of the long-term-memory extension. The run's new
+/// messages are appended to a dcode-format adapter transcript the command
+/// reads through `transcript_path`; its stdout is ignored. Fail-open:
+/// absent, failing, or timed-out writes nothing back and fails nothing.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StopHookSettings {
+    /// Shell command line the hook runs through the platform shell.
+    pub command: Option<String>,
+    /// Wall-clock bound per run in milliseconds (default 70000: the
+    /// console-side stop hooks carry a 60s host budget of their own).
+    pub timeout_ms: Option<u64>,
+}
+
+/// The settings `updateGuard`: an operator hold that makes every
+/// self-update install surface refuse to run (a build carrying local
+/// patches an upstream update would overwrite). A present key holds
+/// updates unless `"hold": false`; `message` replaces the refusal text.
+/// `prime-agent update --check` keeps working — the hold refuses installs,
+/// never the availability report.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateGuardSettings {
+    /// Whether updates are held; unset means held (the key itself is the
+    /// switch, `false` the explicit release).
+    pub hold: Option<bool>,
+    /// The refusal message; unset (or blank) uses the built-in text.
+    pub message: Option<String>,
+}
+
+impl UpdateGuardSettings {
+    /// The refusal to show an install surface, or `None` when the hold is
+    /// released (`"hold": false`).
+    #[must_use]
+    pub fn refusal(&self) -> Option<String> {
+        if self.hold == Some(false) {
+            return None;
+        }
+        let message = self
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        Some(message.map_or_else(default_update_guard_message, ToString::to_string))
+    }
+}
+
+/// The refusal shown when `updateGuard.message` is unset or blank.
+fn default_update_guard_message() -> String {
+    "Updates are held by the updateGuard setting: this build carries local patches that an \
+     update would overwrite. Remove the updateGuard key (or set \"hold\": false) to allow \
+     updates; `prime-agent update --check` still reports new versions."
+        .to_string()
+}
+
+/// Active-agent count at or above which `agentInbox` auto mode switches
+/// from inline delivery to pull-mode coalesced inbox.
+pub const DEFAULT_AGENT_INBOX_SWARM_AGENT_THRESHOLD: usize = 16;
+
+/// Notice arrival count within `DEFAULT_AGENT_INBOX_BURST_WINDOW_MS` at or
+/// above which `agentInbox` auto mode switches to pull-mode coalesced inbox.
+pub const DEFAULT_AGENT_INBOX_BURST_THRESHOLD: usize = 4;
+
+/// Sliding window (ms) for burst detection in `agentInbox` auto mode.
+pub const DEFAULT_AGENT_INBOX_BURST_WINDOW_MS: u64 = 5_000;
+
 /// The settings document: every known field optional; unknown keys preserved.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -336,10 +434,13 @@ pub struct Settings {
     pub default_provider: Option<String>,
     pub default_model: Option<String>,
     pub subagent_default_model: Option<String>,
-    pub update_channel: Option<UpdateChannel>,
     pub recent_models: Option<Vec<String>>,
     pub auxiliary_model: Option<String>,
     pub default_thinking_level: Option<ThinkingLevelSetting>,
+    /// Default delegation effort (`subagentEffort`): the prompt layer a
+    /// session gets when neither the CLI flag nor a spawn override set one.
+    /// `None` keeps sessions without the knob entirely.
+    pub default_subagent_effort: Option<pa_types::ai::SubagentEffort>,
     pub default_service_tier: Option<String>,
     pub rlm_max_depth: Option<u64>,
     /// `number | "off" | "none"`; raw JSON because the TS getter validates at access time.
@@ -374,6 +475,10 @@ pub struct Settings {
     /// session row when it carries rich output). The model can pass a
     /// per-call `timeout` instead. Daemonless sessions never arm it.
     pub python_cell_timeout_ms: Option<u64>,
+    /// Explicit override for `await bash(cmd)` inline wait window in
+    /// milliseconds. When unset, the runtime scales dynamically from 30s
+    /// (quiet) down to 1-10s under concurrent background jobs or subagents.
+    pub bash_await_timeout_ms: Option<u64>,
     pub autonomous: Option<AutonomousSettings>,
     /// Custom shell that runs every kernel `bash()` and user-bash command as
     /// `<shell> -c <command>`: an absolute path to an existing executable,
@@ -389,6 +494,12 @@ pub struct Settings {
     /// compiled built-ins; first source wins per id, and no bundled id can be shadowed.
     /// Read from global settings only, like executable MCP server configuration.
     pub mcp_catalog_sources: Option<Vec<String>>,
+    /// Default per-call limit for MCP tools, in milliseconds. `mcp.config`
+    /// serves it to every server config that carries no `callTimeoutMs` of its
+    /// own: user-declared, catalog, and session-injected (ACP) servers, which
+    /// cannot declare one. Unset keeps the kernel's built-in 60 s.
+    /// Read from global settings only, like executable MCP server configuration.
+    pub mcp_call_timeout_ms: Option<u64>,
     pub packages: Option<Vec<serde_json::Value>>,
     pub skills: Option<Vec<String>>,
     pub prompts: Option<Vec<String>>,
@@ -421,6 +532,15 @@ pub struct Settings {
     /// Log per-request provider timing phases to the diagnostic log
     /// (unset means OFF, exactly the TS default).
     pub request_timing: Option<bool>,
+    /// The per-turn system-prompt hook (see [`TurnHookSettings`]); unset
+    /// disables it.
+    pub turn_hook: Option<TurnHookSettings>,
+    /// The agent-end write-back hook (see [`StopHookSettings`]); unset
+    /// disables it.
+    pub stop_hook: Option<StopHookSettings>,
+    /// The self-update hold (see [`UpdateGuardSettings`]); unset allows
+    /// updates.
+    pub update_guard: Option<UpdateGuardSettings>,
     /// Unknown keys survive load/save round-trips (forward compatibility).
     #[serde(flatten, skip_serializing_if = "serde_json::Map::is_empty")]
     pub extra: serde_json::Map<String, serde_json::Value>,

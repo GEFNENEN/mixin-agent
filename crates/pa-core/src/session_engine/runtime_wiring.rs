@@ -25,11 +25,12 @@ use super::host_requests::SessionBinding;
 use super::rlm_host::{register_rlm_host_handlers, RlmHostBridge, RlmSubagentHost};
 use super::runtime::SessionRuntime;
 
-/// RLM inputs the session composition supplies: a shared model registry and the daemon
+/// RLM inputs the session composition supplies: a fixed model registry and the daemon
 /// child-session host; defaults derive from `agent_dir` or the no-children behavior.
 #[derive(Default)]
 pub struct RlmWiring {
-    /// Registry `rlm.find_models` searches. Defaults to the `agent_dir` catalog.
+    /// A fixed registry for `rlm.find_models`; `None` builds a fresh
+    /// `agent_dir` registry per call.
     pub model_registry: Option<Arc<crate::models::registry::ModelRegistry>>,
     /// Child-session machinery backing `rlm.spawn`/`rlm.create_session` and
     /// the roster/collect/delete surface.
@@ -41,6 +42,12 @@ pub struct RlmWiring {
     /// The daemon-owned agent inbox whose `rlm.inbox.*` host requests
     /// register here; `None` (daemonless) keeps the requests unregistered.
     pub inbox: Option<Arc<super::inbox::SessionInbox>>,
+    /// The durable conversation-log path for sessions whose manager is
+    /// pathless (the daemon worker's in-memory manager over the worker's
+    /// durable file): the tree-scoped `rlm.board.*` host requests resolve
+    /// the shared board from this file when the manager names none.
+    pub board_log_path: Option<std::path::PathBuf>,
+    pub board_post_hook: Option<super::swarm_board::BoardPostHook>,
 }
 
 /// The embedding's cron wiring for the kernel's `rlm_heartbeat.*` host
@@ -154,16 +161,41 @@ pub fn wire_session_runtime(
         runtime.set_cron_mutation_hook(hook);
     }
     let runtime = Arc::new(runtime);
+    // The tree-scoped swarm board (`rlm.board.*`): one durable file at the
+    // root of this session's tree, shared by every descendant session —
+    // daemon workers and inline children alike. A pathless manager (the
+    // daemon worker's) reads the board root off the wiring's log path.
+    let explicit_board_path = session.ephemeral_board_path().map(std::path::PathBuf::from);
+    let board_session_file = rlm
+        .board_log_path
+        .clone()
+        .or_else(|| session.get_session_file().map(std::path::PathBuf::from));
+    // The board's author identity resolves per request off the live
+    // session state (the durable session file's name row first, the
+    // manager's in-memory rows otherwise), so `rlm.rename` mid-session is
+    // reflected on later board posts instead of the name captured at
+    // wiring time.
+    let board_session_id = session.get_session_id().to_string();
+    let board_path = super::swarm_board::resolve_board_path_with_fallback(
+        explicit_board_path,
+        board_session_file.as_deref(),
+        session.get_header().cloned(),
+        (!board_session_id.is_empty()).then_some(board_session_id.as_str()),
+    );
     let session = Arc::new(tokio::sync::Mutex::new(session));
     let mut handlers = HostRequestHandlers::default();
     runtime.register_host_handlers(session.clone(), &mut handlers);
-    let model_registry = rlm.model_registry.unwrap_or_else(|| {
-        let auth = crate::auth::AuthStorage::create(agent_dir);
-        Arc::new(crate::models::registry::ModelRegistry::create(
-            auth,
-            agent_dir.join("models.json"),
-        ))
-    });
+    super::swarm_board::register_board_host_handlers_with_hook(
+        board_path.as_deref(),
+        &board_session_id,
+        &super::swarm_board::live_board_author(
+            Arc::clone(&session),
+            board_session_file,
+            board_session_id.clone(),
+        ),
+        rlm.board_post_hook.as_ref(),
+        &mut handlers,
+    );
     let usage_store = rlm
         .usage_store
         .unwrap_or_else(|| Arc::new(super::usage_store::SessionUsageStore(session.clone())));
@@ -174,7 +206,8 @@ pub fn wire_session_runtime(
         .subagent_host
         .unwrap_or_else(|| Arc::new(super::rlm_host::NoRlmChildren::new(session.clone())));
     let rlm_bridge = Arc::new(RlmHostBridge::new(
-        model_registry,
+        agent_dir,
+        rlm.model_registry,
         subagent_host,
         rlm.progress_note_emit,
     ));
@@ -239,7 +272,8 @@ pub fn kernel_python_skills(skills: &[Skill]) -> Vec<KernelPythonSkill> {
 /// (`PRIME_AGENT_CODING_AGENT_DIR`): an embedding host whose ambient env differs must not
 /// leak its own paths into the kernel (#109). A persistent session's artifact dir is
 /// likewise propagated (`RLM_SESSION_DIR` + `RLM_HARNESS_STATE_DIR`), so kernel-side
-/// harness writes land in the session-local store. The artifact dir is keyed by the
+/// harness writes land in the session-local store. The resolved project store rides
+/// `RLM_PROJECT_HARNESS_STATE_DIR` (+ root/id) for project-scoped harness entries. The artifact dir is keyed by the
 /// durable session id (the session file's stem), exported as `RLM_SESSION_ID` for the
 /// persistent `bash()` shells' assignment. `RLM_DAEMONLESS` tells the kernel its session's
 /// children live in this process (`--print`), so a factory run cannot outlive it. `cwd` is
@@ -258,7 +292,9 @@ pub fn kernel_provisioner(
     command_prefix: Option<String>,
     websearch_env: Vec<(String, String)>,
     session_artifact_dir: Option<std::path::PathBuf>,
+    project_scope: Option<&crate::refinement::ProjectScope>,
     cell_timeout_ms: Option<u64>,
+    bash_await_timeout_ms: Option<u64>,
     cell_wake: Arc<crate::kernel::cell_wake::CellWake>,
     on_background_cell: Option<crate::kernel::shared::BackgroundCellCallback>,
     on_restore: Option<crate::kernel::provisioner::RestoreCallback>,
@@ -293,10 +329,21 @@ pub fn kernel_provisioner(
             "RLM_HARNESS_STATE_DIR",
             crate::refinement::get_local_harness_state_dir(session_artifact_dir.as_deref()),
         ),
+        (
+            "RLM_PROJECT_HARNESS_STATE_DIR",
+            project_scope.map(|project| project.harness_dir.clone()),
+        ),
+        (
+            "RLM_PROJECT_ROOT",
+            project_scope.map(|project| project.root.clone()),
+        ),
     ] {
         if let Some(value) = value {
             env.insert(key.to_string(), value.to_string_lossy().to_string());
         }
+    }
+    if let Some(project) = project_scope {
+        env.insert("RLM_PROJECT_ID".to_string(), project.id.clone());
     }
     // A refinement child proposes harness edits in its final message and
     // its parent commits them: the kernel's harness writes refuse.
@@ -304,6 +351,12 @@ pub fn kernel_provisioner(
         env.insert("RLM_HARNESS_READ_ONLY".to_string(), "1".to_string());
     }
     env.extend(websearch_env);
+    if let Some(bash_await_timeout_ms) = bash_await_timeout_ms.filter(|ms| *ms > 0) {
+        env.insert(
+            "PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS".to_string(),
+            bash_await_timeout_ms.to_string(),
+        );
+    }
     Arc::new(KernelProvisioner::new(
         cwd,
         IpythonKernelProvisionerOptions {
@@ -417,8 +470,18 @@ impl IpythonKernelProvisioner for KernelProvisioner {
         })
     }
 
-    fn take_kernel_restart_note(&self) -> bool {
+    fn take_kernel_restart_note(&self) -> Option<crate::kernel::provisioner::KernelRestartNote> {
         self.take_kernel_restart_note()
+    }
+
+    fn cell_timeout_budget_ms(&self) -> Option<u64> {
+        // A zero setting is the explicit disable: no budget to raise a
+        // per-call `timeout` to.
+        self.cell_timeout_ms().filter(|ms| *ms > 0)
+    }
+
+    fn has_background_work(&self) -> bool {
+        self.background_work_count() > 0
     }
 }
 
@@ -437,12 +500,25 @@ impl KernelExecutor for KernelManagerExecutor {
     fn execute(
         &self,
         code: &str,
-        options: KernelExecuteOptions<'_>,
+        options: KernelExecuteOptions,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<crate::tools::ipython::ExecuteResult>> + Send>>
     {
         let manager = self.manager.clone();
         let code = code.to_string();
         let signal = options.signal;
+        let on_stream: Option<crate::kernel::shared::StreamCallback> =
+            options.on_stream.map(|cb| {
+                let forwarded: crate::kernel::shared::StreamCallback = Arc::new(
+                    move |chunk: &str, stream: crate::kernel::shared::StreamName| {
+                        let name = match stream {
+                            crate::kernel::shared::StreamName::Stdout => "stdout",
+                            crate::kernel::shared::StreamName::Stderr => "stderr",
+                        };
+                        cb(chunk, name);
+                    },
+                );
+                forwarded
+            });
         let on_late_sent_agent_message = options.on_late_sent_agent_message;
         // The session decides whether cells are budgeted at all; the model's
         // per-call `timeout` only replaces the default budget.
@@ -458,6 +534,7 @@ impl KernelExecutor for KernelManagerExecutor {
                     &code,
                     crate::kernel::shared::ExecuteOptions {
                         signal: signal.map(crate::kernel::cancellation::AbortSignal::from_token),
+                        on_stream,
                         on_late_sent_agent_message,
                         cell_timeout_ms,
                         wake: cell_wake,
@@ -471,16 +548,19 @@ impl KernelExecutor for KernelManagerExecutor {
     }
 }
 
-/// Whether the cell time limit arms for this session. Daemonless sessions
-/// keep `await bash()` unbounded by design (#3523): every over-limit cell
-/// there would be a sanctioned long await with no background lane to move
-/// to, so the limit arms only in daemon-backed sessions.
-pub(crate) fn arm_cell_timeout_ms(daemonless: bool, settings_ms: u64) -> Option<u64> {
-    if daemonless {
-        None
-    } else {
-        Some(settings_ms)
-    }
+/// Whether the cell time limit arms for this session: it arms exactly when a
+/// lane can deliver an auto-backgrounded cell's completion — the embedding's
+/// own `on_background_cell` sink (the daemon worker), or the in-process
+/// notice lane the engine defaults for a daemonless embedding with a wake
+/// (the print host). #3523's unbounded over-limit cell stays only where no
+/// lane exists at all (a daemonless embedding with neither sink nor wake):
+/// detaching there would silently drop the completion. `0` is the explicit
+/// disable and still reaches the executor as an armed zero budget.
+pub(crate) fn arm_cell_timeout_ms(
+    on_background_cell: Option<&crate::kernel::shared::BackgroundCellCallback>,
+    settings_ms: u64,
+) -> Option<u64> {
+    on_background_cell.is_some().then_some(settings_ms)
 }
 
 fn convert_status(
@@ -520,6 +600,7 @@ pub(crate) fn convert_execute_result(
             .map(|attachment| KernelAttachment {
                 mime_type: attachment.mime_type,
                 data: attachment.data,
+                path: attachment.path,
             })
             .collect(),
         diffs: result.diffs.unwrap_or_default(),
@@ -537,10 +618,12 @@ pub(crate) fn convert_execute_result(
 pub fn ipython_tool_options(
     provisioner: Arc<KernelProvisioner>,
     on_late_sent_agent_message: Option<crate::tools::ipython::LateSentAgentMessageHandler>,
+    spin_detector: Option<crate::tools::busy_wait::BusyWaitSpinDetectorHandle>,
 ) -> IpythonToolOptions {
     IpythonToolOptions {
         provisioner,
         on_late_sent_agent_message,
+        spin_detector,
     }
 }
 
@@ -638,15 +721,151 @@ mod tests {
         assert_eq!(visible.len(), 3);
     }
 
+    /// A rename mid-session is reflected on later board posts: the board
+    /// author resolves per request off the live session manager, not the
+    /// name captured at wiring time.
+    #[tokio::test]
+    async fn board_author_follows_a_rename() {
+        use crate::kernel::shared::HostRequestPayload;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sessions = dir.path().join("agent").join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let mut manager = SessionManager::persisted(dir.path(), &sessions);
+        manager.new_session(&crate::session::manager::NewSessionOptions::default());
+        manager.flush_now().unwrap();
+        let session_id = manager.get_session_id().to_string();
+        let wiring = wire_session_runtime(manager, dir.path(), RlmWiring::default(), None, None);
+        let post = wiring
+            .handlers
+            .get("rlm.board.post")
+            .expect("the board handlers register")
+            .clone();
+
+        // An unnamed session's posts carry the session id as the author.
+        let first = post(HostRequestPayload {
+            data: json!({ "topic": "ops", "message": "before the rename" }),
+        })
+        .await
+        .unwrap();
+        assert_eq!(first["post"]["author"], json!(session_id));
+
+        // `rlm.rename` appends the session-info name row the resolver reads.
+        wiring
+            .session
+            .lock()
+            .await
+            .append_session_info("renamed")
+            .unwrap();
+        let second = post(HostRequestPayload {
+            data: json!({ "topic": "ops", "message": "after the rename" }),
+        })
+        .await
+        .unwrap();
+        assert_eq!(second["post"]["author"], json!("renamed"));
+
+        // The daemon-worker shape: a pathless engine manager over a
+        // durable file whose `session_info` row the worker's rename wrote
+        // directly (the manager never sees it) — the durable row answers.
+        let durable = sessions.join("worker-session.jsonl");
+        std::fs::copy(
+            wiring.session.lock().await.get_session_file().unwrap(),
+            &durable,
+        )
+        .unwrap();
+        let mut worker_manager = SessionManager::in_memory_in_session_dir(dir.path(), &sessions);
+        worker_manager.new_session(&crate::session::manager::NewSessionOptions {
+            id: Some(session_id.clone()),
+            ..Default::default()
+        });
+        let worker_wiring = wire_session_runtime(
+            worker_manager,
+            dir.path(),
+            RlmWiring {
+                board_log_path: Some(durable.clone()),
+                ..Default::default()
+            },
+            None,
+            None,
+        );
+        let worker_post = worker_wiring
+            .handlers
+            .get("rlm.board.post")
+            .unwrap()
+            .clone();
+        let third = worker_post(HostRequestPayload {
+            data: json!({ "topic": "ops", "message": "from the worker" }),
+        })
+        .await
+        .unwrap();
+        assert_eq!(third["post"]["author"], json!("renamed"));
+        // The worker's own rename writes only the durable row.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&durable)
+            .unwrap();
+        std::io::Write::write_all(
+            &mut file,
+            br#"{"type":"session_info","id":"n1","timestamp":"t","name":"worker-renamed"}"#,
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut file, b"\n").unwrap();
+        let fourth = worker_post(HostRequestPayload {
+            data: json!({ "topic": "ops", "message": "after the worker rename" }),
+        })
+        .await
+        .unwrap();
+        assert_eq!(fourth["post"]["author"], json!("worker-renamed"));
+    }
+
     #[test]
-    fn cell_timeout_arms_only_in_daemon_backed_sessions() {
-        // Daemonless sessions keep `await bash()` unbounded by design
-        // (#3523): their over-limit cells are sanctioned long awaits.
-        assert_eq!(arm_cell_timeout_ms(true, 60_000), None);
-        assert_eq!(arm_cell_timeout_ms(true, 0), None);
-        assert_eq!(arm_cell_timeout_ms(false, 60_000), Some(60_000));
+    fn cell_timeout_arms_exactly_when_a_completion_lane_exists() {
+        // T-0328: the budget keys on a deliverable completion lane, not on
+        // the daemon flag — the daemonless print host's in-process lane
+        // arms it too, while a daemonless embedding with no lane (no
+        // `on_background_cell` sink) keeps #3523's unbounded cell.
+        let sink: crate::kernel::shared::BackgroundCellCallback = Arc::new(|_| {});
+        assert_eq!(arm_cell_timeout_ms(Some(&sink), 60_000), Some(60_000));
+        assert_eq!(arm_cell_timeout_ms(None, 60_000), None);
         // A zero setting is the explicit disable: it must reach the
         // executor as an armed zero budget, not fall back to a default.
-        assert_eq!(arm_cell_timeout_ms(false, 0), Some(0));
+        assert_eq!(arm_cell_timeout_ms(Some(&sink), 0), Some(0));
+    }
+
+    #[test]
+    fn the_tool_reaches_the_session_budget_through_the_provisioner() {
+        let provisioner = |cell_timeout_ms| crate::tools::ipython::IpythonToolOptions {
+            provisioner: Arc::new(KernelProvisioner::new(
+                "/tmp",
+                IpythonKernelProvisionerOptions {
+                    cell_timeout_ms,
+                    ..Default::default()
+                },
+            )),
+            on_late_sent_agent_message: None,
+            spin_detector: None,
+        };
+        // The budget the user authorized reaches the model's own `timeout`
+        // ceiling, and the schema advertises that same number, so an armed
+        // setting cannot silently shrink to the built-in 180 s.
+        let options = provisioner(Some(700_000));
+        assert_eq!(options.provisioner.cell_timeout_budget_ms(), Some(700_000));
+        let definition = crate::tools::ipython::create_ipython_tool_definition("/tmp", options);
+        assert_eq!(
+            definition.parameters["properties"]["timeout"]["description"],
+            Value::String(
+                "Seconds this call waits before auto-backgrounding a still-running cell (default 60 \
+unless the user configured otherwise, max 700). The cell keeps running and its completion notice \
+arrives in the inbox, or as a full session row when it carries rich output."
+                    .to_string()
+            )
+        );
+        // `0` is the explicit disable: no budget to raise a ceiling to.
+        assert_eq!(
+            provisioner(Some(0)).provisioner.cell_timeout_budget_ms(),
+            None
+        );
+        assert_eq!(provisioner(None).provisioner.cell_timeout_budget_ms(), None);
     }
 }

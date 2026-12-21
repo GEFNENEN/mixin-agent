@@ -583,17 +583,31 @@ fn disk_memo_late_write_after_invalidate_is_benign() {
     assert!(!super::super::disk_memo::disk_memo_path(&venv).exists());
 }
 
-/// Env-mutating tests serialize on this lock: the process env is global.
-/// Unix only: its takers are the unix env-override tests.
+/// Env-mutating tests hold the crate's one env lock. It is a std mutex, so
+/// they are sync tests that drive their futures here instead of awaiting
+/// while holding it.
 #[cfg(unix)]
-static PRIME_AGENT_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(future)
+}
+
+#[cfg(unix)]
+fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+    crate::packages::test_support::ENV_MUTEX
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// A caller-owned `PRIME_AGENT_KERNEL_PYTHON` override resolves through
 /// the DIRECT probe and never reads or writes any memo file.
 #[cfg(unix)]
-#[tokio::test]
-async fn custom_override_never_touches_the_disk_memo() {
-    let _guard = PRIME_AGENT_ENV_LOCK.lock().await;
+#[test]
+fn custom_override_never_touches_the_disk_memo() {
+    let _guard = lock_env();
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -609,9 +623,9 @@ async fn custom_override_never_touches_the_disk_memo() {
     std::env::set_var("HOME", &home);
     std::env::set_var("PRIME_AGENT_KERNEL_PYTHON", &python);
     std::env::remove_var("PRIME_AGENT_KERNEL_VENV");
-    let resolved =
-        super::super::ensure_kernel_python(super::super::EnsureKernelPythonOptions::default())
-            .await;
+    let resolved = block_on(super::super::ensure_kernel_python(
+        super::super::EnsureKernelPythonOptions::default(),
+    ));
     match previous_venv {
         Some(value) => std::env::set_var("PRIME_AGENT_KERNEL_VENV", value),
         None => std::env::remove_var("PRIME_AGENT_KERNEL_VENV"),
@@ -635,6 +649,38 @@ async fn custom_override_never_touches_the_disk_memo() {
     assert!(
         found.is_empty(),
         "the override path created no memo file: {found:?}"
+    );
+}
+
+/// An override interpreter this user cannot execute says so instead of
+/// reporting a missing runtime.
+#[cfg(unix)]
+#[test]
+fn override_that_cannot_be_executed_reports_the_spawn_error() {
+    let _guard = lock_env();
+    let dir = tempfile::tempdir().unwrap();
+    let python = dir.path().join("python");
+    // No execute bit: execve fails with EACCES, even for root.
+    std::fs::write(&python, "#!/bin/sh\nexit 0\n").unwrap();
+    let previous_override = std::env::var("PRIME_AGENT_KERNEL_PYTHON").ok();
+    std::env::set_var("PRIME_AGENT_KERNEL_PYTHON", &python);
+    let resolved = block_on(super::super::ensure_kernel_python(
+        super::super::EnsureKernelPythonOptions::default(),
+    ));
+    match previous_override {
+        Some(value) => std::env::set_var("PRIME_AGENT_KERNEL_PYTHON", value),
+        None => std::env::remove_var("PRIME_AGENT_KERNEL_PYTHON"),
+    }
+    let message = resolved
+        .expect_err("a non-executable override fails")
+        .to_string();
+    assert_eq!(
+        message,
+        format!(
+            "PRIME_AGENT_KERNEL_PYTHON points to a Python that cannot be executed: {}: \
+             Permission denied (os error 13)",
+            python.display()
+        )
     );
 }
 
@@ -1403,12 +1449,13 @@ async fn unwritable_venv_disables_uncovered_skills_instead_of_failing() {
     let rlm = venv.join("lib/python3.11/site-packages/rlm");
     std::fs::create_dir_all(&rlm).unwrap();
     std::fs::write(rlm.join("__init__.py"), "x = 1\n").unwrap();
-    // The fake interpreter passes the runtime and dill probes; only the skill import fails.
+    // The fake interpreter passes the runtime and dill probes; only the skill probe
+    // (`-P -s -c <loader> edit <package_path>`) fails.
     let python = venv.join("bin/python");
     std::fs::create_dir_all(python.parent().unwrap()).unwrap();
     std::fs::write(
         &python,
-        "#!/bin/sh\nif [ \"$4\" = \"import edit\" ]; then exit 1; fi\nexit 0\n",
+        "#!/bin/sh\nif [ \"$5\" = \"edit\" ]; then exit 1; fi\nexit 0\n",
     )
     .unwrap();
     set_mode(&python, 0o755);
@@ -1518,6 +1565,66 @@ async fn unwritable_stale_venv_names_the_venv_and_both_env_overrides() {
     );
 }
 
+/// The verifiers harness bootstraps as root and runs sessions as an
+/// `agent_user`: the venv's interpreter must not live in the installer's
+/// private home. Needs root (to run the interpreter as another user) and uv.
+#[cfg(unix)]
+#[test]
+fn venv_built_by_another_user_runs_its_python() {
+    use std::os::unix::process::CommandExt;
+
+    if unsafe { libc::geteuid() } != 0 {
+        eprintln!("skipped: run as root (the venv python runs as another user)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    set_mode(dir.path(), 0o755);
+    let Ok(uv) = ensure_uv(Some(dir.path())) else {
+        eprintln!("skipped: uv not found");
+        return;
+    };
+    // uv's default install dir follows HOME/XDG_DATA_HOME: make it private, so
+    // only the bootstrap's own install dir lets another user run the python.
+    let home = dir.path().join("installer-home");
+    std::fs::create_dir(&home).unwrap();
+    set_mode(&home, 0o700);
+    let venv = dir.path().join("shared/kernel-venv");
+    std::fs::create_dir_all(venv.parent().unwrap()).unwrap();
+    let created = {
+        let _guard = lock_env();
+        let previous_home = std::env::var_os("HOME");
+        let previous_data_home = std::env::var_os("XDG_DATA_HOME");
+        std::env::set_var("HOME", &home);
+        std::env::remove_var("XDG_DATA_HOME");
+        let created = block_on(create_venv(
+            &UvCommand {
+                executable: &uv,
+                project: Some(dir.path()),
+            },
+            &venv,
+        ));
+        match previous_home {
+            Some(value) => std::env::set_var("HOME", value),
+            None => std::env::remove_var("HOME"),
+        }
+        if let Some(value) = previous_data_home {
+            std::env::set_var("XDG_DATA_HOME", value);
+        }
+        created
+    };
+    created.expect("the venv is created");
+
+    let status = std::process::Command::new(kernel_venv_python(&venv))
+        .args(["-c", "pass"])
+        .uid(65534)
+        .gid(65534)
+        .status();
+    assert!(
+        status.as_ref().is_ok_and(std::process::ExitStatus::success),
+        "another user runs the venv python: {status:?}"
+    );
+}
+
 /// The persisted sha256 witnesses keep their lowercase-hex format. The expected digests were
 /// computed independently with Python's hashlib.
 #[test]
@@ -1538,5 +1645,65 @@ fn sha256_witnesses_are_lowercase_hex() {
     assert_eq!(
         runtime_probe_key("py", "rt", "3.11.9", "inst"),
         "py\u{0}rt\u{0}inst\u{0}sha256:8f5d262b3bf12072437206a54a16f89e7ffac61876b9b22b78c71d2966887916"
+    );
+}
+
+/// A venv that lost its record but still runs is adopted, not rebuilt: the
+/// record is written last, so a killed bootstrap leaves exactly this state and
+/// rebuilding it would mean deleting a directory other workers run python out
+/// of (`os error 5` on Windows).
+#[test]
+fn a_record_less_venv_with_a_working_runtime_is_adopted() {
+    let _memo_state = MEMO_STATE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let venv = dir.path().join("kernel-venv");
+    std::fs::create_dir_all(&venv).unwrap();
+    assert!(read_bootstrap_version(&venv).is_none(), "no record yet");
+
+    adopt_if_runtime_works(&venv, "sha256:runtime", true).expect("a working venv is adopted");
+    let version = read_bootstrap_version(&venv).expect("the record is written");
+    assert_eq!(version.runtime.as_deref(), Some("sha256:runtime"));
+    assert!(
+        bootstrap_version_current(Some(&version), "sha256:runtime", &[]),
+        "the adopted record satisfies the ready check"
+    );
+}
+
+/// The probe decides: a venv whose runtime does not import is not adopted and
+/// must still go through the rebuild path.
+#[test]
+fn a_broken_runtime_is_not_adopted() {
+    let dir = tempfile::tempdir().unwrap();
+    let venv = dir.path().join("kernel-venv");
+    std::fs::create_dir_all(&venv).unwrap();
+    let error = adopt_if_runtime_works(&venv, "sha256:runtime", false)
+        .expect_err("a broken runtime must not be adopted");
+    assert!(error.to_string().contains("no working prime-agent-runtime"));
+    assert!(
+        read_bootstrap_version(&venv).is_none(),
+        "no record is written for a venv that cannot run"
+    );
+}
+
+/// Adoption never overwrites an existing record: a venv that already reports a
+/// different identity is a rebuild decision, not an adoption one.
+#[test]
+fn an_existing_record_is_left_alone() {
+    let _memo_state = MEMO_STATE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let venv = dir.path().join("kernel-venv");
+    std::fs::create_dir_all(&venv).unwrap();
+    write_bootstrap_version(&venv, "sha256:recorded", &[]).unwrap();
+
+    adopt_if_runtime_works(&venv, "sha256:new-runtime", true).expect("adoption is a no-op");
+    let version = read_bootstrap_version(&venv).expect("the original record survives");
+    assert_eq!(
+        version.runtime.as_deref(),
+        Some("sha256:recorded"),
+        "the existing identity is not overwritten"
     );
 }

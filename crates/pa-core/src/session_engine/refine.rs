@@ -15,8 +15,9 @@ use crate::refinement::executor::{
     RefineOptions as CoreRefineOptions, RefinementPlan,
 };
 use crate::refinement::{
-    append_global_refinement, format_refinement_notice_body, load_global_refinement_history,
-    load_harness_state, merge_harness_states, HarnessScope, HarnessState, RefinementResult,
+    append_refinement_history, format_refinement_notice_body, load_harness_state,
+    load_refinement_history, merge_harness_states_with_project,
+    merge_refinement_history_with_project, HarnessScope, HarnessState, RefinementResult,
 };
 use crate::session::manager::SessionManager;
 
@@ -219,14 +220,18 @@ pub fn session_refinement_history(entries: &[FileEntry]) -> Vec<RefinementResult
         .collect()
 }
 
-/// The refinement stores, the same directory pair the kernel reads and the
-/// harness digest renders: the global under the agent dir's harness path,
-/// the local in the session's own artifact state. Refinement paths derive
-/// their stores from the session's harness digest context.
+/// The refinement stores the kernel reads and the harness digest renders:
+/// the global under the agent dir's harness path, the project under its
+/// stable project directory when resolved, and the local in the session's
+/// own artifact state. Refinement paths derive their stores from the
+/// session's harness digest context.
 #[derive(Debug, Clone)]
 pub struct RefinementStores {
     /// Global harness state directory (`<agent dir>/harness`).
     pub global_dir: PathBuf,
+    /// Project harness state directory (`<agent dir>/harness/projects/<id>`),
+    /// when the session resolved a project.
+    pub project_dir: Option<PathBuf>,
     /// The session's own local harness state directory, when the session
     /// persists artifacts.
     pub local_dir: Option<PathBuf>,
@@ -236,18 +241,20 @@ impl From<&super::harness_digest::HarnessDigestContext> for RefinementStores {
     fn from(context: &super::harness_digest::HarnessDigestContext) -> Self {
         Self {
             global_dir: context.global_dir.clone(),
+            project_dir: context.project_dir.clone(),
             local_dir: context.local_dir.clone(),
         }
     }
 }
 
-/// Strip display-only `local:`/`global:` prefixes from edit ids.
+/// Strip display-only `local:`/`project:`/`global:` prefixes from edit ids.
 fn strip_display_prefixes(plan: RefinementPlan) -> RefinementPlan {
     let mut plan = plan;
     for edit in &mut plan.proposal.edits {
         if let Some(id) = &edit.id {
             if let Some(stripped) = id
                 .strip_prefix("local:")
+                .or_else(|| id.strip_prefix("project:"))
                 .or_else(|| id.strip_prefix("global:"))
             {
                 edit.id = Some(stripped.to_string());
@@ -402,7 +409,6 @@ pub(crate) struct ReadyRefinement {
     baseline_state: crate::refinement::HarnessState,
     target_scope: HarnessScope,
     target_dir: PathBuf,
-    global_harness_dir: PathBuf,
     settings: Option<crate::settings::SettingsManager>,
 }
 
@@ -440,6 +446,7 @@ struct RefinementBasis {
     core_options: CoreRefineOptions,
     requested_scope: HarnessScope,
     local_harness_dir: Option<PathBuf>,
+    project_harness_dir: Option<PathBuf>,
     global_harness_dir: PathBuf,
     history: Vec<RefinementResult>,
     baseline_state: crate::refinement::HarnessState,
@@ -479,34 +486,57 @@ async fn refinement_basis(
         None => None,
     };
     let core_options = CoreRefineOptions {
+        scope: options.scope,
         global: options.global,
         instructions: options.instructions.clone(),
         rollback_id: options.rollback_id.clone(),
     };
-    let requested_scope = if options.global {
-        HarnessScope::Global
-    } else {
-        HarnessScope::Local
-    };
-    // A local refinement needs the session's own harness state directory
-    // (the digest context's `local_dir`): the per-session artifact store the
-    // kernel and the digest read. Sessions without one — a pathless session —
-    // refuse rather than write a store no digest ever shows.
-    if options.rollback_id.is_none() && requested_scope == HarnessScope::Local {
-        local_store_dir(local_harness_dir.as_deref())?;
+    let requested_scope = core_options.requested_scope();
+    // A refinement needs its target store to exist (or be derivable): the
+    // digest context's project/local dirs are the stores the kernel reads.
+    // Refuse a missing store rather than write one no digest ever shows.
+    if options.rollback_id.is_none() {
+        match requested_scope {
+            HarnessScope::Local => {
+                local_store_dir(local_harness_dir.as_deref())?;
+            }
+            HarnessScope::Project => {
+                project_store_dir(stores.project_dir.as_deref())?;
+            }
+            HarnessScope::Global => {}
+        }
     }
-    // Planning state: global, or merged global+local for local refinements.
+    // Planning state: global-only for a global refinement; global + project +
+    // local context for project and local refinements (entries outside the
+    // target scope are read-only at apply time).
     let global_state = load_harness_state(&stores.global_dir, HarnessScope::Global);
+    let project_state = stores
+        .project_dir
+        .as_deref()
+        .map(|dir| load_harness_state(dir, HarnessScope::Project));
+    let local_state = local_harness_dir
+        .as_deref()
+        .map(|dir| load_harness_state(dir, HarnessScope::Local));
     let planning_state = if requested_scope == HarnessScope::Global {
         global_state
     } else {
-        let local_state = local_harness_dir
-            .as_deref()
-            .map(|dir| load_harness_state(dir, HarnessScope::Local));
-        merge_harness_states(&global_state, local_state.as_ref())
+        merge_harness_states_with_project(
+            &global_state,
+            project_state.as_ref(),
+            local_state.as_ref(),
+        )
     };
-    let global = load_global_refinement_history(&stores.global_dir);
-    let history = crate::refinement::merge_refinement_history(&global, refinement_history);
+    let global_history = load_refinement_history(&stores.global_dir, HarnessScope::Global);
+    let project_history = stores
+        .project_dir
+        .as_deref()
+        .map(|dir| load_refinement_history(dir, HarnessScope::Project))
+        .unwrap_or_default();
+    let history = merge_refinement_history_with_project(
+        &global_history,
+        &project_history,
+        refinement_history,
+    );
     // Baseline captured before the (slow) LLM pass, so concurrent kernel
     // writes are rejected instead of clobbered.
     let baseline_scope = options
@@ -517,6 +547,7 @@ async fn refinement_basis(
         .unwrap_or(requested_scope);
     let baseline_dir = match baseline_scope {
         HarnessScope::Global => stores.global_dir.clone(),
+        HarnessScope::Project => project_store_dir(stores.project_dir.as_deref())?,
         HarnessScope::Local => local_store_dir(local_harness_dir.as_deref())?,
     };
     let baseline_state = load_harness_state(&baseline_dir, baseline_scope);
@@ -525,6 +556,7 @@ async fn refinement_basis(
             core_options,
             requested_scope,
             local_harness_dir,
+            project_harness_dir: stores.project_dir.clone(),
             global_harness_dir: stores.global_dir.clone(),
             history,
             baseline_state,
@@ -544,6 +576,7 @@ fn ready_refinement(
         core_options,
         requested_scope,
         local_harness_dir,
+        project_harness_dir,
         global_harness_dir,
         history,
         baseline_state,
@@ -553,7 +586,8 @@ fn ready_refinement(
 
     let target_scope = plan.rollback_scope.unwrap_or(requested_scope);
     let target_dir = match target_scope {
-        HarnessScope::Global => global_harness_dir.clone(),
+        HarnessScope::Global => global_harness_dir,
+        HarnessScope::Project => project_store_dir(project_harness_dir.as_deref())?,
         HarnessScope::Local => local_store_dir(local_harness_dir.as_deref())?,
     };
     // A rollback must land in the store its target actually wrote, named
@@ -595,7 +629,6 @@ fn ready_refinement(
         baseline_state,
         target_scope,
         target_dir,
-        global_harness_dir,
         settings,
     })
 }
@@ -608,7 +641,15 @@ fn ready_refinement(
 fn local_store_dir(local_dir: Option<&Path>) -> anyhow::Result<PathBuf> {
     local_dir.map(Path::to_path_buf).ok_or_else(|| {
         anyhow::anyhow!(
-            "Local harness refinement requires a persisted session; use global refinement instead."
+            "Local harness refinement requires a persisted session; use global or project refinement instead."
+        )
+    })
+}
+
+fn project_store_dir(project_dir: Option<&Path>) -> anyhow::Result<PathBuf> {
+    project_dir.map(Path::to_path_buf).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Project harness refinement requires a resolved project; use local or global refinement instead."
         )
     })
 }
@@ -696,7 +737,6 @@ pub(crate) async fn commit_refinement(
         baseline_state,
         target_scope,
         target_dir,
-        global_harness_dir,
         settings,
     } = ready;
     let (_admission, _flight, mut session, lock) = pa_agent::abort::race_with_abort(
@@ -724,6 +764,7 @@ pub(crate) async fn commit_refinement(
         }
         None => false,
     };
+    let target_dir_for_load = target_dir.clone();
     let (mut result, state_path) = tokio::task::spawn_blocking(move || {
         // The apply-time recheck: a toggle-off during the (slow) planning
         // request discards the plan here — after the lock, before any load,
@@ -732,7 +773,7 @@ pub(crate) async fn commit_refinement(
             super::refinement_gate::enabled(settings.as_ref()),
             "Harness refinements were disabled during planning; the result was discarded"
         );
-        let mut state = load_harness_state(&target_dir, target_scope);
+        let mut state = load_harness_state(&target_dir_for_load, target_scope);
         let result = apply_refinement_plan(
             &mut state,
             plan,
@@ -741,16 +782,17 @@ pub(crate) async fn commit_refinement(
             factory_enabled,
         );
         lock.ensure_owned()?;
-        let state_path = crate::refinement::save_harness_state(&target_dir, &state)?;
+        let state_path = crate::refinement::save_harness_state(&target_dir_for_load, &state)?;
         Ok::<_, anyhow::Error>((result, state_path))
     })
     .await
     .map_err(|error| anyhow::anyhow!("refinement harness update task failed: {error}"))??;
     result.harness_state_path = state_path.to_string_lossy().to_string();
-    let history_write = if target_scope == HarnessScope::Global {
-        append_global_refinement(&global_harness_dir, &result).err()
-    } else {
-        None
+    let history_write = match target_scope {
+        HarnessScope::Global | HarnessScope::Project => {
+            append_refinement_history(&target_dir, &result).err()
+        }
+        HarnessScope::Local => None,
     };
     // The audit append is attempted first; a failed write is caught (the row
     // stays live-indexed) and the audit error surfaces only after the outcome
@@ -788,7 +830,7 @@ pub(crate) async fn commit_refinement(
     agent.append_messages(loop_rows).await;
     let failures: Vec<String> = [
         (
-            "global history",
+            "refinement history",
             history_write.map(|error| error.to_string()),
         ),
         ("audit", audit_write.map(|error| error.to_string())),
@@ -810,6 +852,8 @@ pub(crate) async fn commit_refinement(
 /// `/refine` request options (session layer).
 #[derive(Debug, Default, Clone)]
 pub struct RefineOptions {
+    /// Explicit target scope; `global` remains the legacy alias.
+    pub scope: Option<HarnessScope>,
     pub global: bool,
     pub instructions: Option<String>,
     pub rollback_id: Option<String>,
@@ -892,11 +936,28 @@ async fn review_compact_refinement(
             .local_dir
             .as_deref()
             .map(|dir| load_harness_state(dir, HarnessScope::Local));
+        let project_state = stores
+            .project_dir
+            .as_deref()
+            .map(|dir| load_harness_state(dir, HarnessScope::Project));
         let global_state = load_harness_state(&stores.global_dir, HarnessScope::Global);
+        let project_history = stores
+            .project_dir
+            .as_deref()
+            .map(|dir| load_refinement_history(dir, HarnessScope::Project))
+            .unwrap_or_default();
         (
             session.refine_transcript_parts(),
-            merge_harness_states(&global_state, local_state.as_ref()),
-            load_global_refinement_history(&stores.global_dir),
+            merge_harness_states_with_project(
+                &global_state,
+                project_state.as_ref(),
+                local_state.as_ref(),
+            ),
+            merge_refinement_history_with_project(
+                &load_refinement_history(&stores.global_dir, HarnessScope::Global),
+                &project_history,
+                &[],
+            ),
             session.get_session_id().to_string(),
         )
     };
@@ -1008,6 +1069,7 @@ impl AgentSession {
                 return Ok(None);
             };
             let options = RefineOptions {
+                scope: Some(HarnessScope::Local),
                 global: false,
                 instructions: Some(auto_refine_instructions(
                     AUTO_REFINE_COMPACT_REASON,
@@ -1067,7 +1129,64 @@ pub fn default_refiner_call(
                     ..Default::default()
                 });
             stream_options.reasoning = pa_types::ai::minimum_reasoning(&model);
-            Ok(pa_ai::complete_simple(&model, &context, Some(stream_options)).await?)
+            // Refinement output is machine-parsed JSON. A prompt-rewriting gateway
+            // (e.g. workbuddy2api's `append` mode) would insert its own system text
+            // after the JSON-only instruction and the model would answer in prose;
+            // ask such gateways to pass this call's system prompt through unchanged.
+            // Unknown headers are ignored by ordinary providers.
+            //
+            // MERGE, never replace: the caller's headers carry the provider's own
+            // routing identity (upstream passes the session's merged team header
+            // here), and overwriting the map dropped them.
+            stream_options
+                .base
+                .headers
+                .get_or_insert_with(std::collections::HashMap::new)
+                .entry("X-WB2A-Prompt-Mode".to_string())
+                .or_insert_with(|| "passthrough".to_string());
+            // refine's output is machine-parsed JSON, so a truncated reply is a
+            // hard failure, and a request that carries no budget at all can be
+            // cut short by a small provider default. `build_base_options` already
+            // resolves that: it falls back to `default_request_max_tokens(model)`,
+            // which passes an explicitly configured `maxTokens` through unchanged
+            // and caps a catalog value at the request cap. Pinning a floor here
+            // would *override* that resolution — `base.max_tokens` is always
+            // `None` at this point (`SimpleStreamOptions::from_base` starts from
+            // `..Default::default()`), so `get_or_insert` always fired and a model
+            // declaring 50 000 output tokens silently got 8 192, making the
+            // truncation this comment worries about more likely, not less.
+            //
+            // (The 2026-10-22 outage was NOT this: that reply was a rejected
+            // request, not a truncated one — see the bail below.)
+            let reply = pa_ai::complete_simple(&model, &context, Some(stream_options)).await?;
+            // 空产出诊断：思考型模型把预算全花在 reasoning 上时，`content` 是空的、
+            // `stopReason` 是 `length`；refine 只把文本交给解析器，那句「没返回 JSON
+            // 对象」就分不出「空文本」与「模型拒答」。只在真没有文本时打，正常路径零噪音。
+            let has_text = reply.content.iter().any(|block| match block {
+                pa_types::ai::AssistantContentBlock::Text(text) => !text.text.trim().is_empty(),
+                _ => false,
+            });
+            if !has_text {
+                // 失败必须是失败：一句「没返回 JSON 对象」把 provider 的真实错误
+                // （HTTP 状态、拒绝原因）藏了起来，2026-10-22 因此误判了一整天。
+                // 与摘要调用（`complete_summary_call`）同一口径：带 provider 的原话。
+                anyhow::bail!(
+                    "refinement reply carried no text (provider={} model={} api={} stop={:?} raw={:?} blocks={} out_tokens={} total_tokens={}): {}",
+                    reply.provider,
+                    reply.model,
+                    reply.api,
+                    reply.stop_reason,
+                    reply.stop_reason_raw,
+                    reply.content.len(),
+                    reply.usage.output,
+                    reply.usage.total_tokens,
+                    reply
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "no provider error message".to_string()),
+                );
+            }
+            Ok(reply)
         })
     })
 }
@@ -1085,15 +1204,26 @@ pub struct PreparedRefinement {
 /// The refinement child's task: the planning instructions and request,
 /// plus where the child looks things up. The child is an agent session
 /// with the normal tool surface; its final message is the proposal.
-fn refine_child_task(planning_prompt: &str, session_id: &str, local_dir: Option<&Path>) -> String {
+fn refine_child_task(
+    planning_prompt: &str,
+    session_id: &str,
+    local_dir: Option<&Path>,
+    project_dir: Option<&Path>,
+) -> String {
     let local_store = local_dir.map_or_else(String::new, |dir| {
         format!(
             " Its local harness store is `{}`: read it with `rlm.get_harness_state(state_dir=...)`.",
             dir.display()
         )
     });
+    let project_store = project_dir.map_or_else(String::new, |dir| {
+        format!(
+            " Its project harness store is `{}`: read it with `rlm.get_harness_state(state_dir=..., scope=\"project\")`.",
+            dir.display()
+        )
+    });
     format!(
-        "{}\n\n{planning_prompt}\n\n<refinement_child>\nYou are the refinement child of session {session_id}. The conversation above is the tail of its history; read the full history with `rlm.session.messages(agent=\"{session_id}\")` when you need more.{local_store} Use your tools to check the evidence before you propose edits. You cannot write harness entries or spawn subagents here: your parent applies your proposal. Your final message must be only the JSON object.\n</refinement_child>",
+        "{}\n\n{planning_prompt}\n\n<refinement_child>\nYou are the refinement child of session {session_id}. The conversation above is the tail of its history; read the full history with `rlm.session.messages(agent=\"{session_id}\")` when you need more.{local_store}{project_store} Use your tools to check the evidence before you propose edits. You cannot write harness entries or spawn subagents here: your parent applies your proposal. Your final message must be only the JSON object.\n</refinement_child>",
         crate::refinement::planner::REFINEMENT_SYSTEM_PROMPT
     )
 }
@@ -1145,6 +1275,7 @@ impl AgentSession {
             &request.user_prompt,
             &session_id,
             stores.local_dir.as_deref(),
+            stores.project_dir.as_deref(),
         );
         let prepared = PreparedRefinement {
             basis,
@@ -1345,6 +1476,7 @@ mod tests {
             },
             &RefinementStores {
                 global_dir: global_dir.clone(),
+                project_dir: None,
                 local_dir: Some(local_dir.clone()),
             },
             &test_model(),
@@ -1366,6 +1498,7 @@ mod tests {
             },
             &RefinementStores {
                 global_dir: global_dir.clone(),
+                project_dir: None,
                 local_dir: Some(local_dir.clone()),
             },
             &test_model(),
@@ -1405,6 +1538,7 @@ mod tests {
             },
             &RefinementStores {
                 global_dir: dir.path().join("harness"),
+                project_dir: None,
                 local_dir: None,
             },
             &test_model(),
@@ -1417,7 +1551,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "Local harness refinement requires a persisted session; use global refinement instead."
+            "Local harness refinement requires a persisted session; use global or project refinement instead."
         );
     }
 
@@ -1563,6 +1697,7 @@ Reviewer instructions: record it"
             },
             &RefinementStores {
                 global_dir: global_dir.clone(),
+                project_dir: None,
                 local_dir: Some(local_dir.clone()),
             },
             &test_model(),
@@ -1598,6 +1733,7 @@ Reviewer instructions: record it"
             },
             &RefinementStores {
                 global_dir: global_dir.clone(),
+                project_dir: None,
                 local_dir: Some(local_dir.clone()),
             },
             &test_model(),
@@ -1644,6 +1780,7 @@ Reviewer instructions: record it"
             },
             &RefinementStores {
                 global_dir: global_dir.clone(),
+                project_dir: None,
                 local_dir: Some(local_dir.clone()),
             },
             &test_model(),
@@ -1672,6 +1809,7 @@ Reviewer instructions: record it"
             },
             &RefinementStores {
                 global_dir: global_dir.clone(),
+                project_dir: None,
                 local_dir: Some(local_dir.clone()),
             },
             &test_model(),
@@ -1707,6 +1845,7 @@ Reviewer instructions: record it"
             },
             &RefinementStores {
                 global_dir: global_dir.clone(),
+                project_dir: None,
                 local_dir: Some(local_dir.clone()),
             },
             &test_model(),
@@ -1736,7 +1875,7 @@ Reviewer instructions: record it"
         assert_eq!(custom_messages.len(), 2);
         let session = session.lock().await;
         let merged_history = crate::refinement::merge_refinement_history(
-            &load_global_refinement_history(&global_dir),
+            &load_refinement_history(&global_dir, HarnessScope::Global),
             &session.refinement_history(),
         );
         assert_eq!(merged_history.len(), 1);
@@ -1772,6 +1911,7 @@ Reviewer instructions: record it"
             },
             &RefinementStores {
                 global_dir: global_dir.clone(),
+                project_dir: None,
                 local_dir: Some(local_dir.clone()),
             },
             &test_model(),
@@ -1881,6 +2021,7 @@ Reviewer instructions: record it"
                 },
                 &RefinementStores {
                     global_dir: global_harness_dir.clone(),
+                    project_dir: None,
                     local_dir: Some(local_harness_dir.clone()),
                 },
                 &test_model(),
@@ -1977,6 +2118,7 @@ Reviewer instructions: record it"
             },
             &RefinementStores {
                 global_dir: global_dir.clone(),
+                project_dir: None,
                 local_dir: Some(local_dir.clone()),
             },
             &test_model(),
@@ -1995,7 +2137,7 @@ Reviewer instructions: record it"
         assert!(
             global_state.entries[&crate::refinement::RefinementKind::Memory].contains_key("g1")
         );
-        let history = load_global_refinement_history(&global_dir);
+        let history = load_refinement_history(&global_dir, HarnessScope::Global);
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].id, result.id);
         let rolled = execute_refinement(
@@ -2007,6 +2149,7 @@ Reviewer instructions: record it"
             },
             &RefinementStores {
                 global_dir: global_dir.clone(),
+                project_dir: None,
                 local_dir: Some(local_dir.clone()),
             },
             &test_model(),
@@ -2025,6 +2168,85 @@ Reviewer instructions: record it"
         let global_state = load_harness_state(&global_dir, HarnessScope::Global);
         assert!(
             !global_state.entries[&crate::refinement::RefinementKind::Memory].contains_key("g1")
+        );
+    }
+
+    #[tokio::test]
+    async fn project_refinement_writes_project_store_and_history() {
+        let dir = TempDir::new().unwrap();
+        let manager = persisted_session(&dir);
+        let local_dir = local_store_for(&manager);
+        let session = tokio::sync::Mutex::new(manager);
+        let agent = Arc::new(Agent::new(AgentOptions::default()));
+        let global_dir = dir.path().join("harness");
+        let project_dir = dir.path().join("project-harness");
+        let reply = r#"{"summary":"project lesson","edits":[{"action":"create","kind":"memory","id":"p1","title":"Convention","content":"project only"}]}"#;
+        let stores = RefinementStores {
+            global_dir: global_dir.clone(),
+            project_dir: Some(project_dir.clone()),
+            local_dir: Some(local_dir.clone()),
+        };
+        let result = execute_refinement(
+            &session,
+            &agent,
+            RefinementTranscript {
+                messages: &[user_message("x")],
+                refinement_history: &[],
+            },
+            &stores,
+            &test_model(),
+            &RefineOptions {
+                scope: Some(HarnessScope::Project),
+                ..Default::default()
+            },
+            RefinementSource::SelfRefine,
+            seam(reply),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.scope, Some(HarnessScope::Project));
+        let project_state = load_harness_state(&project_dir, HarnessScope::Project);
+        assert!(
+            project_state.entries[&crate::refinement::RefinementKind::Memory].contains_key("p1")
+        );
+        assert!(!load_harness_state(&global_dir, HarnessScope::Global)
+            .entries
+            .get(&crate::refinement::RefinementKind::Memory)
+            .is_some_and(|entries| entries.contains_key("p1")));
+        assert!(!load_harness_state(&local_dir, HarnessScope::Local)
+            .entries
+            .get(&crate::refinement::RefinementKind::Memory)
+            .is_some_and(|entries| entries.contains_key("p1")));
+        let history = load_refinement_history(&project_dir, HarnessScope::Project);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, result.id);
+        assert!(load_refinement_history(&global_dir, HarnessScope::Global).is_empty());
+
+        execute_refinement(
+            &session,
+            &agent,
+            RefinementTranscript {
+                messages: &[],
+                refinement_history: &[],
+            },
+            &stores,
+            &test_model(),
+            &RefineOptions {
+                scope: Some(HarnessScope::Project),
+                rollback_id: Some(result.id.clone()),
+                ..Default::default()
+            },
+            RefinementSource::User,
+            seam("unused"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !load_harness_state(&project_dir, HarnessScope::Project).entries
+                [&crate::refinement::RefinementKind::Memory]
+                .contains_key("p1")
         );
     }
 
@@ -2084,6 +2306,7 @@ Reviewer instructions: record it"
             },
             &RefinementStores {
                 global_dir: global_dir.clone(),
+                project_dir: None,
                 local_dir: Some(local_dir.clone()),
             },
             &test_model(),
@@ -2135,6 +2358,7 @@ Reviewer instructions: record it"
             },
             &RefinementStores {
                 global_dir: global_dir.clone(),
+                project_dir: None,
                 local_dir: Some(local_dir.clone()),
             },
             &test_model(),
@@ -2191,6 +2415,7 @@ Reviewer instructions: record it"
             },
             &RefinementStores {
                 global_dir: global_dir.clone(),
+                project_dir: None,
                 local_dir: Some(local_dir.clone()),
             },
             &test_model(),
@@ -2218,6 +2443,7 @@ Reviewer instructions: record it"
             },
             &RefinementStores {
                 global_dir: global_dir.clone(),
+                project_dir: None,
                 local_dir: Some(local_dir.clone()),
             },
             &test_model(),

@@ -40,7 +40,31 @@ pub enum RefinementAction {
 #[serde(rename_all = "lowercase")]
 pub enum HarnessScope {
     Local,
+    Project,
     Global,
+}
+
+impl HarnessScope {
+    /// The wire/storage name used by the kernel and the digest.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Project => "project",
+            Self::Global => "global",
+        }
+    }
+
+    /// Parse the wire/storage name.
+    #[must_use]
+    pub fn parse_name(value: &str) -> Option<Self> {
+        match value {
+            "local" => Some(Self::Local),
+            "project" => Some(Self::Project),
+            "global" => Some(Self::Global),
+            _ => None,
+        }
+    }
 }
 
 /// One editable continual harness entry. The TS schema keeps
@@ -252,22 +276,43 @@ pub fn load_harness_state(harness_state_dir: &Path, scope: HarnessScope) -> Harn
 
 /// Merge global + local states: local ids conflict-prefixed with their scope.
 ///
-/// # Panics
-///
-/// The `get_mut(kind).unwrap()` cannot panic: the empty state pre-populates every kind map.
+/// Kept as the two-layer wrapper for callers that do not have a project store.
 #[must_use]
 pub fn merge_harness_states(
     global_state: &HarnessState,
     local_state: Option<&HarnessState>,
 ) -> HarnessState {
+    merge_harness_states_with_project(global_state, None, local_state)
+}
+
+/// Merge global + project + local states.
+///
+/// Entries are additive, not shadowed: a project entry that collides with a
+/// global id is displayed as `project:<id>`, and a local collision as
+/// `local:<id>`. The original id stays occupied through all more-specific
+/// layers, so a local entry cannot silently reuse an id that global and project
+/// already split.
+///
+/// # Panics
+///
+/// The `get_mut(kind).unwrap()` cannot panic: the empty state pre-populates every kind map.
+#[must_use]
+pub fn merge_harness_states_with_project(
+    global_state: &HarnessState,
+    project_state: Option<&HarnessState>,
+    local_state: Option<&HarnessState>,
+) -> HarnessState {
     let mut merged = empty_harness_state();
-    merged.schema = global_state
-        .schema
-        .max(local_state.map_or(1, |state| state.schema));
+    merged.schema = [Some(global_state), project_state, local_state]
+        .into_iter()
+        .flatten()
+        .map(|state| state.schema)
+        .max()
+        .unwrap_or(1);
     for kind in REFINEMENT_KINDS {
         let kind_key = kind_from_name(kind);
-        let global_entries = &global_state.entries[&kind_key];
-        for (id, entry) in global_entries {
+        let mut occupied: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for (id, entry) in &global_state.entries[&kind_key] {
             let mut scoped = entry.clone();
             scoped.scope = Some(HarnessScope::Global);
             merged
@@ -275,13 +320,20 @@ pub fn merge_harness_states(
                 .get_mut(&kind_key)
                 .unwrap()
                 .insert(id.clone(), scoped);
+            occupied.insert(id.clone());
         }
-        if let Some(local_entries) = local_state.map(|state| &state.entries[&kind_key]) {
-            for (id, entry) in local_entries {
+        for (state, scope) in [
+            (project_state, HarnessScope::Project),
+            (local_state, HarnessScope::Local),
+        ] {
+            let Some(state) = state else {
+                continue;
+            };
+            for (id, entry) in &state.entries[&kind_key] {
                 let mut scoped = entry.clone();
-                scoped.scope = Some(HarnessScope::Local);
-                let merged_id = if merged.entries[&kind_key].contains_key(id) {
-                    format!("local:{id}")
+                scoped.scope = Some(scope);
+                let merged_id = if occupied.contains(id) {
+                    format!("{}:{id}", scope.as_str())
                 } else {
                     id.clone()
                 };
@@ -289,11 +341,16 @@ pub fn merge_harness_states(
                     .entries
                     .get_mut(&kind_key)
                     .unwrap()
-                    .insert(merged_id, scoped);
+                    .insert(merged_id.clone(), scoped);
+                occupied.insert(id.clone());
+                occupied.insert(merged_id);
             }
         }
     }
     merged.refinements.clone_from(&global_state.refinements);
+    if let Some(project_state) = project_state {
+        merged.refinements.extend(project_state.refinements.clone());
+    }
     if let Some(local_state) = local_state {
         merged.refinements.extend(local_state.refinements.clone());
     }
@@ -472,6 +529,19 @@ pub fn append_global_refinement(
     harness_state_dir: &Path,
     result: &RefinementResult,
 ) -> anyhow::Result<PathBuf> {
+    append_refinement_history(harness_state_dir, result)
+}
+
+/// Append a refinement to any harness store's history log (JSONL).
+///
+/// # Errors
+///
+/// Error when the directory cannot be created, serialization fails, or the
+/// history append fails.
+pub fn append_refinement_history(
+    harness_state_dir: &Path,
+    result: &RefinementResult,
+) -> anyhow::Result<PathBuf> {
     use std::io::Write;
     std::fs::create_dir_all(harness_state_dir)?;
     let history_path = get_refinement_history_path(harness_state_dir);
@@ -488,6 +558,16 @@ pub fn append_global_refinement(
 /// Load the global refinement history; malformed lines are skipped.
 #[must_use]
 pub fn load_global_refinement_history(harness_state_dir: &Path) -> Vec<RefinementResult> {
+    load_refinement_history(harness_state_dir, HarnessScope::Global)
+}
+
+/// Load a store's refinement history, defaulting entries without a scope to
+/// the store's own scope.
+#[must_use]
+pub fn load_refinement_history(
+    harness_state_dir: &Path,
+    default_scope: HarnessScope,
+) -> Vec<RefinementResult> {
     let history_path = get_refinement_history_path(harness_state_dir);
     let Ok(content) = std::fs::read_to_string(&history_path) else {
         return Vec::new();
@@ -500,7 +580,7 @@ pub fn load_global_refinement_history(harness_state_dir: &Path) -> Vec<Refinemen
         }
         if let Ok(mut result) = serde_json::from_str::<RefinementResult>(trimmed) {
             if result.scope.is_none() {
-                result.scope = Some(HarnessScope::Global);
+                result.scope = Some(default_scope);
             }
             results.push(result);
         }
@@ -508,28 +588,41 @@ pub fn load_global_refinement_history(harness_state_dir: &Path) -> Vec<Refinemen
     results
 }
 
-/// Merge global and session history by id; session entries win, inheriting an
-/// existing scope when they carry none.
+/// Merge history layers by id, later layers win and inherit an existing scope
+/// when their entry carries none.
+#[must_use]
+pub fn merge_refinement_history_with_project(
+    global: &[RefinementResult],
+    project: &[RefinementResult],
+    session: &[RefinementResult],
+) -> Vec<RefinementResult> {
+    merge_refinement_history_layers(&[global, project, session])
+}
+
+/// The two-layer global + session history merge.
 #[must_use]
 pub fn merge_refinement_history(
     global: &[RefinementResult],
     session: &[RefinementResult],
 ) -> Vec<RefinementResult> {
+    merge_refinement_history_layers(&[global, session])
+}
+
+fn merge_refinement_history_layers(layers: &[&[RefinementResult]]) -> Vec<RefinementResult> {
     let mut by_id: std::collections::BTreeMap<String, RefinementResult> =
         std::collections::BTreeMap::default();
-    for result in global {
-        by_id.insert(result.id.clone(), result.clone());
-    }
-    for result in session {
-        let entry = match by_id.get(&result.id) {
-            Some(existing) if result.scope.is_none() && existing.scope.is_some() => {
-                let mut merged = result.clone();
-                merged.scope = existing.scope;
-                merged
-            }
-            _ => result.clone(),
-        };
-        by_id.insert(result.id.clone(), entry);
+    for layer in layers {
+        for result in *layer {
+            let entry = match by_id.get(&result.id) {
+                Some(existing) if result.scope.is_none() && existing.scope.is_some() => {
+                    let mut merged = result.clone();
+                    merged.scope = existing.scope;
+                    merged
+                }
+                _ => result.clone(),
+            };
+            by_id.insert(result.id.clone(), entry);
+        }
     }
     by_id.into_values().collect()
 }
@@ -595,18 +688,15 @@ fn kind_name(kind: RefinementKind) -> &'static str {
 }
 
 fn scope_prefix(scope: HarnessScope, id: &str) -> String {
-    format!(
-        "{}:{id}",
-        match scope {
-            HarnessScope::Local => "local",
-            HarnessScope::Global => "global",
-        }
-    )
+    format!("{}:{id}", scope.as_str())
 }
 
 pub mod executor;
 pub mod planner;
+pub mod project;
 pub mod ranking;
+
+pub use project::{project_harness_dir, resolve_project_scope, ProjectScope};
 
 // Export the compact-text helper for the digest formatter.
 pub(crate) use compact_text as compact_harness_text;
@@ -831,6 +921,76 @@ mod tests {
         assert_eq!(memories["m1"].scope, Some(HarnessScope::Global));
         assert_eq!(memories["local:m1"].scope, Some(HarnessScope::Local));
         assert_eq!(memories["m2"].content, "local only");
+    }
+
+    #[test]
+    fn merge_three_layers_keeps_display_ids_distinct() {
+        let mut global = empty_harness_state();
+        global
+            .entries
+            .get_mut(&RefinementKind::Memory)
+            .unwrap()
+            .insert(
+                "shared".to_string(),
+                entry(
+                    "shared",
+                    RefinementKind::Memory,
+                    HarnessScope::Global,
+                    "global",
+                ),
+            );
+        let mut project = empty_harness_state();
+        let project_entries = project.entries.get_mut(&RefinementKind::Memory).unwrap();
+        project_entries.insert(
+            "shared".to_string(),
+            entry(
+                "shared",
+                RefinementKind::Memory,
+                HarnessScope::Project,
+                "project",
+            ),
+        );
+        project_entries.insert(
+            "only_project".to_string(),
+            entry(
+                "only_project",
+                RefinementKind::Memory,
+                HarnessScope::Project,
+                "project only",
+            ),
+        );
+        let mut local = empty_harness_state();
+        let local_entries = local.entries.get_mut(&RefinementKind::Memory).unwrap();
+        local_entries.insert(
+            "shared".to_string(),
+            entry(
+                "shared",
+                RefinementKind::Memory,
+                HarnessScope::Local,
+                "local",
+            ),
+        );
+        local_entries.insert(
+            "project:shared".to_string(),
+            entry(
+                "project:shared",
+                RefinementKind::Memory,
+                HarnessScope::Local,
+                "local id that looks displayed",
+            ),
+        );
+
+        let merged = merge_harness_states_with_project(&global, Some(&project), Some(&local));
+        let memories = &merged.entries[&RefinementKind::Memory];
+        assert_eq!(memories.len(), 5);
+        assert_eq!(memories["shared"].content, "global");
+        assert_eq!(memories["project:shared"].content, "project");
+        assert_eq!(memories["only_project"].content, "project only");
+        assert_eq!(memories["local:shared"].content, "local");
+        assert_eq!(
+            memories["local:project:shared"].content,
+            "local id that looks displayed"
+        );
     }
 
     #[test]

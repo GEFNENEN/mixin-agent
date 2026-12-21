@@ -17,6 +17,7 @@ pub mod decision_api;
 pub mod engine;
 pub mod error_classify;
 pub mod factory_host;
+pub mod fork_notice;
 pub mod goal_boundary;
 pub mod goal_continuation;
 pub mod goal_driver;
@@ -27,6 +28,7 @@ mod image_gate;
 pub mod image_model_routing;
 pub mod inbox;
 pub mod ipython_state;
+pub mod kernel_restart_audit;
 pub mod late_sent_messages;
 pub mod messages;
 pub mod model_resolution_notice;
@@ -50,9 +52,12 @@ pub mod skill_problems_notice;
 pub mod skills_unavailable_notice;
 pub mod slash_commands;
 pub mod state_restore_notice;
+pub mod stop_hook;
+pub mod swarm_board;
 pub mod telemetry;
 pub mod tool_bridge;
 pub mod turn_boundary;
+pub mod turn_hook;
 pub mod usage_store;
 
 mod admission;
@@ -122,6 +127,11 @@ pub enum TrailingAssistantFilter {
     Any,
     /// The TS will-retry branch's post-rebuild drop.
     ErrorOnly,
+    /// The empty-reply recovery's post-rebuild drop: the failed reply
+    /// settled with a clean `Stop`, so the post-compaction `ipython_state`
+    /// notice trails it — the drop scans past trailing custom rows to the
+    /// reply underneath and removes it while keeping the notice.
+    AnyBehindCustom,
 }
 
 fn standard_message(message: &pa_agent::types::AgentMessage) -> Option<&pa_agent::types::Message> {
@@ -206,6 +216,10 @@ pub struct AgentSession {
     /// their `model_usage` rows: the session file unless the host binds
     /// its durable store (the daemon worker's).
     usage_store: std::sync::Arc<dyn usage_store::UsageStore>,
+    /// The configured per-turn system-prompt hook (`turnHook` settings);
+    /// `None` keeps the feature off (verification harnesses building the
+    /// session directly never wire one).
+    turn_hook: Option<turn_hook::TurnHook>,
 }
 
 impl AgentSession {
@@ -275,6 +289,7 @@ impl AgentSession {
             semantic_edges: std::sync::Mutex::new(None),
             side_question_stream_fn: std::sync::Mutex::new(None),
             agent_dir: None,
+            turn_hook: None,
             compaction_flight: Arc::new(tokio::sync::Mutex::new(())),
             refinements_in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             refinement_cancel: std::sync::Mutex::default(),
@@ -299,6 +314,25 @@ impl AgentSession {
     /// daemon's ACP transport records goal usage into it).
     pub fn shared_persistence(&self) -> Arc<tokio::sync::Mutex<SessionManager>> {
         self.session.clone()
+    }
+
+    /// Record one provider-retry episode's durable disclosure row (the ONE
+    /// outcome line per episode, never model context — the daemon worker
+    /// persists the same row). A failed disk write only logs: the retry
+    /// episode's settle must not fail on the row.
+    pub async fn record_provider_retry_outcome(&self, success: bool, attempts: u32, error: &str) {
+        let row = messages::create_provider_retry_outcome_message(success, attempts, error);
+        let persistence = self.shared_persistence();
+        let mut manager = persistence.lock().await;
+        let (_, write_error) = manager.append_custom_message_retained(
+            &row.custom_type,
+            row.content.clone(),
+            row.display,
+            row.details.clone(),
+        );
+        if let Some(error) = write_error {
+            eprintln!("pa-core: provider retry outcome row not persisted: {error}");
+        }
     }
 
     /// Session id (persistence identity).

@@ -1,0 +1,1 @@
+- Fixed Windows sessions falling back to a full parse when attaching; they now load only the tail, without the Unix-only snapshot cache.

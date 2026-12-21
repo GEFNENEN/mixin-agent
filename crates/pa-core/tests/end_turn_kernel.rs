@@ -173,6 +173,7 @@ async fn an_end_turn_cell_ends_the_turn_without_another_assistant_response() {
         cell_wake: None,
         on_background_cell: None,
         on_late_sent_agent_message: None,
+        board_post_hook: None,
         semantic_edges: None,
         cron_store: None,
         queued_steering_probe: None,
@@ -184,9 +185,11 @@ async fn an_end_turn_cell_ends_the_turn_without_another_assistant_response() {
         agent_dir,
         model: Some(model),
         thinking_level: None,
+        subagent_effort: None,
         stream_fn: Some(provider.stream_fn()),
         tools: Vec::new(),
         custom_system_prompt: None,
+        prepend_system_prompt: Vec::new(),
         prompt_guidelines: Vec::new(),
         session_manager: Some(session),
         extra_host_handlers: None,
@@ -288,11 +291,11 @@ async fn an_end_turn_cell_ends_the_turn_without_another_assistant_response() {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default();
     assert!(
-        notice_text.contains("[bash-done pid:"),
+        notice_text.contains("kind=\"bash_completed\" pid=\""),
         "the notice carries the completion header: {notice_text}"
     );
     assert!(
-        notice_text.contains("exit:0"),
+        notice_text.contains("exit_code=\"0\""),
         "the background job completed cleanly after the turn returned: {notice_text}"
     );
     assert!(

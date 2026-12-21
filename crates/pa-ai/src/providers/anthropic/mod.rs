@@ -504,9 +504,10 @@ pub fn stream_simple_anthropic(
     }
 
     let budgets = options.and_then(|options| options.thinking_budgets.as_ref());
+    let ceiling = crate::stream::thinking_max_tokens_ceiling(model, context);
     let adjusted = match adjust_max_tokens_for_thinking(
         base.max_tokens.unwrap_or(0),
-        model.max_tokens,
+        ceiling,
         reasoning.expect("checked above"),
         budgets,
     ) {
@@ -540,6 +541,11 @@ pub fn stream_simple_anthropic(
     anthropic_options.base.max_tokens = Some(adjusted.0);
     anthropic_options.thinking_enabled = Some(true);
     anthropic_options.thinking_budget_tokens = Some(adjusted.1);
+    // Carry the requested tier as an effort too, so a budget-based route sends
+    // the caller's actual selection (`output_config.effort`) beside the token
+    // budget. The budget alone cannot express `high` vs `max` once the model's
+    // output ceiling binds both to the same number.
+    anthropic_options.effort = Some(map_thinking_level_to_effort(model, reasoning));
     stream_anthropic(model, context, Some(&anthropic_options))
 }
 
@@ -651,5 +657,69 @@ mod subscription_identity_tests {
         assert_eq!(header("x-app"), Some("cli"));
         let beta = header("anthropic-beta").expect("the OAuth request sends the claude-code beta");
         assert!(beta.contains("claude-code-20250219"));
+    }
+
+    #[tokio::test]
+    async fn thinking_budget_folding_clamps_to_available_context_window() {
+        use crate::types::{
+            Context, Message, ModelThinkingLevel, SimpleStreamOptions, StreamOptions, UserMessage,
+            UserMessageContent,
+        };
+        use serde_json::{Map, Value};
+
+        let mut model = test_model();
+        model.id = "claude-sonnet-4-5".into();
+        model.reasoning = true;
+        model.context_window = 20_000;
+        model.max_tokens = 65_536;
+        model.base_url = "http://127.0.0.1:9".into();
+
+        // ~10_000 estimated input tokens -> 10_000 room left in a 20_000 context window.
+        let context = Context {
+            system_prompt: None,
+            messages: vec![Message::User(UserMessage {
+                content: UserMessageContent::Text("x".repeat(40_000)),
+                timestamp: 0,
+                rest: Map::default(),
+            })],
+            tools: None,
+        };
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None::<Value>));
+        let signal = tokio_util::sync::CancellationToken::new();
+        let options = SimpleStreamOptions {
+            base: StreamOptions {
+                api_key: Some("sk-ant-test".into()),
+                signal: Some(signal.clone()),
+                on_payload: Some(std::sync::Arc::new({
+                    let captured = std::sync::Arc::clone(&captured);
+                    move |payload: Value, _model: &Model| {
+                        *captured.lock().unwrap() = Some(payload);
+                        signal.cancel();
+                        None
+                    }
+                })),
+                ..Default::default()
+            },
+            reasoning: Some(ModelThinkingLevel::High),
+            thinking_budgets: None,
+        };
+
+        crate::stream::stream_simple(&model, &context, Some(options))
+            .expect("anthropic-messages provider is registered")
+            .collect()
+            .await;
+
+        let payload = captured.lock().unwrap().take().expect("payload captured");
+        assert_eq!(
+            payload["max_tokens"].as_u64(),
+            Some(10_000),
+            "combined max_tokens must not overflow available context window: {payload}"
+        );
+        assert_eq!(
+            payload["thinking"]["budget_tokens"].as_u64(),
+            Some(10_000 - 1_024),
+            "thinking budget shrinks to keep valid response room: {payload}"
+        );
     }
 }

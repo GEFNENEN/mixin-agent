@@ -66,6 +66,7 @@ mod info;
 mod info_sidecar;
 
 pub(crate) use info::read_session_info_from;
+pub(crate) use info::read_session_info_persisting;
 pub use info::{find_most_recent_session_for_cwd, read_session_info, SessionInfo};
 #[cfg(test)]
 use info::{

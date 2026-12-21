@@ -14,15 +14,34 @@ use crate::cron::{
 };
 
 impl AgentCronJobStore {
-    pub fn get_heartbeat(&self, active_session_id: &str) -> Option<AgentCronJob> {
-        self.read_jobs()
-            .into_iter()
+    fn latest_active_or_paused_heartbeat(
+        jobs: &[AgentCronJob],
+        active_session_id: &str,
+    ) -> Option<AgentCronJob> {
+        jobs.iter()
             .filter(|job| {
                 job.active_session_id == active_session_id
                     && job.source.as_deref() == Some("heartbeat")
                     && matches!(job.status, JobStatus::Active | JobStatus::Paused)
             })
             .max_by_key(|job| parse_iso_millis(&job.updated_at).unwrap_or(0))
+            .cloned()
+    }
+
+    /// Return the session's active or paused heartbeat, failing closed on I/O or JSON errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the cron jobs state cannot be read or parsed.
+    pub fn try_get_heartbeat(
+        &self,
+        active_session_id: &str,
+    ) -> anyhow::Result<Option<AgentCronJob>> {
+        let jobs = self.try_read_jobs()?;
+        Ok(Self::latest_active_or_paused_heartbeat(
+            &jobs,
+            active_session_id,
+        ))
     }
 
     pub fn get_latest_heartbeat(&self, active_session_id: &str) -> Option<AgentCronJob> {
@@ -40,7 +59,8 @@ impl AgentCronJobStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when the schedule is invalid or not recurring.
+    /// Returns an error when the schedule is invalid or not recurring, or when
+    /// the cron store cannot be read, locked, or written.
     pub fn create_heartbeat(
         &self,
         input: &CreateAgentCronJobInput,
@@ -56,7 +76,7 @@ impl AgentCronJobStore {
         }
         let now_iso = iso_from_millis(now);
         let existing: Vec<AgentCronJob> = self
-            .read_jobs()
+            .try_read_jobs()?
             .into_iter()
             .map(|job| {
                 if job.active_session_id == input.active_session_id
@@ -112,13 +132,15 @@ impl AgentCronJobStore {
         active_session_id: &str,
         now: u64,
     ) -> anyhow::Result<Option<AgentCronJob>> {
-        let Some(current) = self.get_heartbeat(active_session_id) else {
+        let existing_jobs = self.try_read_jobs()?;
+        let Some(current) =
+            Self::latest_active_or_paused_heartbeat(&existing_jobs, active_session_id)
+        else {
             return Ok(None);
         };
         let now_iso = iso_from_millis(now);
         let mut paused = None;
-        let jobs: Vec<AgentCronJob> = self
-            .read_jobs()
+        let jobs: Vec<AgentCronJob> = existing_jobs
             .into_iter()
             .map(|job| {
                 if job.id != current.id {
@@ -143,13 +165,17 @@ impl AgentCronJobStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when the stored schedule is invalid or not recurring.
+    /// Returns an error when the stored schedule is invalid or not recurring,
+    /// or when the cron store cannot be read, locked, or written.
     pub fn resume_heartbeat(
         &self,
         active_session_id: &str,
         now: u64,
     ) -> anyhow::Result<Option<AgentCronJob>> {
-        let Some(current) = self.get_heartbeat(active_session_id) else {
+        let existing_jobs = self.try_read_jobs()?;
+        let Some(current) =
+            Self::latest_active_or_paused_heartbeat(&existing_jobs, active_session_id)
+        else {
             return Ok(None);
         };
         let Some(next_run_at) = next_run_at_for_schedule(&current.schedule, now)? else {
@@ -157,8 +183,7 @@ impl AgentCronJobStore {
         };
         let now_iso = iso_from_millis(now);
         let mut resumed = None;
-        let jobs: Vec<AgentCronJob> = self
-            .read_jobs()
+        let jobs: Vec<AgentCronJob> = existing_jobs
             .into_iter()
             .map(|job| {
                 if job.id != current.id {
@@ -180,19 +205,21 @@ impl AgentCronJobStore {
 
     /// # Errors
     ///
-    /// Returns an error when the state lock or write fails.
+    /// Returns an error when the state cannot be read, locked, or written.
     pub fn clear_heartbeat(
         &self,
         active_session_id: &str,
         now: u64,
     ) -> anyhow::Result<Option<AgentCronJob>> {
-        let Some(current) = self.get_heartbeat(active_session_id) else {
+        let existing_jobs = self.try_read_jobs()?;
+        let Some(current) =
+            Self::latest_active_or_paused_heartbeat(&existing_jobs, active_session_id)
+        else {
             return Ok(None);
         };
         let now_iso = iso_from_millis(now);
         let mut cleared = None;
-        let jobs: Vec<AgentCronJob> = self
-            .read_jobs()
+        let jobs: Vec<AgentCronJob> = existing_jobs
             .into_iter()
             .map(|job| {
                 if job.id != current.id {
@@ -217,7 +244,8 @@ impl AgentCronJobStore {
     ///
     /// # Errors
     ///
-    /// Returns an error when resuming a job whose stored schedule is invalid.
+    /// Returns an error when resuming a job whose stored schedule is invalid,
+    /// or when the cron store cannot be read, locked, or written.
     pub fn manage_heartbeat(
         &self,
         active_session_id: &str,
@@ -228,7 +256,7 @@ impl AgentCronJobStore {
         let now_iso = iso_from_millis(now);
         let mut updated = None;
         let jobs: Vec<AgentCronJob> = self
-            .read_jobs()
+            .try_read_jobs()?
             .into_iter()
             .map(|job| {
                 if job.id != id
@@ -310,7 +338,7 @@ mod tests {
         assert!(store.pause_heartbeat("live-1", now + 1).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), before);
         drop(held);
-        assert_eq!(store.get_heartbeat("live-1"), Some(heartbeat));
+        assert_eq!(store.try_get_heartbeat("live-1").unwrap(), Some(heartbeat));
     }
 
     #[test]
@@ -321,7 +349,10 @@ mod tests {
         let heartbeat = store
             .create_heartbeat(&input("continue the mission", "every 5m", now))
             .unwrap();
-        assert_eq!(store.get_heartbeat("live-1").unwrap().id, heartbeat.id);
+        assert_eq!(
+            store.try_get_heartbeat("live-1").unwrap().unwrap().id,
+            heartbeat.id
+        );
         let paused = store.pause_heartbeat("live-1", now + 1).unwrap().unwrap();
         assert_eq!(paused.status, JobStatus::Paused);
         assert_eq!(paused.next_run_at, None);
@@ -331,7 +362,10 @@ mod tests {
         let second = store
             .create_heartbeat(&input("new instruction", "every 2m", now + 3))
             .unwrap();
-        assert_eq!(store.get_heartbeat("live-1").unwrap().id, second.id);
+        assert_eq!(
+            store.try_get_heartbeat("live-1").unwrap().unwrap().id,
+            second.id
+        );
         assert_eq!(store.list().len(), 2);
         let jobs = store.list();
         let cancelled_first = jobs.iter().find(|job| job.id != second.id).unwrap();
@@ -341,5 +375,27 @@ mod tests {
         assert!(store
             .create_heartbeat(&input("nope", "in 10m", now))
             .is_err());
+    }
+
+    #[test]
+    fn corrupt_store_fails_closed_on_heartbeat_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.json");
+        let store = AgentCronJobStore::new(path.clone());
+        let now = 1_700_000_000_000;
+        let corrupt = b"{corrupt heartbeat state";
+        std::fs::write(&path, corrupt).unwrap();
+
+        assert!(store.try_get_heartbeat("live-1").is_err());
+        assert!(store
+            .create_heartbeat(&input("continue", "every 5m", now))
+            .is_err());
+        assert!(store.pause_heartbeat("live-1", now).is_err());
+        assert!(store.resume_heartbeat("live-1", now).is_err());
+        assert!(store.clear_heartbeat("live-1", now).is_err());
+        assert!(store
+            .manage_heartbeat("live-1", "hb-1", HeartbeatManagementAction::Pause, now)
+            .is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt);
     }
 }

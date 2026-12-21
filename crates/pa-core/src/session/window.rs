@@ -231,13 +231,10 @@ impl WindowedSessionStore {
     ///
     /// The two internal `expect`s cannot fire (rows parse first; the header is proven).
     pub fn open(path: &Path) -> io::Result<Option<Self>> {
-        // The generation certificate anchors on unix inode identity; a
-        // same-length replace is indistinguishable under weak non-unix metadata.
-        if !cfg!(unix) {
-            return Ok(None);
-        }
+        // The generation certificate anchors on Unix inode metadata. A
+        // platform without one still gets the tail walk, but never a cache.
         let mut file = std::fs::File::open(path)?;
-        let generation = Generation::of(&file.metadata()?);
+        let generation = Generation::of_file(&file)?;
         let size = file.metadata()?.len();
         let mut reads = WindowReadStats::default();
         if let Some(snapshot) = window_cache::load(path, &file, &mut reads) {
@@ -597,11 +594,16 @@ impl WindowedSessionStore {
             non_bootstrap,
             retained_whole_file: !window_done,
         };
-        if !generation.valid(&reader.file, path)? {
-            return Ok(None);
+        // Only a strong generation may certify a snapshot. When the platform
+        // cannot supply one, the tail walk is still a valid window: it just
+        // skips the disposable sidecar entirely.
+        if generation.certifies() {
+            if !generation.valid(&reader.file, path)? {
+                return Ok(None);
+            }
+            // A disposable sidecar failure must never prevent opening the source.
+            let _ = window_cache::save(path, &snapshot);
         }
-        // A disposable sidecar failure must never prevent opening the source.
-        let _ = window_cache::save(path, &snapshot);
         apply_attributions(&mut retained, &metadata_entries);
         super::apply_child_usage_attributions(&mut retained);
         Ok(Some(Self {

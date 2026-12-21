@@ -2,7 +2,8 @@
 
 The state model is intentionally small: it records prompt notes, memory,
 skills, subagent specs, and refinement events in the session-local harness
-store by default; pass ``global_=True`` for the cross-session global store.
+store by default; pass ``scope="project"`` for this repository's cross-session
+store, or ``scope="global"`` (or the legacy ``global_=True``) for every project.
 Execution still belongs to Prime Agent's TypeScript host and the existing
 ``rlm.spawn`` recursion bridge.
 """
@@ -32,7 +33,7 @@ if sys.platform == "darwin":
     import fcntl
 
 HarnessKind = Literal["prompt", "memory", "skill", "subagent", "factory"]
-HarnessScope = Literal["local", "global"]
+HarnessScope = Literal["local", "project", "global"]
 
 _DEFAULT_FILE_NAME = "harness_state.json"
 _DEFAULT_HARNESS_DIR_NAME = "harness"
@@ -154,8 +155,20 @@ def _require_harness_writable() -> None:
         )
 
 
-def _resolve_global_flag(global_: bool = False, extra: dict[str, Any] | None = None) -> bool:
+def _resolve_scope(
+    scope: HarnessScope | None = None,
+    global_: bool = False,
+    extra: dict[str, Any] | None = None,
+    *,
+    default: HarnessScope = "local",
+    prefix: HarnessScope | None = None,
+) -> HarnessScope:
     extra = dict(extra or {})
+    if "scope" in extra:
+        value = extra.pop("scope")
+        if scope is not None and value != scope:
+            raise TypeError(f"scope {scope!r} conflicts with keyword scope {value!r}")
+        scope = value
     if "global" in extra:
         value = extra.pop("global")
         if not isinstance(value, bool):
@@ -164,18 +177,48 @@ def _resolve_global_flag(global_: bool = False, extra: dict[str, Any] | None = N
     if extra:
         unexpected = next(iter(extra))
         raise TypeError(f"unexpected keyword argument {unexpected!r}")
-    return bool(global_)
+    if scope is None and not global_ and prefix is not None:
+        # overview() ids are display selectors; an explicit scope or global_
+        # flag overrides them, matching the pre-project behavior.
+        scope = prefix
+    if scope is None:
+        scope = "global" if global_ else default
+    if scope not in ("local", "project", "global"):
+        raise TypeError(f"scope must be 'local', 'project', or 'global', got {scope!r}")
+    if global_ and scope != "global":
+        raise TypeError("scope and global_ disagree")
+    return scope
 
 
-def _strip_scope_prefix(id: str | None, global_: bool) -> tuple[str | None, bool]:
-    # overview() displays entries as [local:id]/[global:id]; accept those ids
-    # verbatim. A global: prefix routes to the global store unless the caller
-    # already forced a scope via global_.
+def _requested_scope(
+    scope: HarnessScope | None,
+    global_: bool,
+    extra: dict[str, Any] | None,
+    *,
+    default: HarnessScope = "local",
+    prefix: HarnessScope | None = None,
+) -> tuple[HarnessScope, bool]:
+    extra = extra or {}
+    explicit = (
+        scope is not None
+        or global_
+        or extra.get("scope") is not None
+        or extra.get("global") is True
+        or prefix is not None
+    )
+    return _resolve_scope(scope, global_, extra, default=default, prefix=prefix), explicit
+
+
+def _strip_scope_prefix(
+    id: str | None, scope: HarnessScope | None
+) -> tuple[str | None, HarnessScope | None]:
+    # overview() displays entries as [scope:id]; accept those ids verbatim.
+    # An explicit scope wins when the prefix and the argument disagree.
     if isinstance(id, str):
-        scope, sep, rest = id.partition(":")
-        if sep and rest and scope in ("local", "global"):
-            return rest, global_ or scope == "global"
-    return id, global_
+        prefix, sep, rest = id.partition(":")
+        if sep and rest and prefix in ("local", "project", "global"):
+            return rest, scope if scope is not None else prefix  # type: ignore[return-value]
+    return id, None
 
 
 def _env_dir(name: str) -> str | None:
@@ -185,16 +228,31 @@ def _env_dir(name: str) -> str | None:
     return value or None
 
 
-def _state_file(state_dir: str | Path | None = None, *, global_: bool = False) -> Path:
+def _state_file(
+    state_dir: str | Path | None = None,
+    *,
+    scope: HarnessScope = "local",
+) -> Path:
     root: str | Path | None = state_dir
     if root is None:
-        root = _env_dir("RLM_GLOBAL_HARNESS_STATE_DIR") if global_ else _env_dir("RLM_HARNESS_STATE_DIR")
-    if root is None and not global_ and (session_dir := _env_dir("RLM_SESSION_DIR")):
+        if scope == "global":
+            root = _env_dir("RLM_GLOBAL_HARNESS_STATE_DIR")
+        elif scope == "project":
+            root = _env_dir("RLM_PROJECT_HARNESS_STATE_DIR")
+        else:
+            root = _env_dir("RLM_HARNESS_STATE_DIR")
+    if root is None and scope == "local" and (session_dir := _env_dir("RLM_SESSION_DIR")):
         root = Path(session_dir) / _DEFAULT_HARNESS_DIR_NAME
-    if root is None and not global_:
+    if root is None and scope == "local":
         raise RuntimeError(
             "Local harness state requires RLM_HARNESS_STATE_DIR or RLM_SESSION_DIR. "
-            "Use get_harness_state(global_=True) for global state."
+            "Use get_harness_state(scope=\"project\") or get_harness_state(scope=\"global\") "
+            "(or global_=True) for a cross-session store."
+        )
+    if root is None and scope == "project":
+        raise RuntimeError(
+            "Project harness state requires RLM_PROJECT_HARNESS_STATE_DIR. "
+            "Use get_harness_state(scope=\"local\") or get_harness_state(scope=\"global\") instead."
         )
     if root:
         return Path(root).expanduser().resolve() / _DEFAULT_FILE_NAME
@@ -426,7 +484,7 @@ class HarnessState:
             self.file_path = (
                 Path(file_path).expanduser().resolve()
                 if file_path
-                else _state_file(global_=(scope == "global"))
+                else _state_file(scope=scope)
             )
         self.scope: HarnessScope = scope
         # When set, local mutations raise instead of vanishing into a volatile
@@ -591,7 +649,7 @@ class HarnessState:
                             continue
                         if not isinstance(entry_data.get("path"), str):
                             entry_data["path"] = "general"
-                        if entry_data.get("scope") not in ("local", "global"):
+                        if entry_data.get("scope") not in ("local", "project", "global"):
                             entry_data["scope"] = self.scope
                         if not isinstance(entry_data.get("source"), str):
                             entry_data["source"] = "agent"
@@ -634,10 +692,22 @@ class HarnessState:
         self._loaded_signature = signature
         return self
 
-    def _global_target(self, global_: bool, extra: dict[str, Any] | None = None) -> "HarnessState | None":
-        if not _resolve_global_flag(global_, extra):
+    def _target(self, scope: HarnessScope, explicit: bool) -> "HarnessState | None":
+        # A default operation stays on this object's own store. An explicit
+        # scope (argument, prefix, or global_=True) keeps the historical
+        # routing semantics: resolve the environment's store for that scope
+        # and delegate when it is a different file. That matters for an
+        # explicitly constructed store whose path differs from the env's.
+        if scope == self.scope and (
+            not explicit or self.file_path is None or self.scope != "global"
+        ):
             return None
-        target = get_harness_state(state_dir=self._global_target_state_dir, global_=True)
+        if scope == "global":
+            target = get_harness_state(
+                state_dir=self._global_target_state_dir, scope="global"
+            )
+        else:
+            target = get_harness_state(scope=scope)
         if self.file_path is not None and target.file_path == self.file_path and target.scope == self.scope:
             return None
         return target
@@ -705,11 +775,15 @@ class HarnessState:
         arguments: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
         source: str = "agent",
+        scope: HarnessScope | None = None,
         global_: bool = False,
         **kwargs: Any,
     ) -> HarnessEntry:
-        id, global_ = _strip_scope_prefix(id, global_)
-        if target := self._global_target(global_, kwargs):
+        id, prefix = _strip_scope_prefix(id, scope)
+        scope, explicit = _requested_scope(
+            scope, global_, kwargs, default=self.scope, prefix=prefix
+        )
+        if target := self._target(scope, explicit):
             return target.upsert(
                 kind,
                 title,
@@ -815,18 +889,24 @@ class HarnessState:
         self.save()
         return entry
 
-    def get(self, kind: HarnessKind, id: str, *, global_: bool = False, **kwargs: Any) -> HarnessEntry | None:
-        id, global_ = _strip_scope_prefix(id, global_)
-        if target := self._global_target(global_, kwargs):
+    def get(self, kind: HarnessKind, id: str, *, scope: HarnessScope | None = None, global_: bool = False, **kwargs: Any) -> HarnessEntry | None:
+        id, prefix = _strip_scope_prefix(id, scope)
+        scope, explicit = _requested_scope(
+            scope, global_, kwargs, default=self.scope, prefix=prefix
+        )
+        if target := self._target(scope, explicit):
             return target.get(kind, id)
         self._sync_from_disk()
         if kind not in self.entries:
             raise ValueError(f"unknown harness kind {kind!r}; expected one of {_KINDS}")
         return self.entries[kind].get(id)
 
-    def delete(self, kind: HarnessKind, id: str, *, global_: bool = False, **kwargs: Any) -> bool:
-        id, global_ = _strip_scope_prefix(id, global_)
-        if target := self._global_target(global_, kwargs):
+    def delete(self, kind: HarnessKind, id: str, *, scope: HarnessScope | None = None, global_: bool = False, **kwargs: Any) -> bool:
+        id, prefix = _strip_scope_prefix(id, scope)
+        scope, explicit = _requested_scope(
+            scope, global_, kwargs, default=self.scope, prefix=prefix
+        )
+        if target := self._target(scope, explicit):
             return target.delete(kind, id)
         self._ensure_local_writable()
         with self._locked():
@@ -838,8 +918,9 @@ class HarnessState:
             self.save()
             return True
 
-    def list(self, kind: HarnessKind | None = None, *, global_: bool = False, **kwargs: Any) -> list[HarnessEntry]:
-        if target := self._global_target(global_, kwargs):
+    def list(self, kind: HarnessKind | None = None, *, scope: HarnessScope | None = None, global_: bool = False, **kwargs: Any) -> list[HarnessEntry]:
+        scope, explicit = _requested_scope(scope, global_, kwargs, default=self.scope)
+        if target := self._target(scope, explicit):
             return target.list(kind)
         self._sync_from_disk()
         kinds = [kind] if kind else list(_KINDS)
@@ -862,11 +943,15 @@ class HarnessState:
         arguments: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
         source: str = "agent",
+        scope: HarnessScope | None = None,
         global_: bool = False,
         **kwargs: Any,
     ) -> HarnessEntry:
-        id, global_ = _strip_scope_prefix(id, global_)
-        if target := self._global_target(global_, kwargs):
+        id, prefix = _strip_scope_prefix(id, scope)
+        scope, explicit = _requested_scope(
+            scope, global_, kwargs, default=self.scope, prefix=prefix
+        )
+        if target := self._target(scope, explicit):
             return target.create(
                 kind,
                 title,
@@ -912,11 +997,15 @@ class HarnessState:
         arguments: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
         source: str = "agent",
+        scope: HarnessScope | None = None,
         global_: bool = False,
         **kwargs: Any,
     ) -> HarnessEntry:
-        id, global_ = _strip_scope_prefix(id, global_)
-        if target := self._global_target(global_, kwargs):
+        id, prefix = _strip_scope_prefix(id, scope)
+        scope, explicit = _requested_scope(
+            scope, global_, kwargs, default=self.scope, prefix=prefix
+        )
+        if target := self._target(scope, explicit):
             return target.update(
                 kind,
                 id,
@@ -955,10 +1044,11 @@ class HarnessState:
         id: str | None = None,
         path: str = "general",
         metadata: dict[str, Any] | None = None,
+        scope: HarnessScope | None = None,
         global_: bool = False,
         **kwargs: Any,
     ) -> HarnessEntry:
-        return self.create("memory", title, content, id=id, path=path, metadata=metadata, global_=global_, **kwargs)
+        return self.create("memory", title, content, id=id, path=path, metadata=metadata, scope=scope, global_=global_, **kwargs)
 
     def update_memory(
         self,
@@ -968,13 +1058,14 @@ class HarnessState:
         *,
         path: str | None = None,
         metadata: dict[str, Any] | None = None,
+        scope: HarnessScope | None = None,
         global_: bool = False,
         **kwargs: Any,
     ) -> HarnessEntry:
-        return self.update("memory", id, title, content, path=path, metadata=metadata, global_=global_, **kwargs)
+        return self.update("memory", id, title, content, path=path, metadata=metadata, scope=scope, global_=global_, **kwargs)
 
-    def delete_memory(self, id: str, *, global_: bool = False, **kwargs: Any) -> bool:
-        return self.delete("memory", id, global_=global_, **kwargs)
+    def delete_memory(self, id: str, *, scope: HarnessScope | None = None, global_: bool = False, **kwargs: Any) -> bool:
+        return self.delete("memory", id, scope=scope, global_=global_, **kwargs)
 
     def create_prompt_note(
         self,
@@ -984,10 +1075,11 @@ class HarnessState:
         id: str | None = None,
         path: str = "policy",
         metadata: dict[str, Any] | None = None,
+        scope: HarnessScope | None = None,
         global_: bool = False,
         **kwargs: Any,
     ) -> HarnessEntry:
-        return self.create("prompt", title, content, id=id, path=path, metadata=metadata, global_=global_, **kwargs)
+        return self.create("prompt", title, content, id=id, path=path, metadata=metadata, scope=scope, global_=global_, **kwargs)
 
     def update_prompt_note(
         self,
@@ -997,13 +1089,14 @@ class HarnessState:
         *,
         path: str | None = None,
         metadata: dict[str, Any] | None = None,
+        scope: HarnessScope | None = None,
         global_: bool = False,
         **kwargs: Any,
     ) -> HarnessEntry:
-        return self.update("prompt", id, title, content, path=path, metadata=metadata, global_=global_, **kwargs)
+        return self.update("prompt", id, title, content, path=path, metadata=metadata, scope=scope, global_=global_, **kwargs)
 
-    def delete_prompt_note(self, id: str, *, global_: bool = False, **kwargs: Any) -> bool:
-        return self.delete("prompt", id, global_=global_, **kwargs)
+    def delete_prompt_note(self, id: str, *, scope: HarnessScope | None = None, global_: bool = False, **kwargs: Any) -> bool:
+        return self.delete("prompt", id, scope=scope, global_=global_, **kwargs)
 
     def create_skill(
         self,
@@ -1015,6 +1108,7 @@ class HarnessState:
         reference: dict[str, Any] | None = None,
         arguments: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
+        scope: HarnessScope | None = None,
         global_: bool = False,
         **kwargs: Any,
     ) -> HarnessEntry:
@@ -1027,6 +1121,7 @@ class HarnessState:
             reference=_validate_python_skill_reference(reference, _describe_entry(id, title)),
             arguments=arguments,
             metadata=metadata,
+            scope=scope,
             global_=global_,
             **kwargs,
         )
@@ -1041,6 +1136,7 @@ class HarnessState:
         reference: dict[str, Any] | None = None,
         arguments: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
+        scope: HarnessScope | None = None,
         global_: bool = False,
         **kwargs: Any,
     ) -> HarnessEntry:
@@ -1059,12 +1155,13 @@ class HarnessState:
             reference=validated_reference,
             arguments=arguments,
             metadata=metadata,
+            scope=scope,
             global_=global_,
             **kwargs,
         )
 
-    def delete_skill(self, id: str, *, global_: bool = False, **kwargs: Any) -> bool:
-        return self.delete("skill", id, global_=global_, **kwargs)
+    def delete_skill(self, id: str, *, scope: HarnessScope | None = None, global_: bool = False, **kwargs: Any) -> bool:
+        return self.delete("skill", id, scope=scope, global_=global_, **kwargs)
 
     def create_subagent(
         self,
@@ -1074,10 +1171,11 @@ class HarnessState:
         id: str | None = None,
         path: str = "general",
         metadata: dict[str, Any] | None = None,
+        scope: HarnessScope | None = None,
         global_: bool = False,
         **kwargs: Any,
     ) -> HarnessEntry:
-        return self.create("subagent", title, content, id=id, path=path, metadata=metadata, global_=global_, **kwargs)
+        return self.create("subagent", title, content, id=id, path=path, metadata=metadata, scope=scope, global_=global_, **kwargs)
 
     def update_subagent(
         self,
@@ -1087,13 +1185,14 @@ class HarnessState:
         *,
         path: str | None = None,
         metadata: dict[str, Any] | None = None,
+        scope: HarnessScope | None = None,
         global_: bool = False,
         **kwargs: Any,
     ) -> HarnessEntry:
-        return self.update("subagent", id, title, content, path=path, metadata=metadata, global_=global_, **kwargs)
+        return self.update("subagent", id, title, content, path=path, metadata=metadata, scope=scope, global_=global_, **kwargs)
 
-    def delete_subagent(self, id: str, *, global_: bool = False, **kwargs: Any) -> bool:
-        return self.delete("subagent", id, global_=global_, **kwargs)
+    def delete_subagent(self, id: str, *, scope: HarnessScope | None = None, global_: bool = False, **kwargs: Any) -> bool:
+        return self.delete("subagent", id, scope=scope, global_=global_, **kwargs)
 
     def create_factory(
         self,
@@ -1105,6 +1204,7 @@ class HarnessState:
         dag: dict[str, Any] | None = None,
         machine: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
+        scope: HarnessScope | None = None,
         global_: bool = False,
         **kwargs: Any,
     ) -> HarnessEntry:
@@ -1127,6 +1227,7 @@ class HarnessState:
             path=path,
             arguments={key: copy.deepcopy(spec)},
             metadata=metadata,
+            scope=scope,
             global_=global_,
             **kwargs,
         )
@@ -1141,6 +1242,7 @@ class HarnessState:
         dag: dict[str, Any] | None = None,
         machine: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
+        scope: HarnessScope | None = None,
         global_: bool = False,
         **kwargs: Any,
     ) -> HarnessEntry:
@@ -1167,12 +1269,13 @@ class HarnessState:
             path=path,
             arguments=arguments,
             metadata=metadata,
+            scope=scope,
             global_=global_,
             **kwargs,
         )
 
-    def delete_factory(self, id: str, *, global_: bool = False, **kwargs: Any) -> bool:
-        return self.delete("factory", id, global_=global_, **kwargs)
+    def delete_factory(self, id: str, *, scope: HarnessScope | None = None, global_: bool = False, **kwargs: Any) -> bool:
+        return self.delete("factory", id, scope=scope, global_=global_, **kwargs)
 
     def record_refinement(
         self,
@@ -1182,10 +1285,12 @@ class HarnessState:
         evidence: str = "",
         outcome: str = "",
         id: str | None = None,
+        scope: HarnessScope | None = None,
         global_: bool = False,
         **kwargs: Any,
     ) -> RefinementEvent:
-        if target := self._global_target(global_, kwargs):
+        scope, explicit = _requested_scope(scope, global_, kwargs, default=self.scope)
+        if target := self._target(scope, explicit):
             return target.record_refinement(trigger, changes, evidence=evidence, outcome=outcome, id=id)
         self._ensure_local_writable()
         with self._locked():
@@ -1224,8 +1329,9 @@ class HarnessState:
             plan.append(f"Immediate validation step: {next_step}")
         return plan
 
-    def overview(self, *, max_entries_per_kind: int = 20, global_: bool = False, **kwargs: Any) -> str:
-        if target := self._global_target(global_, kwargs):
+    def overview(self, *, max_entries_per_kind: int = 20, scope: HarnessScope | None = None, global_: bool = False, **kwargs: Any) -> str:
+        scope, explicit = _requested_scope(scope, global_, kwargs, default=self.scope)
+        if target := self._target(scope, explicit):
             return target.overview(max_entries_per_kind=max_entries_per_kind)
         self._sync_from_disk()
         lines = [
@@ -1285,6 +1391,7 @@ class HarnessState:
         kind: HarnessKind | None = None,
         limit: int = 10,
         *,
+        scope: HarnessScope | None = None,
         global_: bool = False,
         **kwargs: Any,
     ) -> list[HarnessEntry]:
@@ -1296,7 +1403,8 @@ class HarnessState:
         (tf-idf style, ``weight * log(1 + N / df)``), so a rare,
         distinctive term outranks terms present in most entries.
         """
-        if target := self._global_target(global_, kwargs):
+        scope, explicit = _requested_scope(scope, global_, kwargs, default=self.scope)
+        if target := self._target(scope, explicit):
             return target.search(query, kind=kind, limit=limit)
         self._sync_from_disk()
         if not isinstance(query, str):
@@ -1307,7 +1415,7 @@ class HarnessState:
         if not terms:
             return []
 
-        entries = self.list(kind, **kwargs) if kind is not None else self.list(None, **kwargs)
+        entries = self.list(kind) if kind is not None else self.list(None)
 
         # Document frequency per term over the ranked corpus: a term in
         # every entry weighs log(2), a term in one entry of N weighs
@@ -1346,8 +1454,9 @@ class HarnessState:
         ranked = [e for e in ranked if score(e) > 0]
         return ranked[:limit]
 
-    def snapshot(self, *, global_: bool = False, **kwargs: Any) -> dict[str, Any]:
-        if target := self._global_target(global_, kwargs):
+    def snapshot(self, *, scope: HarnessScope | None = None, global_: bool = False, **kwargs: Any) -> dict[str, Any]:
+        scope, explicit = _requested_scope(scope, global_, kwargs, default=self.scope)
+        if target := self._target(scope, explicit):
             return target.snapshot()
         self._sync_from_disk()
         return {
@@ -1362,13 +1471,16 @@ class HarnessState:
 
 
 def get_harness_state(
-    state_dir: str | Path | None = None, *, global_: bool = False, **kwargs: Any
+    state_dir: str | Path | None = None,
+    *,
+    scope: HarnessScope | None = None,
+    global_: bool = False,
+    **kwargs: Any,
 ) -> HarnessState:
-    """Return the cached local harness state, or global when requested."""
+    """Return the cached local, project, or global harness state."""
     _require_refinements_enabled()
-    global_ = _resolve_global_flag(global_, kwargs)
-    file_path = _state_file(state_dir, global_=global_)
-    scope: HarnessScope = "global" if global_ else "local"
+    scope = _resolve_scope(scope, global_, kwargs)
+    file_path = _state_file(state_dir, scope=scope)
     cache_key = (file_path, scope)
     state = _state_cache.get(cache_key)
     if state is None:
@@ -1376,11 +1488,11 @@ def get_harness_state(
         # Recorded at construction only: an instance created from env defaults must
         # keep targeting RLM_GLOBAL_HARNESS_STATE_DIR even when a later explicit
         # state_dir call aliases the same local file. An explicit dir that merely
-        # aliases the env resolution must not sandbox later global_=True writes
-        # either, so pin only when the explicit dir actually diverges.
-        if state_dir is not None:
+        # aliases the env resolution must not sandbox later global writes either,
+        # so pin only when the explicit dir actually diverges.
+        if state_dir is not None and scope != "project":
             try:
-                env_file: Path | None = _state_file(global_=global_)
+                env_file: Path | None = _state_file(scope=scope)
             except RuntimeError:
                 env_file = None
             if file_path != env_file:

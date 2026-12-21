@@ -290,9 +290,8 @@ impl AgentView {
     /// (agent message, shell completion, compaction summary,
     /// refinement outcome, skill invocation, injected prompt) toggles
     /// that row's own expansion; a python card's edit summary and diff
-    /// rows toggle only its diff rows; an inbox-notice row toggles its
-    /// whole run's. Other rows (user, assistant, status, slash, panels) are not
-    /// clickable.
+    /// rows toggle only its diff rows. Other rows (user, assistant,
+    /// status, slash, panels) are not clickable.
     fn transcript_click_target(&self, window_row: usize) -> Option<ClickAction> {
         let section = self
             .click
@@ -300,29 +299,24 @@ impl AgentView {
             .iter()
             .find(|section| window_row >= section.from && window_row < section.to)?;
         let entry = self.chat.get(section.entry)?;
-        if matches!(entry, ChatEntry::InboxNotice(_)) {
-            return Some(ClickAction::ToggleCardExpansion(
-                self.inbox_run_head(section.entry),
-            ));
-        }
         if let ChatEntry::Tool(card) = entry {
             let row = section.first + window_row - section.from;
             if self.edit_diff_rows(section.entry, card).contains(&row) {
                 return Some(ClickAction::ToggleEditDiffs(section.entry));
             }
         }
-        (matches!(
-            entry,
+        let expandable = match entry {
+            ChatEntry::AgentMessage(row) => !row.expanded_only,
             ChatEntry::Tool(_)
-                | ChatEntry::BashExecution(_)
-                | ChatEntry::AgentMessage(_)
-                | ChatEntry::ShellCompletion(_)
-                | ChatEntry::CompactionSummary { .. }
-                | ChatEntry::RefinementOutcome(_)
-                | ChatEntry::SkillInvocation(_)
-                | ChatEntry::InjectedPrompt(_)
-        ))
-        .then_some(ClickAction::ToggleCardExpansion(section.entry))
+            | ChatEntry::BashExecution(_)
+            | ChatEntry::ShellCompletion(_)
+            | ChatEntry::CompactionSummary { .. }
+            | ChatEntry::RefinementOutcome(_)
+            | ChatEntry::SkillInvocation(_)
+            | ChatEntry::InjectedPrompt(_) => true,
+            _ => false,
+        };
+        expandable.then_some(ClickAction::ToggleCardExpansion(section.entry))
     }
 }
 
@@ -810,5 +804,68 @@ mod tests {
         );
         assert_eq!(view.click_target_at(12 + 2 + 6, 1), None);
         assert_eq!(view.click_target_at(12 + 2, 1), None);
+    }
+
+    #[test]
+    fn edit_summary_spacer_row_is_excluded_from_the_diff_toggle() {
+        let mut view = view();
+        let card = ToolCallCard {
+            id: "py-edit-1".to_string(),
+            name: "python_repl".to_string(),
+            args: serde_json::json!({
+                "code": "await edit.run('a.rs', 'old', 'new')"
+            }),
+            result: Some(crate::tool_card::ToolResultView {
+                content: vec![serde_json::json!({ "type": "text", "text": "Edited a.rs" })],
+                details: serde_json::json!({
+                    "diffs": [{
+                        "path": "a.rs",
+                        "diff": "-old\n+new",
+                    }]
+                }),
+                is_error: false,
+            }),
+            ..Default::default()
+        };
+        view.push_entry(ChatEntry::Tool(Box::new(card)));
+        // Expand the card so the code block is visible and `render_diffs`
+        // inserts its leading blank spacer row before `╰─ a.rs +1 -1`.
+        view.toggle_card_expansion(0);
+        let frame = view.render_frame(60, 24);
+
+        let row_text = |screen_row: usize| -> String {
+            frame[screen_row]
+                .iter()
+                .map(|span| span.content.as_str())
+                .collect()
+        };
+        let section = view
+            .click
+            .window_sections
+            .iter()
+            .find(|section| section.entry == 0)
+            .copied()
+            .expect("python edit card section visible");
+        let summary_row = (section.from..section.to)
+            .map(|window_row| view.click.window_screen_start + window_row)
+            .find(|&screen_row| row_text(screen_row).contains("╰─ a.rs"))
+            .expect("edit summary row rendered");
+        let spacer_row = summary_row - 1;
+        assert!(
+            row_text(spacer_row).trim().is_empty(),
+            "expected blank spacer row immediately above edit summary, got {:?}",
+            row_text(spacer_row)
+        );
+
+        assert_eq!(
+            view.click_target_at(spacer_row, 2),
+            Some(ClickAction::ToggleCardExpansion(0)),
+            "blank spacer row above edit summary must not toggle edit diffs"
+        );
+        assert_eq!(
+            view.click_target_at(summary_row, 4),
+            Some(ClickAction::ToggleEditDiffs(0)),
+            "edit summary row itself must toggle edit diffs"
+        );
     }
 }

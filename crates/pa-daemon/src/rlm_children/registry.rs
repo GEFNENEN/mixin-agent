@@ -28,6 +28,12 @@ impl SupervisorChildSessionsInner {
     /// Record a delete receipt's tombstone: keyed by child id, so two
     /// deletes racing the same selector overwrite it instead of stacking a duplicate.
     pub(super) fn remember_deleted_child(&self, record: &ChildRecord) {
+        // The hidden review child leaves no tombstone: its caller never
+        // re-deletes it, and the parent's family/export views must not
+        // learn it ever existed.
+        if record.hidden {
+            return;
+        }
         let deleted = DeletedChild {
             rlm_child_id: record.rlm_child_id.clone(),
             active_session_id: record.active_session_id.clone(),
@@ -50,18 +56,6 @@ impl SupervisorChildSessionsInner {
             .insert(deleted.rlm_child_id.clone(), deleted);
     }
 
-    /// Abort one child's live run (see
-    /// [`SupervisorChildSessions::cancel_child_run`]): claim the notice,
-    /// settle the row as `cancelled` (so a parked watcher cannot append a
-    /// clean `child_returned` beside the cancel line), then abort the
-    /// worker's in-flight turn (best-effort; the registry is the
-    /// user-visible state). A refused abort is undone wholesale: the child
-    /// never got the command, so the row stays live and un-settled, the
-    /// terminal notice claim restores its pre-cancel value, a later
-    /// confirmed cancel can still record the edge — and the answer is
-    /// `false` (the `cancel_rlm_child` wire contract reports the
-    /// confirmed effect, so a user whose cancel never reached the child
-    /// can retry).
     pub(super) async fn cancel_child_run(&self, child_id: &str) -> bool {
         let children = self.children.lock().await.clone();
         for record in &children {
@@ -74,6 +68,9 @@ impl SupervisorChildSessionsInner {
                     && record.run.apply(RunEvent::Cancel {
                         reason: Some("Cancelled by user".to_string()),
                     });
+                if claimed {
+                    record.set_current_status("cancelled", None);
+                }
                 claimed.then(|| {
                     // The no-reply terminal notice is suppressed for a
                     // cancelled run; a settle watcher that already claimed
@@ -125,6 +122,7 @@ impl SupervisorChildSessionsInner {
                 // an unclaimed one stays owed exactly once.
                 let mut row = record.lock().await;
                 row.run.apply(RunEvent::CancelRefused);
+                row.clear_current_status();
                 row.notice_delivered = notice_was_delivered;
                 drop(row);
                 // The pre-abort update published `cancelled`; publish the
@@ -319,15 +317,19 @@ impl SupervisorChildSessionsInner {
     }
 
     /// Complete a confirmed retirement once, including an interrupted caller's bookkeeping.
+    /// Complete a confirmed retirement once, including an interrupted caller's bookkeeping.
     pub(super) async fn finish_retirement(&self, record: &Arc<Mutex<ChildRecord>>) {
-        let intent = {
+        let (intent, hidden) = {
             let row = record.lock().await;
             if row.retirement.finished() {
                 return;
             }
-            row.retirement
-                .intent()
-                .expect("confirmed retirement receipt")
+            (
+                row.retirement
+                    .intent()
+                    .expect("confirmed retirement receipt"),
+                row.hidden,
+            )
         };
         let deleted = matches!(intent, RetirementIntent::Delete { .. });
         let cancelled_by_delete = matches!(intent, RetirementIntent::Delete { was_running: true });
@@ -362,9 +364,10 @@ impl SupervisorChildSessionsInner {
                 .clone();
             let row = {
                 let mut row = record.lock().await;
-                if row
-                    .retirement
-                    .apply(RetirementEvent::Claim(FinishStep::RosterEmitted))
+                if !row.hidden
+                    && row
+                        .retirement
+                        .apply(RetirementEvent::Claim(FinishStep::RosterEmitted))
                 {
                     Some(if cancelled_by_delete {
                         row.snapshot_value()
@@ -426,7 +429,7 @@ impl SupervisorChildSessionsInner {
             row.run.apply(RunEvent::Funnel);
             row.retirement
                 .apply(RetirementEvent::Claim(FinishStep::Finished));
-            deleted
+            deleted && !hidden
         };
         // No await follows the completion claim: cancellation cannot strand its notifications.
         self.settle_notify.notify_waiters();
@@ -545,6 +548,13 @@ fn ledger_child_records(
             .parent()
             .and_then(crate::rlm_ledger::read_rlm_subagent_display)
             .filter(|display| display.child_id == edge.child_id);
+        // A reseeded row has no in-memory end time; the durable session
+        // file's modification time is the best last-activity proxy.
+        let last_activity_at = std::fs::metadata(&child)
+            .ok()
+            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_millis() as u64);
         records.push(ChildRecord {
             rlm_child_id: edge.child_id,
             session_name: edge.name,
@@ -588,7 +598,7 @@ fn ledger_child_records(
             // running display after a restart is the healthy serving
             // state, not a crashed run. An ordinary child's running
             // display still reads as the crash it is.
-            run: RunState::reseeded(
+            run: RunState::reseeded_at(
                 if display
                     .as_ref()
                     .is_some_and(|display| display.status == "running" && !edge.decision_child)
@@ -597,6 +607,7 @@ fn ledger_child_records(
                 } else {
                     RunVerdict::Done
                 },
+                last_activity_at,
             ),
             answer_preview: None,
             answer_text: None,
@@ -604,6 +615,9 @@ fn ledger_child_records(
             replied_since_task: false,
             progress_note: None,
             tool_use_count: None,
+            input_tokens: None,
+            output_tokens: None,
+            cost_usd: None,
             live_observation: None,
             direct_observation: Arc::new(Mutex::new(())),
             notice_delivered: true,
@@ -613,9 +627,19 @@ fn ledger_child_records(
             // gone with the old process), so the retire-at-settle funnel
             // never runs for it — the flag is inert here either way.
             refine_child: false,
+            hidden: false,
+            review_child: display.as_ref().is_some_and(|display| display.review_child),
+            review_attempt_snapshots: Vec::new(),
+            review_repair_active: false,
             retirement: Retirement::live(),
             session_file: Some(edge.child),
+            current_status: None,
+            current_error: None,
+            current_status_stamp: None,
+            display_generation: 0,
             last_emitted_status: None,
+            last_published_outcome: None,
+            outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         });
     }

@@ -40,19 +40,59 @@ pub struct RefineCommandOptions {
     pub instructions: Option<String>,
     pub rollback_id: Option<String>,
     pub global: bool,
+    pub project: bool,
 }
 
-/// Parse `/refine [--global] [instructions]` and `/refine rollback <id>`.
+fn take_scope_flag(rest: &mut &str, global: &mut bool, project: &mut bool) {
+    let (flag, len) = if rest.starts_with("--global")
+        && matches!(rest.as_bytes().get(8), None | Some(b' ' | b'\t'))
+    {
+        ("global", "--global".len())
+    } else if rest.starts_with("--project")
+        && matches!(rest.as_bytes().get(9), None | Some(b' ' | b'\t'))
+    {
+        ("project", "--project".len())
+    } else {
+        return;
+    };
+    match flag {
+        "global" => *global = true,
+        _ => *project = true,
+    }
+    *rest = rest[len..].trim();
+}
+
+/// Parse `/refine [--local|--project|--global] [instructions]` and
+/// `/refine rollback <id> [--project|--global]`.
+///
+/// `--local` is the default and accepted explicitly. `--project` and
+/// `--global` are mutually exclusive.
 ///
 /// # Errors
 ///
-/// Returns a usage-error string when `rollback` is given without a refinement id.
+/// Returns a usage-error string for conflicting scope flags, or when
+/// `rollback` is given without a refinement id.
 pub fn parse_refine_command_options(args: &str) -> Result<RefineCommandOptions, String> {
     let mut rest = args.trim();
     let mut global = false;
-    if rest.starts_with("--global") && matches!(rest.as_bytes().get(8), None | Some(b' ' | b'\t')) {
-        global = true;
-        rest = rest["--global".len()..].trim();
+    let mut project = false;
+    let mut local = false;
+    loop {
+        let before = (global, project, local);
+        if rest.starts_with("--local")
+            && matches!(rest.as_bytes().get(7), None | Some(b' ' | b'\t'))
+        {
+            local = true;
+            rest = rest["--local".len()..].trim();
+        } else {
+            take_scope_flag(&mut rest, &mut global, &mut project);
+        }
+        if before == (global, project, local) {
+            break;
+        }
+    }
+    if (global && project) || (local && (global || project)) {
+        return Err("Usage: /refine [--local|--project|--global] [instructions]".to_string());
     }
     if rest == "rollback" {
         return Err("Usage: /refine rollback <refinement-id>".to_string());
@@ -60,12 +100,26 @@ pub fn parse_refine_command_options(args: &str) -> Result<RefineCommandOptions, 
     if let Some(tail) = rest.strip_prefix("rollback") {
         if tail.starts_with('\t') || tail.starts_with(' ') {
             let mut rollback_id = rest["rollback".len()..].trim().to_string();
-            if rollback_id == "--global" {
-                return Err("Usage: /refine rollback <refinement-id>".to_string());
+            for (flag, is_global) in [("--global", true), ("--project", false)] {
+                if rollback_id == flag {
+                    return Err("Usage: /refine rollback <refinement-id>".to_string());
+                }
+                if rollback_id.ends_with(&format!(" {flag}")) {
+                    if is_global {
+                        global = true;
+                    } else {
+                        project = true;
+                    }
+                    rollback_id = rollback_id
+                        .trim_end_matches(&format!(" {flag}"))
+                        .trim()
+                        .to_string();
+                }
             }
-            if rollback_id.ends_with(" --global") {
-                global = true;
-                rollback_id = rollback_id.trim_end_matches(" --global").trim().to_string();
+            if (global && project) || (local && (global || project)) {
+                return Err(
+                    "Usage: /refine [--local|--project|--global] [instructions]".to_string()
+                );
             }
             if rollback_id.is_empty() {
                 return Err("Usage: /refine rollback <refinement-id>".to_string());
@@ -74,6 +128,7 @@ pub fn parse_refine_command_options(args: &str) -> Result<RefineCommandOptions, 
                 instructions: None,
                 rollback_id: Some(rollback_id),
                 global,
+                project,
             });
         }
     }
@@ -81,6 +136,7 @@ pub fn parse_refine_command_options(args: &str) -> Result<RefineCommandOptions, 
         instructions: (!rest.is_empty()).then(|| rest.to_string()),
         rollback_id: None,
         global,
+        project,
     })
 }
 
@@ -96,6 +152,7 @@ mod tests {
                 instructions: Some("do the thing".to_string()),
                 rollback_id: None,
                 global: false,
+                project: false,
             }
         );
         assert_eq!(
@@ -108,6 +165,7 @@ mod tests {
                 instructions: Some("tweak".to_string()),
                 rollback_id: None,
                 global: true,
+                project: false,
             }
         );
         assert_eq!(
@@ -116,12 +174,31 @@ mod tests {
                 instructions: None,
                 rollback_id: Some("ref_123".to_string()),
                 global: false,
+                project: false,
             }
         );
         assert!(
             parse_refine_command_options("--global rollback ref_123")
                 .unwrap()
                 .global
+        );
+        assert_eq!(
+            parse_refine_command_options("--project tweak").unwrap(),
+            RefineCommandOptions {
+                instructions: Some("tweak".to_string()),
+                rollback_id: None,
+                global: false,
+                project: true,
+            }
+        );
+        assert!(
+            parse_refine_command_options("rollback ref_123 --project")
+                .unwrap()
+                .project
+        );
+        assert_eq!(
+            parse_refine_command_options("--global --project tweak").unwrap_err(),
+            "Usage: /refine [--local|--project|--global] [instructions]"
         );
         assert_eq!(
             parse_refine_command_options("rollback").unwrap_err(),

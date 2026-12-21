@@ -142,6 +142,50 @@ fn create_session_launch_env(
     env
 }
 
+impl SupervisorChildSessions {
+    /// Wait for one child to settle with no deadline and return its snapshot.
+    ///
+    /// Review runs use this instead of `collect`: the reviewer inherits the
+    /// model's own turn and output budget, so the parent must not impose a
+    /// wall-clock limit. Cancellation still tears the child down through the
+    /// caller's token.
+    pub(crate) async fn collect_until_settled(
+        &self,
+        target: String,
+    ) -> Result<Vec<RlmChildResult>> {
+        let this = Arc::clone(&self.inner);
+        let record = this.resolve_record(&target, "child").await?;
+        {
+            let mut record = record.lock().await;
+            if record.run.is_running()
+                && !record.retirement.closed_by_parent()
+                && !record.retirement.retiring()
+            {
+                record.run.apply(RunEvent::ReleasePrompt);
+            }
+        }
+        loop {
+            let notified = this.settle_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !record.lock().await.run.is_running() {
+                break;
+            }
+            notified.await;
+        }
+        let board_counts = this.board_contributions().await;
+        let result = {
+            let record = record.lock().await;
+            let board_posts = board_counts
+                .as_ref()
+                .zip(record.session_id.as_deref())
+                .map(|(counts, session_id)| counts.get(session_id).copied().unwrap_or(0));
+            Self::collect_result(&record, board_posts)
+        };
+        Ok(vec![result])
+    }
+}
+
 impl RlmSubagentHost for SupervisorChildSessions {
     fn spawn(&self, request: RlmSpawnRequest) -> RlmHostFuture<RlmSpawnHandle> {
         let this = Arc::clone(&self.inner);
@@ -225,7 +269,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
                         resolve_child_model_allowlisted(&this, Some(&selector), "spawn", "subagent")
                             .await?
                     }
-                    RlmSpawnKind::Subagent | RlmSpawnKind::Refine => {
+                    RlmSpawnKind::Subagent | RlmSpawnKind::Refine | RlmSpawnKind::Review => {
                         resolve_child_model_allowlisted(
                             &this,
                             request.model.as_deref(),
@@ -237,20 +281,46 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 };
                 assert_thinking_supported(&this.agent_dir, request.thinking.as_deref(), &model)?;
                 let thinking = request.thinking.as_deref().or(identity.thinking.as_deref());
+                // The child's effort: the spawn override, else the parent's
+                // resolved effort stepped down one rung. Subagent spawns
+                // only — a refine child never spawns (its engine refuses),
+                // so the layer's fan-out instructions would only mislead it.
+                let subagent_effort = (request.kind == RlmSpawnKind::Subagent)
+                    .then(|| {
+                        pa_types::ai::inherited_subagent_effort(
+                            request.subagent_effort,
+                            identity.subagent_effort,
+                        )
+                    })
+                    .flatten();
                 let child_dir = this.child_session_dir(&child_id, &identity)?;
-                // Every spawned child — a decision child included —
-                // presents the subagent runtime identity; the decision
-                // flag rides the create command's `decisionChild` key
-                // (the admission projects it onto the ledger edge).
-                let mut runtime_metadata = json!({
+                // The subagent runtime identity: a decision child keeps
+                // it too (its flag rides the create command's
+                // `decisionChild` key, projected onto the ledger edge); a
+                // refine child only changes the metadata kind; a review
+                // child is an ordinary subagent with a `reviewChild`
+                // marker.
+                let runtime_metadata_kind = match request.kind {
                     // The refine child: its engine refuses harness writes and
                     // spawns, and its settle hands the proposal to the parent.
-                    "kind": if request.kind == RlmSpawnKind::Refine { "refine" } else { "subagent" },
+                    RlmSpawnKind::Refine => "refine",
+                    // The review child is an ordinary visible subagent. Its
+                    // `reviewChild` marker rides the create config and child
+                    // record, not a separate runtime kind.
+                    RlmSpawnKind::Review | RlmSpawnKind::Subagent | RlmSpawnKind::Decision => {
+                        "subagent"
+                    }
+                };
+                let mut runtime_metadata = json!({
+                    "kind": runtime_metadata_kind,
                     "rlmChildId": child_id,
                     "parentActiveSessionId": this.parent_active_session_id,
                     "rlmDepth": identity.rlm_depth + 1,
                     "createdAt": now_ms(),
                 });
+                if request.kind == RlmSpawnKind::Review {
+                    runtime_metadata["reviewChild"] = json!(true);
+                }
                 // The admission's ledger spawn record reads the run tag back.
                 if let Some(factory) = &request.factory {
                     runtime_metadata["factory"] = json!(factory);
@@ -268,9 +338,11 @@ impl RlmSubagentHost for SupervisorChildSessions {
                         identity.rlm_depth + 1,
                         &model,
                         thinking,
+                        subagent_effort,
                         request.kind,
                         &cwd.to_string_lossy(),
                         &child_dir,
+                        request.max_output_tokens,
                         request.spawned_by_request_id.as_deref(),
                         Some(runtime_metadata),
                         &identity,
@@ -293,21 +365,36 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     started_at_ms: now_ms(),
                     run: RunState::held(),
                     decision_child: request.kind == RlmSpawnKind::Decision,
+                    hidden: false,
                     answer_preview: None,
                     answer_text: None,
                     answer_captured: false,
                     replied_since_task: false,
                     progress_note: None,
                     tool_use_count: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    cost_usd: None,
                     live_observation: None,
                     direct_observation: Arc::new(Mutex::new(())),
-                    notice_delivered: false,
+                    // A review child's outcome returns to its runner through
+                    // collect, never as a parent conversation row.
+                    notice_delivered: request.kind == RlmSpawnKind::Review,
                     factory: request.factory.is_some(),
                     factory_task_busy: None,
                     refine_child: request.kind == RlmSpawnKind::Refine,
+                    review_child: request.kind == RlmSpawnKind::Review,
+                    review_attempt_snapshots: Vec::new(),
+                    review_repair_active: false,
                     retirement: Retirement::live(),
                     session_file: created.session_file.clone(),
+                    current_status: None,
+                    current_error: None,
+                    current_status_stamp: None,
+                    display_generation: 0,
                     last_emitted_status: None,
+                    last_published_outcome: None,
+                    outcome_publish_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                     rename_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
                 };
                 let record = Arc::new(Mutex::new(record));
@@ -373,7 +460,11 @@ impl RlmSubagentHost for SupervisorChildSessions {
             // until the parent records its flight and releases it
             // (`release_child_prompt`), so its settle always finds the flight.
             let refine_child = request.kind == RlmSpawnKind::Refine;
-            let spawning_turn = if refine_child {
+            let review_child = request.kind == RlmSpawnKind::Review;
+            // The review child is driven by its caller's own wait, never by
+            // the parent model's turn: admit its prompt at once so the
+            // review run starts while the parent turn is still open.
+            let spawning_turn = if refine_child || review_child {
                 None
             } else {
                 let turn = *this.parent_turn.borrow();
@@ -512,6 +603,9 @@ impl RlmSubagentHost for SupervisorChildSessions {
                     0,
                     &model,
                     thinking,
+                    // A depth-0 resident session resolves its own effort:
+                    // no inheritance, only the settings default.
+                    None,
                     &cwd.to_string_lossy(),
                     &sessions_dir,
                     None,
@@ -544,10 +638,21 @@ impl RlmSubagentHost for SupervisorChildSessions {
         })
     }
 
+    fn active_subagent_count(&self) -> RlmHostFuture<usize> {
+        let count = self.active_child_count();
+        Box::pin(async move { Ok(count) })
+    }
+
     fn list_subagents(&self) -> RlmHostFuture<Vec<RlmSubagentEntry>> {
         let this = Arc::clone(&self.inner);
         Box::pin(async move {
-            let records = this.children.lock().await.clone();
+            let tracked = this.children.lock().await.clone();
+            let mut records = Vec::with_capacity(tracked.len());
+            for record in tracked {
+                if !record.lock().await.hidden {
+                    records.push(record);
+                }
+            }
             // The children's live note and tool count join from the
             // supervisor's pushed roster: one in-memory read, never a busy
             // child worker round trip. A failed read keeps the last values
@@ -555,7 +660,7 @@ impl RlmSubagentHost for SupervisorChildSessions {
             let request_order = this
                 .observation_requests
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if let Some(peers) = this.child_roster_rows(&records).await {
+            if let Some(peers) = this.child_roster_rows(&records, false).await {
                 for record in &records {
                     let (rlm_child_id, active_session_id) = {
                         let record = record.lock().await;
@@ -728,13 +833,27 @@ impl RlmSubagentHost for SupervisorChildSessions {
         })
     }
 
-    fn collect(&self, targets: Vec<String>, timeout_ms: u64) -> RlmHostFuture<Vec<RlmChildResult>> {
+    fn collect(
+        &self,
+        targets: Vec<String>,
+        timeout_ms: u64,
+        wait_any: bool,
+    ) -> RlmHostFuture<Vec<RlmChildResult>> {
         let this = Arc::clone(&self.inner);
         Box::pin(async move {
             // Resolve targets outside the registry lock: `resolve_record`
             // takes it too, and the tokio mutex is not re-entrant.
             let mut records: Vec<Arc<Mutex<ChildRecord>>> = if targets.is_empty() {
-                this.children.lock().await.clone()
+                // A target-less collect is the model's "wait for all my
+                // children": the hidden review child is not one of them.
+                let tracked = this.children.lock().await.clone();
+                let mut visible = Vec::with_capacity(tracked.len());
+                for record in tracked {
+                    if !record.lock().await.hidden {
+                        visible.push(record);
+                    }
+                }
+                visible
             } else {
                 Vec::with_capacity(targets.len())
             };
@@ -782,26 +901,87 @@ impl RlmSubagentHost for SupervisorChildSessions {
                 }
             }
             let mut results = Vec::with_capacity(records.len());
-            for record in &records {
-                let admission_ready = timeout_ms == 0
-                    || wait_for_prompt_state(record, PromptWait::Admission, Some(deadline)).await;
-                if admission_ready {
-                    this.refresh_record(record).await;
-                    let still_running = record.lock().await.run.is_running();
-                    if still_running {
-                        // Wait inside the shared budget, then re-read the child:
-                        // a timeout yields the current snapshot, never an error.
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        let active_session_id = record.lock().await.active_session_id.clone();
-                        this.wait_for_child(&active_session_id, remaining).await;
+            if wait_any && timeout_ms > 0 {
+                // Nothing selected can ever settle: the selected set is
+                // fixed at entry (a later spawn cannot join it), so an
+                // empty selection answers its empty snapshot at once
+                // instead of parking on the settle barrier for the whole
+                // timeout.
+                if records.is_empty() && deleted_results.is_empty() {
+                    return Ok(Vec::new());
+                }
+                // The first settlement wins: every admitted child already
+                // has a settle watcher (`watch_child_settle` in
+                // lifecycle.rs) that refreshes the worker, applies the
+                // settle, and fires `settle_notify`, so this loop only
+                // parks on the barrier and re-checks the cached
+                // settlement — it never polls the workers itself. The
+                // barrier arms BEFORE each re-check, so a settlement
+                // landing mid-recheck still wakes the parked wait. A row
+                // whose settle raced the answer capture answers with its
+                // cached snapshot; a later collect re-reads the answer
+                // (the wait-for-all path refreshes every record).
+                let settle_deadline = tokio::time::Instant::from_std(deadline);
+                while !any_selected_settled(&records, deleted_results.len()).await {
+                    let notified = this.settle_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if any_selected_settled(&records, deleted_results.len()).await {
+                        break;
+                    }
+                    if settle_deadline <= tokio::time::Instant::now() {
+                        break;
+                    }
+                    let _ = tokio::time::timeout_at(settle_deadline, notified.as_mut()).await;
+                }
+                // Read the tree's swarm board once after waiting so any posts
+                // or votes written during the wait are attributed accurately.
+                let board_counts = this.board_contributions().await;
+                let board_posts = |record: &ChildRecord| {
+                    board_counts
+                        .as_ref()
+                        .zip(record.session_id.as_deref())
+                        .map(|(counts, session_id)| counts.get(session_id).copied().unwrap_or(0))
+                };
+                for record in &records {
+                    let result = {
+                        let record = record.lock().await;
+                        SupervisorChildSessions::collect_result(&record, board_posts(&record))
+                    };
+                    results.push(result);
+                }
+            } else {
+                for record in &records {
+                    let admission_ready = timeout_ms == 0
+                        || wait_for_prompt_state(record, PromptWait::Admission, Some(deadline))
+                            .await;
+                    if admission_ready {
                         this.refresh_record(record).await;
+                        let still_running = record.lock().await.run.is_running();
+                        if still_running {
+                            // Wait inside the shared budget, then re-read the child:
+                            // a timeout yields the current snapshot, never an error.
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            let active_session_id = record.lock().await.active_session_id.clone();
+                            this.wait_for_child(&active_session_id, remaining).await;
+                            this.refresh_record(record).await;
+                        }
                     }
                 }
-                let result = {
-                    let record = record.lock().await;
-                    SupervisorChildSessions::collect_result(&record)
+                let board_counts = this.board_contributions().await;
+                let board_posts = |record: &ChildRecord| {
+                    board_counts
+                        .as_ref()
+                        .zip(record.session_id.as_deref())
+                        .map(|(counts, session_id)| counts.get(session_id).copied().unwrap_or(0))
                 };
-                results.push(result);
+                for record in &records {
+                    let result = {
+                        let record = record.lock().await;
+                        SupervisorChildSessions::collect_result(&record, board_posts(&record))
+                    };
+                    results.push(result);
+                }
             }
             // Live entries first, the deleted generations' envelopes after.
             results.extend(deleted_results);
@@ -957,6 +1137,20 @@ fn session_file_carries_spawn_kickoff(session_file: Option<&str>, spawn_row_id: 
                     == Some(pa_core::session_engine::agent_messaging::AGENT_MESSAGE_CUSTOM_TYPE)
                 && entry.pointer("/details/id").and_then(Value::as_str) == Some(spawn_row_id)
         })
+}
+
+/// Whether any selected collect target is settled: a deleted
+/// generation's tombstone, or a live child whose settle verdict landed.
+async fn any_selected_settled(records: &[Arc<Mutex<ChildRecord>>], deleted: usize) -> bool {
+    if deleted > 0 {
+        return true;
+    }
+    for record in records {
+        if !record.lock().await.run.is_running() {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

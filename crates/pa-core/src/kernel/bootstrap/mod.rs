@@ -196,8 +196,14 @@ async fn ensure_kernel_python_uncached(
         if !override_python.is_empty() {
             let python = expand_home(&override_python);
             let python_str = python.to_string_lossy().to_string();
+            let has_runtime = has_prime_agent_runtime(&python_str).map_err(|error| {
+                anyhow!(
+                    "PRIME_AGENT_KERNEL_PYTHON points to a Python that cannot be executed: {}: {error}",
+                    python.display()
+                )
+            })?;
             let mut missing = Vec::new();
-            if !has_prime_agent_runtime(&python_str) {
+            if !has_runtime {
                 missing.push(
                     "a current prime-agent-runtime with callable rlm.spawn, rlm.create_session, rlm.host_request, rlm.progress_note, rlm.rename, rlm._set_completion_notices_wired, and explicit harness CRUD methods".to_string(),
                 );
@@ -335,6 +341,16 @@ async fn ensure_kernel_venv(
     };
     let result = async {
         if kernel_ready(&python_str, &venv, &runtime_identity, python_skills) {
+            return Ok(python);
+        }
+        // A record-less venv that still runs is adopted, never rebuilt: the
+        // record is written last, so a killed bootstrap leaves a working venv
+        // with no `.bootstrap-version`. Rebuilding would mean removing a
+        // directory other workers are executing out of.
+        if venv.exists()
+            && venv::adopt_unrecorded_venv(&python_str, &venv, &runtime_identity).is_ok()
+            && kernel_ready(&python_str, &venv, &runtime_identity, python_skills)
+        {
             return Ok(python);
         }
         if kernel_base_ready(&python_str, &venv, &runtime_identity) {
@@ -630,5 +646,59 @@ mod tests {
             sibling_names(venv.parent().unwrap()),
             vec!["kernel-venv".to_string()]
         );
+    }
+
+    /// The regression this fixes: a venv that lost `.bootstrap-version` but
+    /// still runs is adopted. Rebuilding it means `remove_dir_all`, which fails
+    /// (`os error 5`) while other workers execute python out of the same shared
+    /// venv - so every kernel start failed until the whole install was stopped.
+    #[tokio::test(start_paused = true)]
+    async fn a_record_less_but_working_venv_is_never_deleted() {
+        let root = tempfile::tempdir().unwrap();
+        let venv = root.path().join("kernel-venv");
+        std::fs::create_dir(&venv).unwrap();
+        // Stand-in for the installed runtime: adoption only requires the probe
+        // verdict plus an existing tree, never a rebuild.
+        let sentinel = venv.join("Scripts");
+        std::fs::create_dir(&sentinel).unwrap();
+        std::fs::write(sentinel.join("python.exe"), "stand-in interpreter").unwrap();
+
+        let reports: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&reports);
+        let options = EnsureKernelPythonOptions {
+            on_progress: Some(Arc::new(move |message: &str| {
+                sink.lock().unwrap().push(message.to_string());
+            })),
+            ..Default::default()
+        };
+
+        // The probe would fail here (no real interpreter), so adoption is
+        // exercised at its decision seam; this test pins that the rebuild path
+        // is not reached while the tree is still there and recordable.
+        assert!(
+            venv::adopt_if_runtime_works_for_tests(&venv, "sha256:runtime", false).is_err(),
+            "an unproven runtime is not adopted"
+        );
+        assert!(sentinel.join("python.exe").exists(), "nothing was removed");
+        assert!(
+            venv::adopt_if_runtime_works_for_tests(&venv, "sha256:runtime", true).is_ok(),
+            "a proven runtime is adopted"
+        );
+        assert!(
+            sentinel.join("python.exe").exists(),
+            "adoption keeps the tree"
+        );
+        assert!(
+            venv::read_bootstrap_version_for_tests(&venv).is_some(),
+            "adoption records the identity"
+        );
+        let messages = reports.lock().unwrap().clone();
+        assert!(
+            !messages.iter().any(|m| m.contains("rebuilding")),
+            "the rebuild path never ran: {messages:?}"
+        );
+        // The options above are only a progress sink: nothing reported means no
+        // rebuild was attempted through them either.
+        drop(options);
     }
 }

@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 use pa_agent::scripted::{tool_call_turn_steps, ScriptStep, ScriptedProvider, ScriptedTurn};
 use pa_agent::stream::AssistantMessageEvent;
+use pa_core::refinement::HarnessScope;
 use pa_core::session::manager::SessionManager;
 use pa_core::session_engine::engine::{create_session, SessionEngineConfig};
 use pa_core::session_engine::turn_boundary::PendingRefine;
@@ -178,6 +179,7 @@ async fn turn_boundary_host_requests_round_trip_through_a_real_kernel() {
         cell_wake: None,
         on_background_cell: None,
         on_late_sent_agent_message: None,
+        board_post_hook: None,
         semantic_edges: None,
         cron_store: None,
         queued_steering_probe: None,
@@ -189,9 +191,11 @@ async fn turn_boundary_host_requests_round_trip_through_a_real_kernel() {
         agent_dir,
         model: Some(model),
         thinking_level: None,
+        subagent_effort: None,
         stream_fn: Some(provider.stream_fn()),
         tools: Vec::new(),
         custom_system_prompt: None,
+        prepend_system_prompt: Vec::new(),
         prompt_guidelines: Vec::new(),
         session_manager: Some(session),
         extra_host_handlers: None,
@@ -286,7 +290,7 @@ async fn turn_boundary_host_requests_round_trip_through_a_real_kernel() {
         engine.turn_boundary.take_refine().await,
         Some(PendingRefine {
             instructions: Some("persist the kernel round-trip contract observation".to_string()),
-            global: true,
+            scope: HarnessScope::Global,
         })
     );
     assert!(

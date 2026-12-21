@@ -40,25 +40,30 @@ pub(crate) fn agent_message_row_count(
     width: usize,
     leading: bool,
 ) -> usize {
-    let header = super::render::agent_message_summary_line(row.direction, &row.counterpart, theme);
+    if row.expanded_only && !detail.show_thinking() {
+        return 0;
+    }
+    let header = super::render::agent_message_summary_line(&row.counterpart, theme);
     usize::from(leading)
         + wrapped_line_count(&header, width.saturating_sub(2).max(1))
-        + if detail.tool_output_expanded() {
+        + if row.expanded_only || detail.tool_output_expanded() {
             agent_message_body_count(&row.message, width)
         } else {
             0
         }
 }
 
-/// One expanded inbox notice: leading blank + header wrap + the
-/// agent-message body geometry.
 pub(crate) fn inbox_notice_row_count(
     row: &InboxNoticeRow,
+    detail: Detail,
     theme: &Theme,
     width: usize,
     leading: bool,
 ) -> usize {
-    let header = super::render::inbox_notice_summary_line(row, theme);
+    if !detail.show_thinking() {
+        return 0;
+    }
+    let header = super::render::inbox_notice_summary_line(&row.sender, &row.class, theme);
     usize::from(leading)
         + wrapped_line_count(&header, width.saturating_sub(2).max(1))
         + agent_message_body_count(&row.text, width)

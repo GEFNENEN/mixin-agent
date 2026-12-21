@@ -275,8 +275,8 @@ async fn execute_compact(
         Err(error) => return Err(format!("{error:#}")),
     };
     match outcome {
-        CompactOutcome::Skipped(message) => {
-            execution.compaction_skipped = Some(message);
+        CompactOutcome::Skipped(skip) => {
+            execution.compaction_skipped = Some(skip.user_message());
         }
         CompactOutcome::Ran(run) => {
             if let Some(telemetry) = &engine.telemetry {
@@ -300,8 +300,16 @@ fn execute_refine(
     execution: &mut SessionCommandExecution,
 ) -> Result<(), String> {
     let options = parse_refine_command_options(&command.args)?;
+    let scope = if options.project {
+        crate::refinement::HarnessScope::Project
+    } else if options.global {
+        crate::refinement::HarnessScope::Global
+    } else {
+        crate::refinement::HarnessScope::Local
+    };
     let refine_options = RefineOptions {
-        global: options.global,
+        scope: Some(scope),
+        global: options.global && !options.project,
         instructions: options.instructions,
         rollback_id: options.rollback_id,
     };

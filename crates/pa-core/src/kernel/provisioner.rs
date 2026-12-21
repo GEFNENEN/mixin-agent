@@ -21,8 +21,10 @@ use crate::kernel::shared::{
     ExecuteOptions, HostRequestHandlers, KernelManagerOptions, KernelShutdownOptions,
     KernelSnapshotConfig, BASH_COMPLETED_REQUEST_TYPE, BOOTSTRAP_EXECUTION_TIMEOUT_MS,
 };
-use crate::kernel::state_snapshot::RestoreResult;
-use crate::kernel::state_snapshot::{manifest_path_in, snapshot_path_in};
+use crate::kernel::state_snapshot::{
+    arm_discard_marker, complete_pending_discard, discard_saved_namespace, manifest_path_in,
+    snapshot_available_in, snapshot_path_in, sweep_snapshot_temps, RestoreResult,
+};
 
 mod owner;
 
@@ -92,6 +94,60 @@ pub enum KernelBootstrapOutcome {
     Error,
 }
 
+/// The restart choice a caller made: keep the saved namespace for the next
+/// boot, or discard it and start empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KernelRestartMode {
+    Restore,
+    Reset,
+}
+
+impl KernelRestartMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Restore => "restore",
+            Self::Reset => "reset",
+        }
+    }
+}
+
+/// What the next foreground kernel result says about the restart that
+/// replaced the kernel it runs on. Taken exactly once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelRestartNote {
+    pub mode: KernelRestartMode,
+    /// A complete saved namespace existed when the restart was requested.
+    pub had_snapshot: bool,
+    /// A complete saved namespace is available for the boot the note reports.
+    pub snapshot_available: bool,
+    /// A reset could not delete the saved namespace.
+    pub discard_failed: bool,
+}
+
+/// What a restart would act on right now: a live kernel process and a
+/// complete saved namespace. `kernel_running` is the process lifecycle, not a
+/// merely created manager or an in-progress start.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KernelRestartStatus {
+    pub kernel_running: bool,
+    pub snapshot_available: bool,
+}
+
+/// What one kernel restart performed, and what the next boot can restore.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KernelRestartOutcome {
+    /// A kernel was running when the restart was requested.
+    pub had_kernel: bool,
+    /// A complete saved namespace existed when the restart was requested.
+    pub had_snapshot: bool,
+    /// A complete saved namespace is available for the next boot.
+    pub snapshot_available: bool,
+    /// A reset could not delete the saved namespace. Its tombstone keeps the
+    /// namespace from reviving; the next boot starts empty and retries.
+    pub discard_error: Option<String>,
+}
+
 /// One kernel boot's facts for the `kernel_bootstrap_*` session counters.
 #[derive(Debug, Clone, Copy)]
 pub struct KernelBootstrapStats {
@@ -111,12 +167,14 @@ pub struct IpythonKernelProvisionerOptions {
     /// Python override. Must have prime-agent-runtime installed.
     pub python: Option<PathBuf>,
     /// Default wait budget for user `python_repl` cells, in milliseconds
-    /// (`None`: never armed; `0`: disabled). The daemon engine resolves it
-    /// from settings and disarms it for daemonless sessions; a cell's own
-    /// `timeout` argument replaces it. A cell that outlives it is detached,
-    /// not interrupted: the call returns early, the cell keeps running, and
-    /// its completion goes to `on_background_cell`. The runtime bootstrap
-    /// and internal state ops never arm it.
+    /// (`None`: never armed; `0`: disabled). The engine resolves it from
+    /// settings and arms it exactly when a completion lane exists (the
+    /// embedding's `on_background_cell` sink, or the in-process notice lane
+    /// a daemonless embedding with a wake registers); a cell's own `timeout`
+    /// argument replaces it. A cell that outlives it is detached, not
+    /// interrupted: the call returns early, the cell keeps running, and its
+    /// completion goes to `on_background_cell`. The runtime bootstrap and
+    /// internal state ops never arm it.
     pub cell_timeout_ms: Option<u64>,
     /// The session's shared cell wake: fires the detach on a user/inbox
     /// interrupt.
@@ -186,11 +244,29 @@ struct ProvisionerInner {
     /// admission: shared with every manager this provisioner creates, so a
     /// replacement manager cannot hide an older pending notice.
     pending_detached_completions: Arc<crate::kernel::shared::PendingDetachedCompletions>,
-    /// The previous manager was retired because its cell ignored a stop
-    /// interrupt: the next foreground result must carry the kernel-restart
-    /// note. Set when the owner reboots over a defunct manager; taken by the
-    /// tool layer.
-    restart_note_pending: std::sync::atomic::AtomicBool,
+    /// The restart the next foreground result must report: an explicit
+    /// restart that tore a running kernel down, or a replacement boot over a
+    /// manager retired for an ignored stop interrupt. Taken exactly once by
+    /// the tool layer; a restart with no running kernel leaves it empty.
+    restart_note: Mutex<Option<KernelRestartNote>>,
+    /// A user-requested reset must not revive the saved namespace on the next
+    /// boot. Set before the kill; taken by the next successful boot.
+    skip_restore_next_boot: std::sync::atomic::AtomicBool,
+}
+
+impl ProvisionerInner {
+    /// Whether a complete saved namespace is on disk for a next boot.
+    fn snapshot_available(&self) -> bool {
+        self.options
+            .snapshot_dir
+            .as_ref()
+            .is_some_and(snapshot_available_in)
+    }
+
+    /// Arm the note the next foreground result carries.
+    fn note_restart(&self, note: KernelRestartNote) {
+        *owner::lock(&self.restart_note) = Some(note);
+    }
 }
 
 impl IpythonKernelProvisioner {
@@ -208,7 +284,8 @@ impl IpythonKernelProvisioner {
                 dispose_signal: AbortSignal::new(),
                 notices: Mutex::new(()),
                 pending_detached_completions,
-                restart_note_pending: std::sync::atomic::AtomicBool::new(false),
+                restart_note: Mutex::new(None),
+                skip_restore_next_boot: std::sync::atomic::AtomicBool::new(false),
             }),
         }
     }
@@ -258,14 +335,105 @@ impl IpythonKernelProvisioner {
         self.inner.pending_detached_completions.count()
     }
 
-    /// Whether the kernel restarted because its predecessor was retired for
-    /// an ignored stop interrupt, taking the note: exactly one foreground
-    /// result names the restart.
+    /// Mark the next foreground result as a kernel restart. A restart with no
+    /// running kernel arms no note.
+    pub fn note_kernel_restart(&self, note: KernelRestartNote) {
+        self.inner.note_restart(note);
+    }
+
+    /// What a restart would act on right now: the live kernel process and the
+    /// complete saved namespace, without changing either.
+    #[must_use]
+    pub fn restart_status(&self) -> KernelRestartStatus {
+        KernelRestartStatus {
+            kernel_running: self.manager().is_some_and(|manager| manager.is_running()),
+            snapshot_available: self.inner.snapshot_available(),
+        }
+    }
+
+    /// Restart the owned kernel now, without touching the session or its
+    /// transcript. `keep_snapshot` preserves the last saved namespace for the
+    /// next boot; `false` drops it and makes the next boot start empty.
+    ///
+    /// A restart that keeps the snapshot first lets an in-flight capture settle
+    /// and commits one final complete snapshot, so the teardown never cuts a
+    /// write in half. A reset arms its tombstone before the kill and deletes
+    /// after it, so no live writer can recreate the namespace behind the reset.
+    pub async fn restart_kernel(&self, keep_snapshot: bool) -> KernelRestartOutcome {
+        let mode = if keep_snapshot {
+            KernelRestartMode::Restore
+        } else {
+            KernelRestartMode::Reset
+        };
+        // A manager can outlive its kernel after a crash; only the running
+        // lifecycle counts as "had a kernel". A starting manager does not.
+        let had_kernel = self.manager().is_some_and(|manager| manager.is_running());
+        let had_snapshot = self.inner.snapshot_available();
+        let snapshot_dir = self.inner.options.snapshot_dir.clone();
+        if keep_snapshot {
+            // An explicit restore supersedes an earlier reset: the next boot
+            // must try whatever complete snapshot is on disk.
+            self.inner
+                .skip_restore_next_boot
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            if let Some(manager) = self.manager() {
+                manager.flush_snapshot_for_restart().await;
+            }
+        } else {
+            self.inner
+                .skip_restore_next_boot
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            // The tombstone lands before the kill: a capture that commits while
+            // the kernel is still alive must not make the reset namespace
+            // restorable again. This write only closes that window; the
+            // post-kill discard repeats it and reports any failure.
+            if let Some(dir) = &snapshot_dir {
+                let _ = arm_discard_marker(dir);
+            }
+        }
+        self.kill_and_wait().await;
+        let mut discard_error = None;
+        if let Some(dir) = &snapshot_dir {
+            if keep_snapshot {
+                // A killed writer's staged temps are never restorable state.
+                let _ = sweep_snapshot_temps(dir);
+            } else {
+                discard_error = discard_saved_namespace(dir).error;
+            }
+        }
+        let snapshot_available = self.inner.snapshot_available();
+        let outcome = KernelRestartOutcome {
+            had_kernel,
+            had_snapshot,
+            snapshot_available,
+            discard_error,
+        };
+        // Only a torn-down kernel is reported: a restart with no running
+        // kernel must not tell the model it lost one.
+        if had_kernel {
+            self.note_kernel_restart(KernelRestartNote {
+                mode,
+                had_snapshot,
+                snapshot_available,
+                discard_failed: outcome.discard_error.is_some(),
+            });
+        }
+        outcome
+    }
+
+    /// Shared handle to the detached-completion residency counter and its release notifier.
+    #[must_use]
+    pub fn pending_detached_completions_handle(
+        &self,
+    ) -> Arc<crate::kernel::shared::PendingDetachedCompletions> {
+        Arc::clone(&self.inner.pending_detached_completions)
+    }
+
+    /// The restart the next foreground result must report, when a kernel was
+    /// torn down: exactly one foreground result names the restart.
     #[allow(clippy::must_use_candidate)] // the read is a take, not a pure query
-    pub fn take_kernel_restart_note(&self) -> bool {
-        self.inner
-            .restart_note_pending
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    pub fn take_kernel_restart_note(&self) -> Option<KernelRestartNote> {
+        owner::lock(&self.inner.restart_note).take()
     }
 
     /// The session's live background kernel work: detached cells awaiting
@@ -277,6 +445,12 @@ impl IpythonKernelProvisioner {
             + self
                 .manager()
                 .map_or(0, |manager| manager.background_bash_handle_count())
+    }
+
+    #[must_use]
+    pub fn pending_awaited_bash_snapshots(&self) -> usize {
+        self.manager()
+            .map_or(0, |manager| manager.pending_awaited_bash_snapshots())
     }
 
     /// The Python skills pre-imported at kernel bootstrap.
@@ -535,7 +709,7 @@ async fn start_kernel(
         .options
         .snapshot_dir
         .as_ref()
-        .is_some_and(|dir| snapshot_path_in(dir).exists());
+        .is_some_and(snapshot_available_in);
     let result = start_kernel_impl(inner, boot).await;
     if let Some(report) = &inner.options.on_bootstrap_result {
         report(KernelBootstrapStats {
@@ -677,11 +851,24 @@ async fn start_kernel_impl(
     // bootstrap then overwrites live handles (rlm, skills) on top of anything restored.
     let mut pending_restore: Option<RestoreResult> = None;
     let mut snapshot_existed = false;
+    // A reset set this before killing the old kernel: it must start empty even
+    // if deleting the saved file raced a snapshot write. Keep the flag across
+    // failed boots; only a successful boot consumes the reset.
+    let skip_restore = inner
+        .skip_restore_next_boot
+        .load(std::sync::atomic::Ordering::SeqCst);
     if let Some(dir) = &snapshot_dir {
-        snapshot_existed = snapshot_path_in(dir).exists();
-        boot.emit("Restoring Python state...").await;
-        let restore = manager.restore_state().await;
+        // A killed writer's staged temps are dead weight, never restorable state.
+        let _ = sweep_snapshot_temps(dir);
+        // This boot is the first moment no writer of the killed kernel can
+        // recreate the payload, so a reset whose deletion could not finish is
+        // retried and its tombstone cleared here. A failed retry keeps both the
+        // tombstone and the empty start.
+        let _ = complete_pending_discard(dir);
+        snapshot_existed = !skip_restore && snapshot_available_in(dir);
         if snapshot_existed {
+            boot.emit("Restoring Python state...").await;
+            let restore = manager.restore_state().await;
             pending_restore = Some(restore.unwrap_or_default());
         }
     }
@@ -716,6 +903,11 @@ async fn start_kernel_impl(
             return Err(anyhow!("Kernel provisioner disposed during startup"));
         }
         Ok(bootstrap) if bootstrap.status == ExecuteStatus::Ok => {
+            if skip_restore {
+                inner
+                    .skip_restore_next_boot
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
             if snapshot_existed {
                 // The just-restored namespace is fresh: the debounced
                 // auto-snapshot would rewrite identical content.

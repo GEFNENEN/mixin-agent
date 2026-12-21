@@ -15,7 +15,8 @@ use crate::mode::{AppMode, MissingSubsystem, RunOptions};
 use pa_agent::stream::{LlmContext, StreamFn, StreamRequestOptions};
 use pa_core::session_engine::goal_continuation::{ContinuationTrigger, GoalContinuationDecision};
 use pa_core::session_engine::provider_adapter::{
-    json_round_trip, map_thinking_level, stream_once, switchable_stream_fn, ProviderTarget,
+    image_downgrade_hook, json_round_trip, map_thinking_level,
+    stream_once_with_image_downgrade_hook, switchable_stream_fn, ProviderTarget,
 };
 use pa_core::session_engine::session_events::agent_event_json;
 
@@ -269,8 +270,14 @@ pub(crate) fn headless_daemon_create(
     if let Some(thinking) = config.thinking {
         create_config["thinking"] = serde_json::json!(thinking.wire_name());
     }
+    if let Some(effort) = config.subagent_effort {
+        create_config["subagentEffort"] = serde_json::json!(effort.wire_name());
+    }
     if let Some(system_prompt) = &config.system_prompt {
         create_config["systemPrompt"] = serde_json::json!(system_prompt);
+    }
+    if !config.prepend_system_prompt.is_empty() {
+        create_config["prependSystemPrompt"] = serde_json::json!(config.prepend_system_prompt);
     }
     if !config.append_system_prompt.is_empty() {
         create_config["appendSystemPrompt"] = serde_json::json!(config.append_system_prompt);
@@ -328,11 +335,29 @@ pub(crate) fn headless_daemon_create(
 }
 
 fn run_rpc_mode(options: &RunOptions) -> Result<i32, String> {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    rt.block_on(rpc_mode_main(options))
+    // The RPC future chain is deep enough that a debug build overflows a
+    // Windows main thread's default 1 MiB stack (Unix defaults to 8 MiB)
+    // before the first response; drive the runtime on a thread with the
+    // Unix-sized stack instead.
+    let options = options.clone();
+    let worker = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())?;
+            rt.block_on(rpc_mode_main(&options))
+        })
+        .map_err(|error| format!("could not start the rpc mode thread: {error}"))?;
+    worker.join().map_err(|panic| {
+        let reason = panic
+            .downcast_ref::<&str>()
+            .map(|message| (*message).to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic".to_string());
+        format!("the rpc mode thread panicked: {reason}")
+    })?
 }
 
 async fn rpc_mode_main(options: &RunOptions) -> Result<i32, String> {
@@ -423,10 +448,22 @@ fn rpc_engine_factory(options: &RunOptions) -> pa_daemon::rpc::session::RpcEngin
                     let lease = if *reuse_lease {
                         None
                     } else {
-                        Some(session_open_guard(
-                            options.daemon_socket.as_deref(),
-                            session_path,
-                        )?)
+                        // The guard dials the daemon socket through the
+                        // blocking transport and takes the session lease, so
+                        // it must run off the async worker: on Windows a
+                        // nested `Runtime::block_on` in the connect path
+                        // panics the RPC runtime (discussion #4594).
+                        let socket = options.daemon_socket.clone();
+                        let guarded_path = session_path.clone();
+                        Some(
+                            tokio::task::spawn_blocking(move || {
+                                session_open_guard(socket.as_deref(), &guarded_path)
+                            })
+                            .await
+                            .map_err(|error| {
+                                format!("the session open guard task failed: {error}")
+                            })??,
+                        )
                     };
                     let manager = open_session_file(session_path, &session_dir, &cwd, None)?;
                     // The replacement ADOPTS the opened session's own cwd: tools,
@@ -475,6 +512,8 @@ impl From<HeadlessEngine> for pa_daemon::rpc::session::RpcEngineHandle {
                 .rpc_bash_wake
                 .expect("the RPC embedding builds its background-bash wake handle"),
             session_lease: None,
+            cron_store: parts.cron_store,
+            cron_active_session_id: parts.cron_active_session_id,
         }
     }
 }
@@ -529,9 +568,9 @@ async fn print_mode_main(
     // `print` or `json`: the telemetry execution mode is the app mode (TS
     // main.ts `executionMode: appMode`).
     crate::telemetry_notice::print_if_due(&options.config);
-    let (session_manager, opened_lease) = select_session_manager_with_lease(options)?;
+    let (session_manager, opened_lease) = select_session_manager_with_lease(options).await?;
     *lease = opened_lease;
-    let session_manager = session_manager.unwrap_or_else(|| {
+    let mut session_manager = session_manager.unwrap_or_else(|| {
         pa_core::session::manager::SessionManager::in_memory(&options.config.cwd)
     });
     // The print root's inline-subagent node: the quiescence drive, the
@@ -539,6 +578,9 @@ async fn print_mode_main(
     // script (when scripted) rides the recipe down to every child.
     let faux = faux_script_env()?;
     let root_node = crate::print_rlm::root_node(options, &session_manager, faux.clone());
+    if let Some(board_path) = &root_node.board_path {
+        session_manager.set_ephemeral_board_path(board_path.clone());
+    }
     let headless = build_engine(
         options,
         faux.as_ref(),
@@ -570,6 +612,17 @@ async fn print_mode_main(
     // No inline descendant outlives the print process: kernels get their
     // final snapshot, drivers join, runs abort (every exit path).
     crate::print_rlm::dispose_inline_subagents(&root_node).await;
+    // The root's own kernel leaves the same way (T-0327): the run no
+    // longer waits out a lingering background `bash()` handle, and the
+    // graceful protocol shutdown is what kills its process group — a
+    // bare Drop kill would leak the detached process the model left
+    // behind (the daemonless host sets no orphan journal for the reaper).
+    engine.dispose_kernel().await;
+    // The `--no-session` root minted the tree's board path; its inline
+    // descendants are disposed above, so the board directory goes with it.
+    if let Some(board_path) = &root_node.board_path {
+        pa_core::session_engine::swarm_board::remove_ephemeral_board_dir(board_path);
+    }
     exit
 }
 
@@ -628,6 +681,9 @@ pub(crate) struct ChildEngineOverrides {
     pub node: std::sync::Arc<crate::print_rlm::InlineSessionNode>,
     pub lane: ChildLane,
     pub thinking: pa_types::ai::ModelThinkingLevel,
+    /// The child's delegation effort: the spawn override or the parent's
+    /// effort stepped down.
+    pub subagent_effort: Option<pa_types::ai::SubagentEffort>,
     pub semantic_parent_session_id: Option<String>,
     pub spawned_by_request_id: Option<String>,
     /// The spawn carried a factory run tag.
@@ -741,6 +797,12 @@ pub(crate) struct HeadlessEngine {
     /// The RPC mode's background-bash wake handle; `None` for the print
     /// embeddings (their wake is the node's activity notify).
     pub(crate) rpc_bash_wake: Option<Arc<Notify>>,
+    /// The RPC mode's session cron store: `None` for print/child builds
+    /// (their kernel heartbeat host handlers stay unregistered).
+    pub(crate) cron_store: Option<Arc<pa_core::cron::store::AgentCronJobStore>>,
+    /// The identity kernel-created heartbeats bind to; `None` when no
+    /// cron store is wired.
+    pub(crate) cron_active_session_id: Option<String>,
 }
 
 /// Transfer the opened lease to its mode before fallible engine assembly.
@@ -754,7 +816,7 @@ async fn build_headless_engine_parts(
     // back behind onboarding; `--list-models` never reaches this
     // assembly, matching the TS exit before its diagnostics report).
     crate::telemetry_notice::print_if_due(&options.config);
-    let (session_manager, opened_lease) = select_session_manager_with_lease(options)?;
+    let (session_manager, opened_lease) = select_session_manager_with_lease(options).await?;
     *lease = opened_lease;
     build_engine(
         options,
@@ -770,7 +832,7 @@ async fn build_headless_engine_parts(
 
 /// The session-manager selection every engine build shares, returning the opened session's runtime
 /// lease.
-fn select_session_manager_with_lease(
+async fn select_session_manager_with_lease(
     options: &RunOptions,
 ) -> Result<
     (
@@ -782,7 +844,14 @@ fn select_session_manager_with_lease(
     if options.session.no_session {
         return Ok((None, None));
     }
-    let (manager, lease) = build_session_manager_with_lease(options)?;
+    // Resume selection runs the synchronous open guard (a blocking daemon
+    // probe plus the lease acquisition); run it off the async worker so the
+    // blocking transport never nests inside the runtime (discussion #4594).
+    let options = options.clone();
+    let (manager, lease) =
+        tokio::task::spawn_blocking(move || build_session_manager_with_lease(&options))
+            .await
+            .map_err(|error| format!("the session selection task failed: {error}"))??;
     Ok((Some(manager), lease))
 }
 
@@ -842,8 +911,7 @@ pub(crate) async fn build_headless_engine_with(
     } else {
         // While an episode is armed the stream serves THIS target, so a concurrent
         // `set_model` picker write cannot redirect an in-flight routed turn.
-        let armed_target: std::sync::Arc<std::sync::Mutex<Option<ProviderTarget>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(None));
+        let armed_target: ProviderTargetSlot = std::sync::Arc::new(std::sync::RwLock::new(None));
         let stream_fn = route_authoritative_stream_fn(
             std::sync::Arc::clone(&provider_target),
             std::sync::Arc::clone(&armed_target),
@@ -907,6 +975,52 @@ pub(crate) async fn build_headless_engine_with(
     // ledger-less but the request ids still go on the wire.
     let session_manager = session_manager
         .unwrap_or_else(|| pa_core::session::manager::SessionManager::in_memory(&config.cwd));
+    // The RPC embedding owns a session cron store so the kernel's
+    // `rlm_heartbeat.*` host handlers register and the RPC scheduler can
+    // fire the jobs they create. Print/child embeddings keep the
+    // daemonless behavior (no heartbeat bridge).
+    let (cron_wiring, cron_store, cron_active_session_id) = match embedding {
+        HeadlessEmbedding::Rpc { .. } => match session_manager.get_session_artifact_dir() {
+            Some(artifact_dir) => {
+                let session_id = session_manager.get_session_id().to_string();
+                let binding = pa_core::session_engine::runtime_wiring::KernelCronBinding {
+                    active_session_id: session_id.clone(),
+                    session_id: session_id.clone(),
+                    session_file: session_manager
+                        .get_session_file()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_default(),
+                    cwd: session_manager.get_cwd().display().to_string(),
+                };
+                let store = pa_core::cron::store::AgentCronJobStore::for_session_artifacts();
+                store.register_session_artifact(&binding.session_id, &artifact_dir);
+                let store = std::sync::Arc::new(store);
+                // Move any persisted jobs onto the RPC connection's live
+                // identity (the same rebind the daemon worker performs).
+                if !binding.session_file.is_empty() {
+                    let store_binding = pa_core::cron::store::SessionBinding {
+                        active_session_id: binding.active_session_id.clone(),
+                        session_id: binding.session_id.clone(),
+                        session_file: binding.session_file.clone(),
+                        cwd: binding.cwd.clone(),
+                    };
+                    let _ = store.rebind_session_jobs(&store_binding);
+                }
+                let wiring = pa_core::session_engine::runtime_wiring::KernelCronWiring {
+                    store: std::sync::Arc::clone(&store),
+                    binding: Some(binding),
+                    // No scheduler to wake here: the RPC cron task polls the
+                    // store and reschedules its timer.
+                    mutation_hook: None,
+                };
+                (Some(wiring), Some(store), Some(session_id))
+            }
+            // `--no-session` has no artifact partition to persist a
+            // heartbeat into: keep the daemonless surface.
+            None => (None, None, None),
+        },
+        HeadlessEmbedding::Root { .. } | HeadlessEmbedding::Child(_) => (None, None, None),
+    };
     let HeadlessEmbeddingFields {
         rlm_subagent_host,
         extra_host_handlers,
@@ -918,7 +1032,7 @@ pub(crate) async fn build_headless_engine_with(
         on_late_sent_agent_message,
         kernel_ready_gate,
     } = headless_embedding_fields(embedding);
-    let (semantic_edges, thinking_level) = match embedding {
+    let (semantic_edges, thinking_level, subagent_effort) = match embedding {
         HeadlessEmbedding::Child(overrides) => (
             Some(
                 pa_core::session_engine::semantic_edges::SemanticEdgeIdentity {
@@ -933,6 +1047,7 @@ pub(crate) async fn build_headless_engine_with(
                 },
             ),
             Some(pa_core::session_engine::provider_adapter::map_thinking_level(overrides.thinking)),
+            overrides.subagent_effort,
         ),
         HeadlessEmbedding::Root { .. } | HeadlessEmbedding::Rpc { .. } => (
             Some(
@@ -947,6 +1062,7 @@ pub(crate) async fn build_headless_engine_with(
                 },
             ),
             Some(resolve_thinking_level(config, &model)),
+            resolve_subagent_effort(config),
         ),
     };
     let engine = pa_core::session_engine::engine::create_session(
@@ -954,7 +1070,8 @@ pub(crate) async fn build_headless_engine_with(
             cell_wake: None,
             on_background_cell: None,
             on_late_sent_agent_message,
-            cron_store: None,
+            board_post_hook: None,
+            cron_store: cron_wiring,
             semantic_edges,
             telemetry,
             steering_mode,
@@ -964,9 +1081,11 @@ pub(crate) async fn build_headless_engine_with(
             mcp_manager: Some(mcp_manager),
             model: Some(agent_model),
             thinking_level,
+            subagent_effort,
             stream_fn: Some(stream_fn),
             tools: builtin_tools(&config.cwd),
             custom_system_prompt: config.system_prompt.clone(),
+            prepend_system_prompt: config.prepend_system_prompt.clone(),
             prompt_guidelines: config.append_system_prompt.clone(),
             session_manager: Some(session_manager),
             extra_host_handlers,
@@ -1017,6 +1136,8 @@ pub(crate) async fn build_headless_engine_with(
         api_key: resolved.api_key,
         provider_target,
         rpc_bash_wake,
+        cron_store,
+        cron_active_session_id,
     })
 }
 
@@ -1024,14 +1145,15 @@ pub(crate) async fn build_headless_engine_with(
 /// `set_model` picker write to the slot lands only when the settle clears it.
 fn route_authoritative_stream_fn(
     provider_target: ProviderTargetSlot,
-    armed_target: std::sync::Arc<std::sync::Mutex<Option<ProviderTarget>>>,
+    armed_target: ProviderTargetSlot,
 ) -> StreamFn {
     std::sync::Arc::new(
         move |_requested: AgentModel, context: LlmContext, options: StreamRequestOptions| {
             let armed = armed_target
-                .lock()
+                .read()
                 .expect("armed image target lock")
                 .clone();
+            let used_armed = armed.is_some();
             let target = armed
                 .or_else(|| {
                     provider_target
@@ -1046,8 +1168,22 @@ fn route_authoritative_stream_fn(
                 service_tier,
                 headers,
             } = target;
+            let served_slot = if used_armed {
+                &armed_target
+            } else {
+                &provider_target
+            };
+            let on_image_downgrade = Some(image_downgrade_hook(served_slot, &model));
             Box::pin(async move {
-                stream_once(&model, api_key, service_tier, headers, context, options)
+                stream_once_with_image_downgrade_hook(
+                    &model,
+                    api_key,
+                    service_tier,
+                    headers,
+                    context,
+                    options,
+                    on_image_downgrade,
+                )
             })
         },
     )
@@ -1059,9 +1195,7 @@ fn headless_image_model_router(
     provider_target: &std::sync::Arc<
         std::sync::RwLock<Option<pa_core::session_engine::provider_adapter::ProviderTarget>>,
     >,
-    armed_target: std::sync::Arc<
-        std::sync::Mutex<Option<pa_core::session_engine::provider_adapter::ProviderTarget>>,
-    >,
+    armed_target: ProviderTargetSlot,
     cwd: std::path::PathBuf,
     agent_dir: std::path::PathBuf,
     session_model: pa_types::ai::Model,
@@ -1159,13 +1293,13 @@ fn headless_image_model_router(
                     model: resolved.model.clone(),
                     service_tier: resolved.service_tier,
                 };
-                *armed_to.lock().expect("armed-to lock") = Some(target.clone());
+                *armed_to.write().expect("armed-to lock") = Some(target.clone());
                 *provider_target.write().expect("provider target lock") = Some(target);
             } else {
                 // Restore the captured session target ONLY when the slot still holds the routed
                 // target the arm wrote.
                 let captured = armed_from.lock().expect("armed-from lock").take();
-                let routed = armed_to.lock().expect("armed-to lock").take();
+                let routed = armed_to.write().expect("armed-to lock").take();
                 let current = provider_target
                     .read()
                     .expect("provider target lock")
@@ -1339,11 +1473,22 @@ async fn select_model(
         })
         .collect();
     pa_core::models::find_preferred_default_model(&candidates, &live_models)
-        .or_else(|| candidates.first().cloned())
+        .or_else(|| pa_core::models::first_fallback_model(&candidates))
         .ok_or_else(|| match flag_provider {
             Some(provider) => format!("No available models for provider \"{provider}\". Check models.json and provider authentication."),
             None => "No authenticated models available. Configure a provider or select a model explicitly.".to_string(),
         })
+}
+
+/// The session's delegation effort: the `--subagent-effort` flag, else the
+/// settings default. Unset stays unset — no prompt layer, no inheritance.
+pub(crate) fn resolve_subagent_effort(
+    config: &crate::mode::RuntimeConfig,
+) -> Option<pa_types::ai::SubagentEffort> {
+    let settings = pa_core::settings::SettingsManager::create(&config.cwd, &config.agent_dir);
+    config
+        .subagent_effort
+        .or_else(|| settings.get_default_subagent_effort())
 }
 
 /// Resolve the session thinking level: the CLI flag, then the settings
@@ -1522,7 +1667,22 @@ fn session_open_guard(
     session_path: &std::path::Path,
 ) -> Result<pa_daemon::lease::SessionLease, String> {
     let socket = crate::interactive_mode::resolve_socket_path(socket_path);
-    if let Ok(mut client) = crate::daemon_client::DaemonClient::connect(&socket) {
+    let session_path = session_path.to_path_buf();
+    // The Windows blocking pipe client owns a private Tokio runtime and calls
+    // `Runtime::block_on`. `--mode rpc --resume` reaches this guard from inside
+    // the RPC runtime, and nesting those runtimes panics before the daemon
+    // probe can answer. Run the whole probe on a plain thread so its private
+    // runtime is the only one on that thread.
+    std::thread::spawn(move || session_open_guard_blocking(&socket, &session_path))
+        .join()
+        .map_err(|_| "Session open guard thread panicked".to_string())?
+}
+
+fn session_open_guard_blocking(
+    socket: &std::path::Path,
+    session_path: &std::path::Path,
+) -> Result<pa_daemon::lease::SessionLease, String> {
+    if let Ok(mut client) = crate::daemon_client::DaemonClient::connect(socket) {
         let list = client
             .request(pa_types::daemon::DaemonCommand::List {
                 id: None,
@@ -1635,7 +1795,22 @@ pub(crate) async fn run_prompts_and_emit(
     options: &RunOptions,
     root_node: &std::sync::Arc<crate::print_rlm::InlineSessionNode>,
 ) -> Result<i32, String> {
-    let mut boundary = crate::print_boundary::TurnBoundary::new(options.app_mode == AppMode::Json);
+    let json_mode = options.app_mode == AppMode::Json;
+    // The provider auto-retry wiring every admitted turn runs under — the
+    // daemon engine's shared loop (`run_turn_with_auto_retry`), so a
+    // transient HTTP 429/5xx backs off instead of failing the run — with
+    // the Ctrl-C watcher that keeps an interrupt during a backoff
+    // immediate.
+    let auto_retry = crate::print_auto_retry::PrintAutoRetry::from_settings(
+        &options.config.cwd,
+        &options.config.agent_dir,
+        model,
+        json_mode,
+    );
+    let retry_cancel = std::sync::Arc::new(crate::print_auto_retry::PrintRetryCancel::new());
+    retry_cancel.arm_ctrl_c(engine.session.agent());
+    let mut boundary = crate::print_boundary::TurnBoundary::new(json_mode)
+        .with_auto_retry(auto_retry, retry_cancel);
     let exit = run_prompts(
         engine,
         model,
@@ -1767,21 +1942,39 @@ async fn run_prompts(
         boundary
             .run_pre_turn(engine, model, api_key.clone())
             .await?;
-        engine
-            .session
-            .prompt_with_images(
-                prompt,
-                images,
-                pa_core::session_engine::PromptOptions::default(),
+        // The prompt runs under the shared auto-retry loop: a transient
+        // provider failure backs off and re-issues the turn instead of
+        // failing the run (the daemon engine's contract, wired into the
+        // daemonless print path).
+        let settled = boundary
+            .auto_retry()
+            .run_turn(
+                engine,
+                crate::print_auto_retry::TurnAdmission::Prompt {
+                    text: prompt,
+                    images,
+                    options: pa_core::session_engine::PromptOptions::default(),
+                },
+                boundary.retry_cancel(),
             )
             .await
             .map_err(|error| format!("{error:#}"))?;
-        engine.session.agent().wait_for_idle().await;
+        // A cancelled turn (a Ctrl-C that aborted the run or cancelled a
+        // retry backoff) ends the prompt loop: the settled aborted row
+        // answers the run, and the later prompts never start.
+        if settled.stop_reason == pa_agent::types::StopReason::Aborted
+            || boundary.retry_cancel().is_cancelled()
+        {
+            break 'prompts;
+        }
         boundary
             .run_at_settled_turn(engine, model, api_key.clone())
             .await?;
         goal.drive_boundary(engine, boundary, model, api_key.clone())
             .await?;
+        if boundary.retry_cancel().is_cancelled() {
+            break 'prompts;
+        }
         // The autonomous arm runs only when the goal does not own the boundary (the goal arm takes
         // exclusive priority).
         if !engine.goal_owns_continuation_wakeup().await {
@@ -1791,6 +1984,9 @@ async fn run_prompts(
                 .drive_boundary(engine, boundary, model, api_key.clone())
                 .await
                 .map_err(|error| format!("{error:#}"))?;
+            if boundary.retry_cancel().is_cancelled() {
+                break 'prompts;
+            }
         }
     }
     // The rejected prompt wait: print the raw command error to stderr and
@@ -1814,6 +2010,11 @@ async fn run_prompts(
     // the boundary drain runs whatever turns it drained armed — a
     // threshold continuation, a budget steer, more descendants.
     loop {
+        // A Ctrl-C that cancelled a retry backoff stops the deferred work
+        // too: no continuation turn starts after the user asked to stop.
+        if boundary.retry_cancel().is_cancelled() {
+            break;
+        }
         if crate::print_rlm::drive_to_quiescence(
             root_node,
             engine,
@@ -2087,9 +2288,8 @@ mod tests {
         let session_model = fixture_model("session-model");
         let provider_target =
             std::sync::Arc::new(std::sync::RwLock::new(Some(target(session_model.clone()))));
-        let armed_target: std::sync::Arc<
-            std::sync::Mutex<Option<pa_core::session_engine::provider_adapter::ProviderTarget>>,
-        > = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let armed_target: super::ProviderTargetSlot =
+            std::sync::Arc::new(std::sync::RwLock::new(None));
         let router = super::headless_image_model_router(
             &provider_target,
             std::sync::Arc::clone(&armed_target),

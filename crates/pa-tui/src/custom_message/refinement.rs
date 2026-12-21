@@ -16,7 +16,7 @@ pub(crate) fn refinement_outcome_entries(message: &Value, details: &Value) -> Ve
     let summary = details.get("summary").and_then(Value::as_str);
     let scope_ok = matches!(
         details.get("scope").and_then(Value::as_str),
-        Some("local" | "global")
+        Some("local" | "project" | "global")
     );
     let edits = details.get("edits").and_then(Value::as_array);
     let valid = message.get("content").is_some_and(Value::is_string)

@@ -13,10 +13,19 @@ use super::{
     SupervisorChildSessions, Value,
 };
 use crate::engine::SessionEngine as _;
+use pa_core::session_engine::agent_messaging::{
+    AgentFamilyRelationship, AgentMessageController, AgentMessageSendInput,
+};
 
 /// The instruction the floor appends to a bare skill invocation: ask what
 /// the user wants first, never an imperative to execute.
 pub(crate) const BARE_SKILL_INVOCATION_INSTRUCTION: &str = "The user invoked this skill with no task text - ask what they want before executing any protocol inside it.";
+
+/// How long an agent-initiated restart waits for the requesting cell to settle
+/// before it tears the kernel down anyway. The reply is already on its way to
+/// the kernel; this window is the cell finishing its work so its tool result
+/// exists before the kernel dies.
+const RESTART_SETTLE_TIMEOUT_MS: u64 = 30_000;
 
 impl AgentSessionEngine {
     /// Build the engine: the shared async runtime, the model selection
@@ -94,6 +103,17 @@ impl AgentSessionEngine {
             )
         });
         let oauth_user_servers = std::sync::Arc::clone(&user_servers);
+        // The default per-call MCP limit (`mcpCallTimeoutMs`), re-read on every
+        // resolve like `mcpServers`; MCP settings are user/global only.
+        let timeout_cwd = std::sync::Arc::clone(&cwd);
+        let timeout_agent_dir = agent_dir.clone();
+        let get_default_call_timeout_ms: Box<dyn Fn() -> Option<u64> + Send + Sync> =
+            Box::new(move || {
+                let cwd = timeout_cwd.read().expect("engine cwd lock").clone();
+                pa_core::settings::SettingsManager::create(&cwd, &timeout_agent_dir)
+                    .global_settings()
+                    .mcp_call_timeout_ms
+            });
         let mcp = pa_core::mcp::McpManager::new(pa_core::mcp::McpManagerOptions {
             auth_storage: pa_core::auth::AuthStorage::create_with_oauth(
                 &agent_dir,
@@ -113,6 +133,7 @@ impl AgentSessionEngine {
                     .clone()
                     .unwrap_or_default()
             })),
+            get_default_call_timeout_ms: Some(get_default_call_timeout_ms),
             remote_source: None,
             probe_override: None,
         });
@@ -131,6 +152,7 @@ impl AgentSessionEngine {
             runtime,
             config,
             mcp,
+            last_turn_error: std::sync::Mutex::new(None),
             late_agent_message_sink: std::sync::Mutex::new(None),
             goal_budget_crossed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             goal_input_probe: std::sync::Mutex::new(None),
@@ -140,18 +162,26 @@ impl AgentSessionEngine {
             bash_consumed_sink: std::sync::Mutex::new(None),
             inbox: std::sync::Mutex::new(None),
             inbox_read_hook: std::sync::Mutex::new(None),
+            inbox_router: std::sync::Arc::new(
+                pa_core::session_engine::inbox::InboxRouter::default(),
+            ),
+            inbox_routing: std::sync::Mutex::default(),
             goal_queue_purge: std::sync::Mutex::new(None),
             background_skip_wake_armed: std::sync::atomic::AtomicBool::new(false),
             stale_goal_terminal_pending: std::sync::Mutex::new(None),
+            turn_abort_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             queue_modes,
             registered_jobs_probe: std::sync::Mutex::new(None),
             session_file,
+            board_path: std::sync::Mutex::new(None),
             selection: std::sync::RwLock::new(selection.clone()),
+            request_max_tokens: std::sync::RwLock::new(None),
             restored_model: std::sync::Mutex::new(None),
             model_resolution_warning: std::sync::Mutex::default(),
             startup_is_continuing: std::sync::atomic::AtomicBool::new(false),
             initial_selection: std::sync::RwLock::new(selection),
             effective_thinking: std::sync::RwLock::new(None),
+            subagent_effort: std::sync::RwLock::new(None),
             service_tier: std::sync::RwLock::new(None),
             transport: std::sync::Arc::new(std::sync::RwLock::new(
                 pa_core::settings::TransportSetting::Auto,
@@ -162,6 +192,7 @@ impl AgentSessionEngine {
             threshold_checks_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                 false,
             )),
+            too_short_skip_snapshot: std::sync::Mutex::new(None),
             session_build: tokio::sync::Mutex::new(()),
             pending_branch: std::sync::Mutex::new(None),
             prompt_context_boundary: std::sync::Mutex::new(None),
@@ -169,8 +200,10 @@ impl AgentSessionEngine {
             request_auth_oauth: std::sync::Arc::new(pa_core::auth::ProviderOAuth::new()),
             request_auth_registry: std::sync::Mutex::new(None),
             selection_api_key_provider: std::sync::RwLock::new(None),
+            request_api_key_override: std::sync::RwLock::new(None),
             image_route: std::sync::Mutex::new(None),
-            reload_lock: std::sync::Mutex::new(()),
+            reload_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
+            model_switch_generation: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             own_summary: std::sync::Arc::new(std::sync::Mutex::new(None)),
             create_resources: std::sync::RwLock::default(),
             autonomous: std::sync::Arc::new(tokio::sync::Mutex::new(
@@ -180,6 +213,8 @@ impl AgentSessionEngine {
             children,
             refine_flights: std::sync::Mutex::default(),
             pending_refine_outcomes: std::sync::Mutex::default(),
+            refine_outcomes_owed: std::sync::atomic::AtomicUsize::new(0),
+            refine_idle_notify: std::sync::Mutex::new(None),
             refine_spawn_lock: tokio::sync::Mutex::new(()),
             usage_store: std::sync::Mutex::new(None),
             quota_park: std::sync::Arc::new(std::sync::Mutex::new(None)),
@@ -188,6 +223,8 @@ impl AgentSessionEngine {
             autonomous_driver_default: std::sync::atomic::AtomicBool::new(true),
             held_autonomous_continuation: std::sync::Mutex::new(None),
             autonomous_admission: std::sync::Mutex::new(None),
+            stalled_run_notice: std::sync::Mutex::new(None),
+            stalled_run_announced: std::sync::atomic::AtomicBool::new(false),
             autonomous_awaits_rlm_work: std::sync::atomic::AtomicBool::new(false),
             self_weak: std::sync::Mutex::new(None),
             autonomous_queue_purge: std::sync::Mutex::new(None),
@@ -204,6 +241,7 @@ impl AgentSessionEngine {
             auto_compaction_abort: std::sync::Mutex::new(None),
             compaction_summary_sink: std::sync::Mutex::new(None),
             progress_note_emit: std::sync::Mutex::new(None),
+            roster_push_hook: std::sync::Mutex::new(None),
             model_refusal_telemetry,
             semantic_identity: std::sync::Mutex::new(None),
         };
@@ -331,6 +369,28 @@ impl AgentSessionEngine {
             .progress_note_emit
             .lock()
             .expect("progress note emit lock") = Some(emit);
+    }
+
+    /// Installs the worker's roster push hook (the queue collapses
+    /// bursts, so the callback may fire freely).
+    ///
+    /// # Panics
+    ///
+    /// Panics when the hook slot's mutex is poisoned.
+    pub fn set_roster_push_hook(&self, hook: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        *self.roster_push_hook.lock().expect("roster push hook lock") = Some(hook);
+    }
+
+    /// Fire the installed roster push hook (a no-op when unset).
+    pub(crate) fn fire_roster_push_hook(&self) {
+        let hook = self
+            .roster_push_hook
+            .lock()
+            .expect("roster push hook lock")
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// The stale-row guard's deferred durable write: the terminal row
@@ -618,6 +678,20 @@ impl AgentSessionEngine {
             return;
         };
         drop(manager);
+        if !self.park_policy().pause_until_reset {
+            // Opt-out overrides any persisted park: cancel a still-pending wake
+            // (leaving already-fired jobs intact) and only record the clear once
+            // no active wake remains.
+            let wake_cleared = persisted
+                .job_id
+                .as_deref()
+                .is_none_or(|job_id| self.cancel_quota_resume_job(job_id));
+            if wake_cleared {
+                self.append_quota_resume_entry_for(Some(persistence), "disabled")
+                    .await;
+            }
+            return;
+        }
         let now_ms = crate::util::now_ms();
         if persisted.resume_at_ms <= now_ms {
             // The wake time passed: the durable wake job owns the resume.
@@ -626,15 +700,25 @@ impl AgentSessionEngine {
         // A missing wake job is rebuilt and recorded for the next restart;
         // a user-cancelled one is honored by leaving the session unparked.
         let job_id = match &persisted.job_id {
-            Some(job_id) if self.quota_wake_job_active(job_id) => persisted.job_id.clone(),
-            Some(job_id)
-                if self.cron_wiring().is_some_and(|wiring| {
-                    wiring.store.list().iter().any(|job| &job.id == job_id)
-                }) =>
-            {
-                return;
-            }
-            Some(_) | None => self.create_quota_resume_job(persisted.resume_at_ms).await,
+            Some(job_id) => match self.cron_wiring() {
+                Some(wiring) => match wiring.store.try_list() {
+                    Ok(jobs) => match jobs.iter().find(|job| &job.id == job_id) {
+                        Some(job) if job.status == pa_core::cron::JobStatus::Active => {
+                            persisted.job_id.clone()
+                        }
+                        Some(_) => return,
+                        None => self.create_quota_resume_job(persisted.resume_at_ms).await,
+                    },
+                    Err(error) => {
+                        eprintln!(
+                            "pa-daemon: failed to read cron store during quota park restore; keeping persisted wake job: {error}"
+                        );
+                        persisted.job_id.clone()
+                    }
+                },
+                None => self.create_quota_resume_job(persisted.resume_at_ms).await,
+            },
+            None => self.create_quota_resume_job(persisted.resume_at_ms).await,
         };
         if job_id != persisted.job_id {
             // Write through the BUILT session (the installed slot is
@@ -677,6 +761,13 @@ impl AgentSessionEngine {
             .expect("prompt context boundary lock") = None;
         *self
             .quota_park
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        // The retired session's recorded turn error goes with it: a
+        // replacement session's summary must not keep reporting the
+        // previous session's `lastError` until its first turn settles.
+        *self
+            .last_turn_error
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         // The retired session's inbox goes with it: a replacement's
@@ -830,8 +921,16 @@ impl AgentSessionEngine {
         let options =
             pa_core::session_engine::slash_commands::parse_refine_command_options(&command.args)
                 .map_err(|error| anyhow::anyhow!(error))?;
+        let scope = if options.project {
+            pa_core::refinement::HarnessScope::Project
+        } else if options.global {
+            pa_core::refinement::HarnessScope::Global
+        } else {
+            pa_core::refinement::HarnessScope::Local
+        };
         let refine_options = pa_core::session_engine::refine::RefineOptions {
-            global: options.global,
+            scope: Some(scope),
+            global: scope == pa_core::refinement::HarnessScope::Global,
             instructions: options.instructions,
             rollback_id: options.rollback_id,
         };
@@ -859,6 +958,85 @@ impl AgentSessionEngine {
         self.selection.read().expect("model selection lock").clone()
     }
 
+    /// `rlm.restart_kernel`: schedule a kernel-only restart and answer before
+    /// the destructive stop. The kernel may be unable to run any cell, but a
+    /// responsive cell can still reach this handler; a hard-hung synchronous
+    /// cell cannot, so the UI command remains the guaranteed rescue.
+    fn register_restart_kernel_host_handler(&self, handlers: &mut HostRequestHandlers) {
+        let Some(weak) = self
+            .self_weak
+            .lock()
+            .expect("engine self-weak lock")
+            .clone()
+        else {
+            return;
+        };
+        handlers.register(
+            "restart_kernel",
+            pa_core::kernel::shared::host_handler(move |payload| {
+                let weak = weak.clone();
+                async move {
+                    let mode = payload
+                        .data
+                        .get("mode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("restore");
+                    let keep_snapshot = match mode {
+                        "restore" => true,
+                        "reset" => false,
+                        other => anyhow::bail!("unknown kernel restart mode: {other}"),
+                    };
+                    let mode = mode.to_string();
+                    let Some(engine) = weak.upgrade() else {
+                        anyhow::bail!("session engine is gone");
+                    };
+                    // The facts are read before the teardown, so the scheduled
+                    // reply answers the question the agent asked: was a kernel
+                    // actually running, and did a saved namespace exist?
+                    let status = engine.kernel_restart_status().await?;
+                    // The reply must reach the kernel before the kill, and the
+                    // requesting foreground cell must settle so its tool result
+                    // exists before the teardown. Backgrounded cells never delay
+                    // the restart; a foreground cell that keeps working still
+                    // loses to the restart it asked for, with a visible
+                    // kernel-shutdown result.
+                    tokio::spawn(async move {
+                        if let Some(manager) = engine.kernel_manager() {
+                            manager
+                                .wait_for_foreground_executions_to_settle(
+                                    std::time::Duration::from_millis(RESTART_SETTLE_TIMEOUT_MS),
+                                )
+                                .await;
+                        }
+                        let _ = engine.restart_kernel(keep_snapshot).await;
+                    });
+                    Ok(serde_json::json!({
+                        "scheduled": true,
+                        "mode": mode,
+                        "hadKernel": status.kernel_running,
+                        "hadSnapshot": status.snapshot_available,
+                    }))
+                }
+            }),
+        );
+    }
+
+    fn board_post_hook(&self) -> Option<pa_core::session_engine::swarm_board::BoardPostHook> {
+        let config = self.config.supervisor_link.as_ref()?;
+        let controller = Arc::new(LinkAgentMessageController::new(
+            Arc::clone(&self.link),
+            config.active_session_id.clone(),
+            config.worker_token.clone(),
+            Arc::clone(&self.own_summary),
+            self.children.clone(),
+        ));
+        Some(crate::board_mentions::worker_board_post_hook(
+            controller,
+            Arc::clone(&self.own_summary),
+            config.active_session_id.clone(),
+        ))
+    }
+
     /// Kernel host-request handlers for messaging and observation,
     /// routed through the supervisor link. `None` outside a daemon worker.
     fn extra_host_handlers(&self) -> Option<HostRequestHandlers> {
@@ -877,9 +1055,42 @@ impl AgentSessionEngine {
             self.children.clone(),
         ));
         let mut handlers = HostRequestHandlers::default();
-        register_agent_message_host_handlers(sender, &mut handlers);
+        register_agent_message_host_handlers(Arc::clone(&sender), &mut handlers);
         register_agent_observe_host_handlers(observer, &mut handlers);
         self.register_kernel_notice_host_handlers(&mut handlers);
+        self.register_restart_kernel_host_handler(&mut handlers);
+
+        // The stalled-run fallback: a subagent that exhausts its empty-reply
+        // retries tells the parent, so the run does not just go idle with
+        // nobody watching. Injected here because the supervisor-backed
+        // controller is the only address path to the parent.
+        if self.rlm_depth.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            let notice: crate::agent_engine::StalledRunNotice = Arc::new(move |text: String| {
+                let sender = Arc::clone(&sender);
+                Box::pin(async move {
+                    let family = sender.family().await?;
+                    let Some(parent) = family
+                        .iter()
+                        .find(|member| member.relationship == AgentFamilyRelationship::Parent)
+                    else {
+                        anyhow::bail!("no parent agent to notify");
+                    };
+                    sender
+                        .send_agent_message(AgentMessageSendInput {
+                            target: parent.id.clone(),
+                            message: text,
+                            receiver_role: Some(AgentFamilyRelationship::Parent),
+                            delivery_mode: None,
+                        })
+                        .await?;
+                    Ok(())
+                })
+            });
+            *self
+                .stalled_run_notice
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(notice);
+        }
         Some(handlers)
     }
 
@@ -916,8 +1127,28 @@ impl AgentSessionEngine {
     }
 
     async fn build_session(&self, model: &Model) -> anyhow::Result<CoreSessionEngine> {
-        let agent_model =
-            json_round_trip(model).ok_or_else(|| anyhow::anyhow!("model conversion failed"))?;
+        // A session-scoped output cap becomes the model's explicit max: the
+        // request builder then sends this value for every turn instead of the
+        // catalog budget, and the provider target carries the same capped
+        // model. The hidden review child is its only source today.
+        let mut effective_model = model.clone();
+        if let Some(max_tokens) = *self
+            .request_max_tokens
+            .read()
+            .expect("request max tokens lock")
+        {
+            // Never raise a model's own ceiling: a provider rejects a request
+            // above its advertised max. A model with no ceiling takes the
+            // configured budget unchanged.
+            effective_model.max_tokens = if effective_model.max_tokens == 0 {
+                max_tokens
+            } else {
+                max_tokens.min(effective_model.max_tokens)
+            };
+            effective_model.max_tokens_explicit = true;
+        }
+        let agent_model: pa_agent::types::Model = json_round_trip(&effective_model)
+            .ok_or_else(|| anyhow::anyhow!("model conversion failed"))?;
         // The live queue-delivery modes: read under a scoped lock (a std
         // guard must never ride the awaits below).
         let (steering_mode, follow_up_mode) = {
@@ -980,27 +1211,10 @@ impl AgentSessionEngine {
                 inner_stream_fn(model, context, options)
             });
         {
-            // The build's slot install serializes with the other slot
-            // writers' fence (`set_model`, the failover switch and
-            // restore, the image-route apply/clear): the lock is
-            // acquired by yielding, never by blocking this worker: the
-            // holders run synchronous store I/O, so a blocking acquire
-            // on an async path would stall the executor for that span.
-            let _reload_serialized = loop {
-                match self.reload_lock.try_lock() {
-                    Ok(guard) => break guard,
-                    Err(std::sync::TryLockError::WouldBlock) => {}
-                    // The poisoned error CARRIES the acquired guard (the
-                    // panicking holder is gone, the lock is free): recover
-                    // it — a fresh .lock() here would wait on the guard
-                    // this match's scrutinee still holds.
-                    Err(std::sync::TryLockError::Poisoned(poison)) => break poison.into_inner(),
-                }
-                // Park, never hot-spin: the lock's holders run
-                // synchronous store I/O, and yield_now would leave this
-                // task immediately runnable through all of it.
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            };
+            // The build's slot install serializes with the other model-state
+            // writers' fence (`set_model`, the failover switch and restore,
+            // the image-route apply/clear).
+            let _reload_serialized = self.reload_lock.lock().await;
             let mut target = self.provider_target.write().expect("provider target lock");
             // The daemon's only stream is the live-auth seam, which
             // re-resolves request auth on every provider call; the
@@ -1009,7 +1223,7 @@ impl AgentSessionEngine {
             *target = Some(ProviderTarget {
                 service_tier: *self.service_tier.read().expect("service tier lock"),
                 api_key: None,
-                model: model.clone(),
+                model: effective_model.clone(),
                 headers: None,
             });
         }
@@ -1071,6 +1285,14 @@ impl AgentSessionEngine {
                 ..Default::default()
             });
         }
+        if let Some(board_path) = self
+            .board_path
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            session_manager.set_ephemeral_board_path(board_path);
+        }
         if let Some(children) = &self.children {
             children.set_model(format!("{}/{}", model.provider, model.id));
         }
@@ -1121,6 +1343,12 @@ impl AgentSessionEngine {
                     if let Some(engine) = weak.upgrade() {
                         engine.retry_owed_goal_continuation();
                         engine.retry_owed_autonomous_continuation();
+                        // The settle also changed the roster-visible
+                        // background-work state (a bash job or detached
+                        // cell finished): push a fresh summary so the
+                        // TUI drops a stale "working" status when no
+                        // wake turn follows the completion.
+                        engine.fire_roster_push_hook();
                     }
                 }) as pa_core::kernel::shared::BackgroundWorkSettledCallback
             });
@@ -1142,6 +1370,7 @@ impl AgentSessionEngine {
             .lock()
             .expect("factory contract lock")
             .clone();
+        let subagent_effort = *self.subagent_effort.read().expect("subagent effort lock");
         pa_core::session_engine::engine::create_session(SessionEngineConfig {
             cell_wake: Some(std::sync::Arc::clone(&self.cell_wake)),
             on_background_cell: {
@@ -1171,10 +1400,12 @@ impl AgentSessionEngine {
             mcp_manager: Some(std::sync::Arc::clone(&self.mcp)),
             model: Some(agent_model),
             thinking_level: Some(map_thinking_level(self.effective_thinking())),
+            subagent_effort,
             stream_fn: Some(stream_fn),
             // Model tools: `python_repl` only; the engine adds the kernel-backed `python_repl` tool itself.
             tools: vec![],
             custom_system_prompt: create_resources.system_prompt,
+            prepend_system_prompt: create_resources.prepend_system_prompt,
             prompt_guidelines: create_resources.append_system_prompt,
             session_manager: Some(session_manager),
             extra_host_handlers: self.extra_host_handlers(),
@@ -1188,6 +1419,7 @@ impl AgentSessionEngine {
             inbox: Some(inbox),
             usage_store,
             progress_note_emit,
+            board_post_hook: self.board_post_hook(),
             rlm_depth: Some(self.rlm_depth.load(std::sync::atomic::Ordering::Relaxed)),
             factory_child: self
                 .factory_child

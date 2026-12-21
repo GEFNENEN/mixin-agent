@@ -105,6 +105,6 @@ mod tests {
             "run": {"max_parallel": 64, "max_transitions": 10_000, "max_children": 1_000_000},
             "nodes": [{"id": "a", "retries": 10, "foreach": {"over": "xs", "max": 256}}],
         });
-        assert!(check_spec_limits(&spec).is_empty());
+        assert_eq!(check_spec_limits(&spec).len(), 0);
     }
 }

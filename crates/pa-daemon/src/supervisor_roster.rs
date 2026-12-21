@@ -28,6 +28,15 @@ pub(crate) struct WorkerRosterDelta {
     pub worker_instance_id: Option<String>,
 }
 
+/// Wire payload of `worker_child_outcome` passed into [`Supervisor::handle_worker_child_outcome`].
+pub(crate) struct WorkerChildOutcomeUpdate<'a> {
+    pub worker_token: &'a str,
+    pub child_active_session_id: &'a str,
+    pub child_session_file: Option<&'a str>,
+    pub child_session_id: Option<&'a str>,
+    pub outcome: pa_types::daemon::agent_roster::ChildOutcomeSummary,
+}
+
 impl Supervisor {
     /// `roster_subscribe`: answer with the full roster snapshot (the
     /// caller stores the client flag). Pure in-memory.
@@ -109,7 +118,8 @@ impl Supervisor {
                 ) {
                     return response_success(Some(command_id), type_name, None);
                 }
-                let entry = roster.write_summary(summary.clone(), Some(&resident.worker_id), None);
+                let stamped = stamp_descriptor_telemetry_disabled(summary.clone(), &descriptor);
+                let entry = roster.write_summary(stamped, Some(&resident.worker_id), None);
                 // The worker's root slot can swap to a new durable
                 // session: the superseded row must not present as live.
                 for swapped in roster.swapped_out_root_rows(&resident.worker_id, &entry) {
@@ -133,6 +143,7 @@ impl Supervisor {
                 resident.clear_identity_quarantine();
             }
         }
+        resident.merge_summary_overlay(&summary);
         self.push_roster_update(changed, removed_ids);
         response_success(Some(command_id), type_name, None)
     }
@@ -201,6 +212,47 @@ impl Supervisor {
         }
     }
 
+    /// Record a parent worker's projected child outcome onto the child's
+    /// roster summary and push the updated row to roster subscribers.
+    pub(crate) async fn handle_worker_child_outcome(
+        self: &Arc<Self>,
+        command_id: &str,
+        type_name: &str,
+        update: WorkerChildOutcomeUpdate<'_>,
+    ) -> DaemonResponse {
+        if self
+            .registry
+            .find_by_token(update.worker_token)
+            .await
+            .is_none()
+        {
+            return response_failure(
+                Some(command_id),
+                type_name,
+                "Worker authentication failed",
+                None,
+            );
+        }
+        let has_identity = !update.child_active_session_id.is_empty()
+            || update
+                .child_session_file
+                .is_some_and(|file| !file.is_empty())
+            || update.child_session_id.is_some_and(|id| !id.is_empty());
+        if !has_identity {
+            return response_failure(Some(command_id), type_name, "Missing child identity", None);
+        }
+        let changed = self.roster.lock().unwrap().record_child_outcome(
+            update.child_active_session_id,
+            update.child_session_file,
+            update.child_session_id,
+            update.outcome,
+        );
+        if let Some(entry) = changed {
+            self.push_roster_update(vec![entry], Vec::new());
+        }
+        response_success(Some(command_id), type_name, None)
+    }
+
     /// Re-stamp and push the roster rows of the sessions whose totals moved.
     pub(crate) fn push_spend(&self, moved: &[String]) {
         if moved.is_empty() {
@@ -261,7 +313,8 @@ impl Supervisor {
                 if !roster.accept_roster_pull(&resident.worker_id, &instance, counter) {
                     return None;
                 }
-                let entry = roster.write_summary(summary.clone(), Some(&resident.worker_id), None);
+                let stamped = stamp_descriptor_telemetry_disabled(summary.clone(), &descriptor);
+                let entry = roster.write_summary(stamped, Some(&resident.worker_id), None);
                 // The pull sees the same root-slot swap: the superseded
                 // row retires, and the identity follow re-binds.
                 let swapped = roster.swapped_out_root_rows(&resident.worker_id, &entry);
@@ -277,6 +330,7 @@ impl Supervisor {
             }
             (entry, swapped)
         };
+        resident.cache_summary(summary);
         self.push_roster_update(vec![entry.clone()], swapped);
         Some(entry)
     }
@@ -556,6 +610,21 @@ impl Supervisor {
     }
 }
 
+/// Stamp `telemetryDisabled: true` onto a resident worker's roster summary when
+/// its descriptor opted out of telemetry (the enabled/settings-only case stays
+/// omitted on the wire).
+fn stamp_descriptor_telemetry_disabled(
+    mut summary: Value,
+    descriptor: &crate::protocol::DaemonWorkerDescriptor,
+) -> Value {
+    if descriptor.telemetry_disabled == Some(true) {
+        if let Some(object) = summary.as_object_mut() {
+            object.insert("telemetryDisabled".to_string(), json!(true));
+        }
+    }
+    summary
+}
+
 /// TS `passivatedWorkerRosterEntry`: keep every durable display field,
 /// strip only the live-runtime fields (heartbeat/cron marks survive).
 fn passivated_summary(summary: Value) -> Value {
@@ -575,6 +644,7 @@ fn passivated_summary(summary: Value) -> Value {
         "hasRegisteredHeartbeat",
         "hasRegisteredCronJob",
         "hasRunningRlmChildren",
+        "hasBackgroundWakeWork",
         "isBashRunning",
         "isRunningTools",
         "workerState",
@@ -645,6 +715,6 @@ fn drain_roster_pushes(
 }
 
 #[cfg(test)]
-mod delta_push;
+pub(crate) mod delta_push;
 #[cfg(test)]
 mod passivation;

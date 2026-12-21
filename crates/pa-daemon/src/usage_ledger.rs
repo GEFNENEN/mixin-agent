@@ -263,12 +263,37 @@ impl UsageLedger {
         };
         let mut moved = Vec::new();
         let mut seen = HashSet::new();
-        let mut pending = vec![(session_id, session_file.to_path_buf())];
+        let mut pending = vec![(session_id.clone(), session_file.to_path_buf())];
+        let mut family_files = Vec::new();
+        {
+            let mut walk_seen = HashSet::new();
+            let mut walk = vec![(session_id, session_file.to_path_buf())];
+            while let Some((member, file)) = walk.pop() {
+                if !walk_seen.insert(member.clone()) {
+                    continue;
+                }
+                family_files.push(file);
+                for child in tree.children(&member) {
+                    if let Some(node) = tree.node(child) {
+                        walk.push((child.clone(), node.file.clone()));
+                    }
+                }
+            }
+        }
+        let missing: Vec<PathBuf> = family_files
+            .into_iter()
+            .filter(|file| !file.exists())
+            .collect();
+        let resolved = if missing.is_empty() {
+            HashMap::new()
+        } else {
+            self.spawns.resolve_live_paths(&missing)?
+        };
         while let Some((member, file)) = pending.pop() {
             if !seen.insert(member.clone()) {
                 continue;
             }
-            for session in self.reconcile_id(&member, &file)? {
+            for session in self.reconcile_id_with_resolved(&member, &file, &resolved)? {
                 if !moved.contains(&session) {
                     moved.push(session);
                 }
@@ -283,13 +308,25 @@ impl UsageLedger {
     }
 
     fn reconcile_id(&self, session_id: &str, session_file: &Path) -> Result<Vec<String>> {
+        self.reconcile_id_with_resolved(session_id, session_file, &HashMap::new())
+    }
+
+    fn reconcile_id_with_resolved(
+        &self,
+        session_id: &str,
+        session_file: &Path,
+        resolved: &HashMap<PathBuf, Option<PathBuf>>,
+    ) -> Result<Vec<String>> {
         // A transcript that moved after its spawn record reconciles from where
         // it lives now; only a session gone everywhere falls back to its
         // tombstone's delete snapshot.
         let live = if session_file.exists() {
             Some(session_file.to_path_buf())
         } else {
-            self.spawns.resolve_live_path(session_file)?
+            match resolved.get(session_file) {
+                Some(live) => live.clone(),
+                None => self.spawns.resolve_live_path(session_file)?,
+            }
         };
         let Some(session_file) = live else {
             let mut state = self.lock();
@@ -321,8 +358,8 @@ impl UsageLedger {
                 vec![(LEGACY_DELETE_SNAPSHOT_ID.to_string(), usage)],
             );
         };
-        let counted =
-            crate::session_store::read_session_info(&session_file).map(|info| info.usage_rows);
+        let counted = crate::session_store::read_session_info_persisting(&session_file)
+            .map(|info| info.usage_rows);
         let recorded = self.shard(&mut self.lock().shards, session_id).ids.len() as u64;
         if counted == Some(recorded) {
             return Ok(Vec::new());
@@ -491,6 +528,7 @@ mod tests {
                 factory: None,
                 decision_child: false,
                 refine_child: false,
+                subagent_effort: None,
             })
             .unwrap();
         Home {

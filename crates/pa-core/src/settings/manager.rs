@@ -10,7 +10,7 @@ use super::load::from_value_lenient;
 use super::merge::{deep_merge, migrate};
 use super::storage::{SettingsScope, SettingsStorage};
 use super::types::{
-    QueueModeSetting, Settings, ThinkingLevelSetting, TransportSetting, UpdateChannel,
+    QueueModeSetting, Settings, ThinkingLevelSetting, TransportSetting, UpdateGuardSettings,
 };
 
 pub const RECENT_MODELS_LIMIT: usize = 20;
@@ -319,14 +319,6 @@ impl SettingsManager {
     /// # Errors
     ///
     /// Returns an error when the global settings file cannot be written.
-    pub fn set_update_channel(&mut self, channel: UpdateChannel) -> Result<()> {
-        self.global.update_channel = Some(channel);
-        self.save_global(&["updateChannel"])
-    }
-
-    /// # Errors
-    ///
-    /// Returns an error when the global settings file cannot be written.
     pub fn set_default_thinking_level(&mut self, level: ThinkingLevelSetting) -> Result<()> {
         self.global.default_thinking_level = Some(level);
         self.save_global(&["defaultThinkingLevel"])
@@ -409,12 +401,12 @@ impl SettingsManager {
         self.save_global(&["onboardingCompleted"])
     }
 
-    /// The shown flag with the legacy completed flag as fallback.
+    /// The global shown flag with the legacy global completed flag as fallback.
     #[must_use]
     pub fn get_onboarding_shown(&self) -> bool {
-        self.merged
+        self.global
             .onboarding_shown
-            .or(self.merged.onboarding_completed)
+            .or(self.global.onboarding_completed)
             .unwrap_or(false)
     }
 
@@ -428,21 +420,25 @@ impl SettingsManager {
             .unwrap_or(true)
     }
 
-    /// `agentTraces.enabled`: unset means OFF — trace sharing is opt-in, exactly the TS default.
+    /// Trace uploads require global opt-in. Project and runtime settings can only disable them.
     #[must_use]
     pub fn get_agent_traces_enabled(&self) -> bool {
-        self.merged
+        self.global
             .agent_traces
             .as_ref()
-            .and_then(|traces| traces.enabled)
-            .unwrap_or(false)
+            .is_some_and(|traces| traces.enabled == Some(true))
+            && [
+                self.project.agent_traces.as_ref(),
+                self.runtime_overrides.agent_traces.as_ref(),
+            ]
+            .iter()
+            .all(|scope| scope.and_then(|traces| traces.enabled).unwrap_or(true))
     }
 
-    /// Whether a trace-sharing choice was ever written: the `agentTraces.enabled` key
-    /// present in the merged settings. Only a fresh home (no choice written) is asked, once.
+    /// Whether the user has made a global trace-sharing choice.
     #[must_use]
     pub fn agent_traces_choice_written(&self) -> bool {
-        self.merged
+        self.global
             .agent_traces
             .as_ref()
             .and_then(|traces| traces.enabled)
@@ -677,6 +673,13 @@ impl SettingsManager {
             .unwrap_or(crate::settings::types::DEFAULT_PYTHON_CELL_TIMEOUT_MS)
     }
 
+    /// Explicit override for `await bash(cmd)` inline wait timeout in
+    /// milliseconds (`bashAwaitTimeoutMs`). `None` uses dynamic scaling.
+    #[must_use]
+    pub fn get_bash_await_timeout_ms(&self) -> Option<u64> {
+        self.merged.bash_await_timeout_ms.filter(|ms| *ms > 0)
+    }
+
     /// The agent-inbox kill switch (`agentInbox.enabled`, default on):
     /// `false` restores direct notice-row steering. Global scope only, so a
     /// project cannot flip the daemon's delivery route.
@@ -725,6 +728,52 @@ impl SettingsManager {
             .unwrap_or(crate::settings::types::DEFAULT_AGENT_INBOX_SUCCESS_HOLD_MS)
     }
 
+    /// The inbox routing mode (`agentInbox.mode`, default `auto`). Global scope only.
+    #[must_use]
+    pub fn get_agent_inbox_mode(&self) -> crate::settings::types::AgentInboxMode {
+        self.global
+            .agent_inbox
+            .as_ref()
+            .and_then(|inbox| inbox.mode)
+            .unwrap_or_default()
+    }
+
+    /// Active-agent count at or above which `auto` mode switches to pull-mode
+    /// inbox (`agentInbox.swarmAgentThreshold`, default 16). Global scope only.
+    #[must_use]
+    pub fn get_agent_inbox_swarm_agent_threshold(&self) -> usize {
+        self.global
+            .agent_inbox
+            .as_ref()
+            .and_then(|inbox| inbox.swarm_agent_threshold)
+            .filter(|n| *n > 0)
+            .unwrap_or(crate::settings::types::DEFAULT_AGENT_INBOX_SWARM_AGENT_THRESHOLD)
+    }
+
+    /// Burst notice arrival count within `burstWindowMs` that switches `auto`
+    /// mode to pull-mode inbox (`agentInbox.burstThreshold`, default 4). Global scope only.
+    #[must_use]
+    pub fn get_agent_inbox_burst_threshold(&self) -> usize {
+        self.global
+            .agent_inbox
+            .as_ref()
+            .and_then(|inbox| inbox.burst_threshold)
+            .filter(|n| *n > 0)
+            .unwrap_or(crate::settings::types::DEFAULT_AGENT_INBOX_BURST_THRESHOLD)
+    }
+
+    /// Sliding window in milliseconds for burst detection
+    /// (`agentInbox.burstWindowMs`, default 5000). Global scope only.
+    #[must_use]
+    pub fn get_agent_inbox_burst_window_ms(&self) -> u64 {
+        self.global
+            .agent_inbox
+            .as_ref()
+            .and_then(|inbox| inbox.burst_window_ms)
+            .filter(|ms| *ms > 0)
+            .unwrap_or(crate::settings::types::DEFAULT_AGENT_INBOX_BURST_WINDOW_MS)
+    }
+
     /// The steering queue's delivery mode: `all` co-delivers every queued message at
     /// the next turn boundary; `one-at-a-time` delivers one per turn.
     #[must_use]
@@ -744,15 +793,27 @@ impl SettingsManager {
         self.merged.theme.as_deref()
     }
 
-    /// Global-only read of the two known values; anything else is unset.
+    /// The self-update hold's refusal text, or `None` when updates are
+    /// not held (no `updateGuard` key, or `"hold": false`). Global-only:
+    /// a project document must not release the operator's hold.
     #[must_use]
-    pub fn get_update_channel(&self) -> Option<UpdateChannel> {
-        self.global.update_channel
+    pub fn update_guard_refusal(&self) -> Option<String> {
+        self.global
+            .update_guard
+            .as_ref()
+            .and_then(UpdateGuardSettings::refusal)
     }
 
     #[must_use]
     pub fn get_default_thinking_level(&self) -> Option<ThinkingLevelSetting> {
         self.merged.default_thinking_level
+    }
+
+    /// The default delegation effort (`defaultSubagentEffort`): the prompt
+    /// layer a session without an explicit flag or spawn override gets.
+    #[must_use]
+    pub fn get_default_subagent_effort(&self) -> Option<pa_types::ai::SubagentEffort> {
+        self.merged.default_subagent_effort
     }
 
     /// The shared provider retry policy from settings.
@@ -1173,9 +1234,17 @@ mod tests {
             manager.get_agent_inbox_reminder_interval_ms(),
             crate::settings::types::DEFAULT_AGENT_INBOX_REMINDER_INTERVAL_MS
         );
+        assert_eq!(
+            manager.get_agent_inbox_mode(),
+            crate::settings::types::AgentInboxMode::Auto
+        );
+        assert_eq!(manager.get_agent_inbox_swarm_agent_threshold(), 16);
+        assert_eq!(manager.get_agent_inbox_burst_threshold(), 4);
+        assert_eq!(manager.get_agent_inbox_burst_window_ms(), 5_000);
+        assert_eq!(manager.get_bash_await_timeout_ms(), None);
         std::fs::write(
             agent_dir.join("settings.json"),
-            r#"{"agentInbox": {"enabled": false, "reminderIntervalMs": 0, "idleDebounceMs": 250, "successHoldMs": 900}}"#,
+            r#"{"bashAwaitTimeoutMs": 2500, "agentInbox": {"enabled": false, "reminderIntervalMs": 0, "idleDebounceMs": 250, "successHoldMs": 900, "mode": "pull", "swarmAgentThreshold": 24, "burstThreshold": 6, "burstWindowMs": 10000}}"#,
         )
         .unwrap();
         let manager = SettingsManager::create(dir.path(), agent_dir);
@@ -1183,11 +1252,19 @@ mod tests {
         assert_eq!(manager.get_agent_inbox_reminder_interval_ms(), 0);
         assert_eq!(manager.get_agent_inbox_idle_debounce_ms(), 250);
         assert_eq!(manager.get_agent_inbox_success_hold_ms(), 900);
+        assert_eq!(
+            manager.get_agent_inbox_mode(),
+            crate::settings::types::AgentInboxMode::Pull
+        );
+        assert_eq!(manager.get_agent_inbox_swarm_agent_threshold(), 24);
+        assert_eq!(manager.get_agent_inbox_burst_threshold(), 6);
+        assert_eq!(manager.get_agent_inbox_burst_window_ms(), 10_000);
+        assert_eq!(manager.get_bash_await_timeout_ms(), Some(2500));
     }
 
-    /// Both `agentInbox` keys read the GLOBAL scope only: a cloned repo's
+    /// `agentInbox` keys read the GLOBAL scope only: a cloned repo's
     /// project settings can neither flip the route nor set the reminder
-    /// interval.
+    /// interval or routing thresholds.
     #[test]
     fn agent_inbox_settings_read_the_global_scope_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -1197,7 +1274,7 @@ mod tests {
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::fs::write(
             cwd.join(".prime/agent/settings.json"),
-            r#"{"agentInbox": {"enabled": false, "reminderIntervalMs": 1}}"#,
+            r#"{"agentInbox": {"enabled": false, "reminderIntervalMs": 1, "mode": "pull", "swarmAgentThreshold": 2}}"#,
         )
         .unwrap();
 
@@ -1206,6 +1283,14 @@ mod tests {
         assert_eq!(
             manager.get_agent_inbox_reminder_interval_ms(),
             crate::settings::types::DEFAULT_AGENT_INBOX_REMINDER_INTERVAL_MS
+        );
+        assert_eq!(
+            manager.get_agent_inbox_mode(),
+            crate::settings::types::AgentInboxMode::Auto
+        );
+        assert_eq!(
+            manager.get_agent_inbox_swarm_agent_threshold(),
+            crate::settings::types::DEFAULT_AGENT_INBOX_SWARM_AGENT_THRESHOLD
         );
     }
 

@@ -14,9 +14,10 @@ use pa_tui::provider_auth::{
 };
 
 /// The subscription login providers (every flow ported).
-const SUBSCRIPTION_PROVIDERS: [(&str, &str); 4] = [
+const SUBSCRIPTION_PROVIDERS: [(&str, &str); 5] = [
     ("anthropic", "Anthropic (Claude Pro/Max)"),
     ("github-copilot", "GitHub Copilot"),
+    ("openai", "ChatGPT (Sign in with ChatGPT)"),
     ("openai-codex", "ChatGPT Plus/Pro (Codex Subscription)"),
     ("xai", "xAI (Grok)"),
 ];
@@ -544,6 +545,29 @@ fn login_blocking_on_panel(
                 },
             );
     }
+    // The ChatGPT (Sign in with ChatGPT) login: the SIWC token-sharing flow
+    // whose credential rides the `openai` OAuth slot.
+    if provider_row.id == pa_core::auth::OPENAI_PROVIDER_ID {
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_or_else(
+                |error: std::io::Error| {
+                    ProviderAuthOutcome::Error(format!(
+                        "Failed to login to {}: {error}",
+                        provider_row.name
+                    ))
+                },
+                |runtime| {
+                    runtime.block_on(crate::chatgpt_login::run_openai_chatgpt_login(
+                        &agent_dir,
+                        &provider_row.name,
+                        &pa_ai::oauth::ReqwestCodexHttp::new(),
+                        &crate::chatgpt_login::PanelChatGptLoginUi::new(panel),
+                    ))
+                },
+            );
+    }
     // The Codex Subscription login.
     if provider_row.id == pa_core::auth::OPENAI_CODEX_PROVIDER_ID {
         return tokio::runtime::Builder::new_current_thread()
@@ -655,6 +679,15 @@ fn logout_blocking(provider_row: &ProviderRow, agent_dir: &Path) -> ProviderAuth
     auth.logout(&provider_row.id);
     if let Some(error) = auth.drain_errors().pop() {
         return ProviderAuthOutcome::Error(format!("Logout failed: {error}"));
+    }
+    if let Some(server) = provider_row.id.strip_prefix("mcp:") {
+        if let Err(error) =
+            crate::mcp_login::cli_mcp_manager(agent_dir, agent_dir).remove_connection_record(server)
+        {
+            return ProviderAuthOutcome::Error(format!(
+                "Credentials were removed, but removing the MCP connection record failed: {error}"
+            ));
+        }
     }
     match provider_row.auth_type {
         AuthType::Oauth => ProviderAuthOutcome::Status(format!(

@@ -285,6 +285,10 @@ impl AgentSession {
         // downgrading the images to placeholders.
         self.apply_image_model_routing(&images, &options.batch)
             .await?;
+        // The configured turn hook (TS `before_agent_start` parity):
+        // the note rides this turn's first request transform; a failed
+        // admission below discards it so the next turn never runs it.
+        self.note_turn_hook(&normalized).await;
         // The turn's prompt messages: the deferred first-turn harness
         // digest rides first when one is due, streamed ahead of the user
         // prompt and carried on `agent_end`.
@@ -313,28 +317,13 @@ impl AgentSession {
                 .prompt_until_accepted(pa_agent::agent::AgentPromptInput::Messages(prompt_messages))
                 .await
             {
-                // The idle admission can still lose the run slot to a
-                // starting turn: a caller that opted into a streaming
-                // behavior gets the queue, never the rejection. A failure
-                // of a prompt that DID start surfaces unchanged.
-                if is_busy_slot_refusal(&error) {
-                    if let Some(behavior) = options.streaming_behavior {
-                        let mut batch = aux_rows.clone();
-                        batch.push(user_prompt_message(&normalized, &images));
-                        batch.extend(self.normalized_batch_rows(&options.batch, expand));
-                        match behavior {
-                            StreamingBehavior::Steer => self.agent.steer(batch),
-                            StreamingBehavior::FollowUp => self.agent.follow_up(batch),
-                        }
-                        return Ok(PromptOutcome::Queued);
-                    }
-                }
                 if !self.agent.state().await.is_streaming {
                     if let Some(router) = self.image_model_router.as_ref() {
                         (router.swap_target)(None);
                         self.agent.set_model_override(None);
                     }
                 }
+                self.discard_turn_hook_note();
                 return Err(error);
             }
         } else if let Err(error) = self
@@ -368,6 +357,7 @@ impl AgentSession {
                     self.agent.set_model_override(None);
                 }
             }
+            self.discard_turn_hook_note();
             return Err(error);
         }
         Ok(PromptOutcome::Prompt)

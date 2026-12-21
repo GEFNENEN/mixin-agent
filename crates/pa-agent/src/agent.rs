@@ -11,8 +11,8 @@ use tokio::sync::watch;
 use crate::abort::{AbortController, AbortSignal};
 use crate::agent_loop::{
     AfterToolCallFn, AgentEventSink, AgentLoopConfig, BeforeToolCallFn, ConvertToLlmFn,
-    GetContinuationMessagesFn, PollMessagesFn, ShouldStopAfterTurnFn, ShouldStopBeforeTurnFn,
-    TransformContextFn,
+    GetContinuationMessagesFn, GetSystemPromptFn, PollMessagesFn, ShouldStopAfterTurnFn,
+    ShouldStopBeforeTurnFn, TransformContextFn,
 };
 use crate::stream::StreamFn;
 use crate::types::{
@@ -106,6 +106,10 @@ pub struct AgentOptions {
     pub should_stop_after_turn: Option<ShouldStopAfterTurnFn>,
     pub should_stop_before_turn: Option<ShouldStopBeforeTurnFn>,
     pub get_continuation_messages: Option<GetContinuationMessagesFn>,
+    /// Resolves the system prompt immediately before each LLM call (TS
+    /// `getSystemPrompt`): the host seam a per-turn system-prompt hook
+    /// injects through, without mutating the stored state prompt.
+    pub get_system_prompt: Option<GetSystemPromptFn>,
     pub steering_mode: Option<QueueMode>,
     pub follow_up_mode: Option<QueueMode>,
     pub session_id: Option<String>,
@@ -115,6 +119,7 @@ pub struct AgentOptions {
     /// Heartbeat cadence for in-flight tool calls; `None` keeps the 60s
     /// default tick.
     pub tool_progress: Option<ToolProgressCadence>,
+    pub on_run_start: Option<crate::agent_loop::OnRunStartFn>,
 }
 
 struct MutableAgentState {
@@ -218,7 +223,8 @@ fn batch_preview(batch: &[AgentMessage]) -> String {
                             .iter()
                             .filter_map(|part| match part {
                                 crate::types::UserPart::Text(text) => Some(text.text.as_str()),
-                                crate::types::UserPart::Image(_) => None,
+                                crate::types::UserPart::Image(_)
+                                | crate::types::UserPart::Video(_) => None,
                             })
                             .collect();
                         (!text.is_empty()).then(|| text.join(" "))
@@ -397,6 +403,9 @@ struct AgentInner {
     after_tool_call: Option<AfterToolCallFn>,
     should_stop_after_turn: Option<ShouldStopAfterTurnFn>,
     should_stop_before_turn: Option<ShouldStopBeforeTurnFn>,
+    /// Resolves the system prompt immediately before each LLM call; `None`
+    /// keeps the stored state prompt (the `AgentLoopConfig` default).
+    get_system_prompt: Option<GetSystemPromptFn>,
     /// The natural-turn-end continuation hook: settable after construction so the session engine
     /// can install it. A plain mutex: cloned at run-config build, never held across an await.
     get_continuation_messages: Mutex<Option<GetContinuationMessagesFn>>,
@@ -412,6 +421,7 @@ struct AgentInner {
     transport: Option<crate::types::Transport>,
     tool_execution: ToolExecutionMode,
     tool_progress: ToolProgressCadence,
+    on_run_start: Option<crate::agent_loop::OnRunStartFn>,
 }
 
 impl AgentInner {
@@ -637,6 +647,7 @@ impl AgentInner {
         config.get_steering_messages = Some(steering);
         config.get_follow_up_messages = Some(follow_up);
         config.get_continuation_messages = continuation;
+        config.get_system_prompt.clone_from(&self.get_system_prompt);
         config.tool_execution = self.tool_execution;
         config.tool_progress = self.tool_progress;
         config.before_tool_call.clone_from(&self.before_tool_call);
@@ -703,6 +714,9 @@ impl AgentInner {
             shared.state.is_streaming = true;
             shared.state.streaming_message = None;
             shared.state.error_message = None;
+        }
+        if let Some(on_run_start) = &self.on_run_start {
+            on_run_start();
         }
 
         let result = executor(claim.signal, claim.model_override).await;
@@ -888,6 +902,7 @@ impl Agent {
             after_tool_call: options.after_tool_call,
             should_stop_after_turn: options.should_stop_after_turn,
             should_stop_before_turn: options.should_stop_before_turn,
+            get_system_prompt: options.get_system_prompt,
             get_continuation_messages: Mutex::new(options.get_continuation_messages),
             message_end_transform: Mutex::new(None),
             model_override: Mutex::new(None),
@@ -897,6 +912,7 @@ impl Agent {
                 .tool_execution
                 .unwrap_or(ToolExecutionMode::Parallel),
             tool_progress: options.tool_progress.unwrap_or_default(),
+            on_run_start: options.on_run_start,
         });
         Agent { inner }
     }
@@ -1874,5 +1890,36 @@ mod tests {
             .await
             .expect("the next prompt runs");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn batch_preview_skips_video_parts_and_preserves_wire_shape() {
+        let video = crate::types::UserPart::Video(crate::types::VideoContent {
+            data: "bXA0".to_string(),
+            mime_type: "video/mp4".to_string(),
+        });
+        assert_eq!(
+            serde_json::to_value(&video).unwrap(),
+            serde_json::json!({
+                "type": "video",
+                "data": "bXA0",
+                "mimeType": "video/mp4",
+            })
+        );
+        let round_tripped: crate::types::UserPart =
+            serde_json::from_value(serde_json::to_value(&video).unwrap()).unwrap();
+        assert_eq!(round_tripped, video);
+        let message =
+            AgentMessage::Standard(crate::types::Message::User(crate::types::UserMessage {
+                content: crate::types::UserContent::Parts(vec![
+                    crate::types::UserPart::Text(crate::types::TextContent {
+                        text: "clip ready".to_string(),
+                        text_signature: None,
+                    }),
+                    video,
+                ]),
+                timestamp: 1,
+            }));
+        assert_eq!(batch_preview(&[message]), "clip ready");
     }
 }

@@ -15,13 +15,18 @@ use crate::cron::{
 };
 
 impl AgentCronJobStore {
-    pub fn list_rlm_heartbeats(
+    /// List RLM heartbeat jobs for a session, failing closed on I/O or JSON errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the cron jobs state cannot be read or parsed.
+    pub fn try_list_rlm_heartbeats(
         &self,
         active_session_id: &str,
         include_inactive: bool,
-    ) -> Vec<AgentCronJob> {
+    ) -> anyhow::Result<Vec<AgentCronJob>> {
         let mut jobs: Vec<AgentCronJob> = self
-            .read_jobs()
+            .try_read_jobs()?
             .into_iter()
             .filter(|job| {
                 if job.active_session_id != active_session_id
@@ -38,7 +43,7 @@ impl AgentCronJobStore {
         jobs.sort_by(|left, right| {
             compare_optional_iso(left.next_run_at.as_deref(), right.next_run_at.as_deref())
         });
-        jobs
+        Ok(jobs)
     }
 
     /// Create an RLM heartbeat job for a session.
@@ -85,7 +90,7 @@ impl AgentCronJobStore {
             last_error: None,
             run_count: 0,
         };
-        let mut jobs = self.read_jobs();
+        let mut jobs = self.try_read_jobs()?;
         jobs.push(job.clone());
         self.write_jobs(&jobs)?;
         Ok(job)
@@ -108,7 +113,7 @@ impl AgentCronJobStore {
         let mut updated: Option<AgentCronJob> = None;
         let mut matched = false;
         let jobs: Vec<AgentCronJob> = self
-            .read_jobs()
+            .try_read_jobs()?
             .into_iter()
             .map(|job| {
                 if job.id != id
@@ -191,7 +196,7 @@ impl AgentCronJobStore {
         let now_iso = iso_from_millis(now);
         let mut deleted = None;
         let jobs: Vec<AgentCronJob> = self
-            .read_jobs()
+            .try_read_jobs()?
             .into_iter()
             .map(|job| {
                 if job.id != id
@@ -227,7 +232,7 @@ impl AgentCronJobStore {
         let now_iso = iso_from_millis(now);
         let mut cancelled = Vec::new();
         let jobs: Vec<AgentCronJob> = self
-            .read_jobs()
+            .try_read_jobs()?
             .into_iter()
             .map(|job| {
                 if job.active_session_id != active_session_id
@@ -266,7 +271,13 @@ mod tests {
         let mut rlm_input = input("watch pods", "every 10m", now);
         rlm_input.source = Some("rlm_heartbeat".to_string());
         let rlm = store.create_rlm_heartbeat(&rlm_input).unwrap();
-        assert_eq!(store.list_rlm_heartbeats("live-1", false).len(), 1);
+        assert_eq!(
+            store
+                .try_list_rlm_heartbeats("live-1", false)
+                .unwrap()
+                .len(),
+            1
+        );
         let paused = store
             .update_rlm_heartbeat(
                 "live-1",
@@ -333,5 +344,36 @@ mod tests {
         };
         store.record_run_result(&job.id, &options).unwrap();
         assert_eq!(changes.load(Ordering::SeqCst), after_create + 2);
+    }
+
+    #[test]
+    fn corrupt_store_fails_closed_on_rlm_heartbeat_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("jobs.json");
+        let store = AgentCronJobStore::new(path.clone());
+        let now = 1_700_000_000_000;
+        let corrupt = b"{corrupt rlm heartbeat state";
+        std::fs::write(&path, corrupt).unwrap();
+
+        assert!(store.try_list_rlm_heartbeats("live-1", false).is_err());
+        assert!(store
+            .create_rlm_heartbeat(&input("watch pods", "every 5m", now))
+            .is_err());
+        assert!(store
+            .update_rlm_heartbeat(
+                "live-1",
+                "hb-1",
+                &RlmHeartbeatUpdate {
+                    status: Some(RlmHeartbeatStatusUpdate::Pause),
+                    now: Some(now),
+                    ..Default::default()
+                },
+            )
+            .is_err());
+        assert!(store.delete_rlm_heartbeat("live-1", "hb-1", now).is_err());
+        assert!(store
+            .cancel_rlm_heartbeats_for_session("live-1", now)
+            .is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), corrupt);
     }
 }

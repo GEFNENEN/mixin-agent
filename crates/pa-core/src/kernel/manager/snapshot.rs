@@ -391,6 +391,47 @@ impl Inner {
         }));
     }
 
+    /// Commit one complete snapshot before a restart tears the kernel down.
+    /// The pending debounce belongs to the namespace this restart ends, so it is
+    /// cancelled; the dispose flush then interrupts the running user cells,
+    /// drains the queue, and captures under its own bound. An in-flight capture
+    /// therefore settles first: the teardown never cuts a write in half.
+    pub(crate) async fn flush_snapshot_for_restart(self: &Arc<Self>) {
+        if let Some(timer) = lock(&self.snapshot_timer).take() {
+            timer.abort();
+        }
+        self.flush_snapshot_for_dispose().await;
+    }
+
+    /// Wait until every attached (foreground) execution running when this was
+    /// called has settled, bounded by `timeout`. An agent-initiated restart uses
+    /// it to let the requesting cell deliver its tool result before the
+    /// teardown; a backgrounded cell never blocks the restart, and a foreground
+    /// cell that outlives the bound still loses to the restart it asked for.
+    pub(crate) async fn wait_for_foreground_executions_to_settle(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            // Register the waiter before the check: a settle between the two
+            // cannot be missed.
+            let idle = self.busy_notify.notified();
+            let foreground_running = lock(&self.guarded)
+                .active_executions
+                .iter()
+                .any(|execution| !execution.detached.load(std::sync::atomic::Ordering::SeqCst));
+            if !foreground_running {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            tokio::select! {
+                () = idle => {}
+                () = tokio::time::sleep(remaining) => return,
+            }
+        }
+    }
+
     /// Concurrent teardowns join one flush: a second flusher would clear the
     /// execution guard mid-snapshot and enqueue a duplicate final snapshot.
     pub(crate) async fn flush_snapshot_for_dispose(self: &Arc<Self>) {

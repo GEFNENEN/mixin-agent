@@ -1,0 +1,3 @@
+- Made Windows reuse the windowed session cache and made the default session list and heartbeat catalog answer from cached state while a worker is busy.
+- Made Windows reuse the saved-session info sidecar, so a warm session list no longer rescans every file.
+- Made a full session list reuse the info sidecar for passive children and usage families, and resolve moved family transcripts in one pass.

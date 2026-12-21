@@ -36,9 +36,7 @@ pub(crate) use npm::NETWORK_TIMEOUT_MS;
 
 /// True when `PI_OFFLINE` disables all package network operations.
 pub(crate) fn is_offline_mode_enabled() -> bool {
-    std::env::var("PI_OFFLINE").is_ok_and(|value| {
-        value == "1" || value.eq_ignore_ascii_case("true") || value.eq_ignore_ascii_case("yes")
-    })
+    pa_models::offline::is_catalog_offline()
 }
 
 /// The package directory: `PI_PACKAGE_DIR` wins (matching the TS
@@ -74,10 +72,22 @@ pub fn exe_dir_of(exe: &std::path::Path) -> Option<PathBuf> {
     resolved.parent().map(std::path::Path::to_path_buf)
 }
 
-/// The bundled docs directory (TS `getDocsPath`): `<package dir>/docs`.
+/// The shipped README file (`<package dir>/README.md`, carried in
+/// `RELEASE_ASSETS`), falling back to the workspace `README.md` for source
+/// checkouts.
 #[must_use]
-pub fn docs_path() -> PathBuf {
-    package_dir().join("docs")
+pub fn readme_path() -> PathBuf {
+    let packaged = package_dir().join("README.md");
+    if packaged.is_file() {
+        return packaged;
+    }
+    if let Some(root) = source_checkout_root() {
+        let source_checkout = root.join("README.md");
+        if source_checkout.is_file() {
+            return source_checkout;
+        }
+    }
+    packaged
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
@@ -149,7 +159,7 @@ pub(crate) fn temporary_dir(prefix: &str, suffix: Option<&str>) -> PathBuf {
 #[cfg(test)]
 pub(crate) mod test_support {
     /// Process-wide env reads and writes (HOME, `PI_OFFLINE`) serialize
-    /// through one lock across the packages test modules: parallel test
+    /// through one lock across pa-core's test modules: parallel test
     /// threads in the same binary otherwise race the process env.
     pub(crate) static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 }

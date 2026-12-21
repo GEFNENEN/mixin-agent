@@ -17,6 +17,7 @@ mod notes;
 mod panels;
 mod prompt;
 mod queue;
+mod run_state;
 mod sessions_fork;
 mod settings;
 mod share;
@@ -44,6 +45,7 @@ pub(crate) use panels::ActivityUpdates;
 use prompt::PromptOrder;
 pub(crate) use prompt::PromptSubmitNote;
 pub(crate) use prompt::SubmitBehavior;
+use run_state::{RunEvent, RunState};
 use sessions_fork::{create_session, terminal_columns};
 pub(crate) use settings::PendingConfirm;
 pub(crate) use settings::ReloadNote;
@@ -167,6 +169,8 @@ pub(crate) struct SessionUi {
     pub(crate) attach_cursor_present: bool,
     session_name: Option<String>,
     cwd: PathBuf,
+    session_cwd: PathBuf,
+    resume_changed: bool,
     session_dir: Option<PathBuf>,
     script_path: Option<PathBuf>,
     model_selection: ModelSelection,
@@ -187,6 +191,17 @@ pub(crate) struct SessionUi {
     /// The transcript index of the last `note` status row: consecutive
     /// notes rewrite it in place; any later entry invalidates it.
     last_status_index: Option<usize>,
+    /// True once `/settings` committed a theme change or `/reload` applied a
+    /// theme so a delayed startup theme resolution never overwrites the user's
+    /// choice.
+    pub(crate) theme_override_applied: bool,
+    /// True while `/settings` is actively previewing a candidate theme in the
+    /// submenu (cleared on `RestoreTheme`, `Cancel`, or committed `Change`).
+    pub(crate) theme_preview_active: bool,
+    /// Startup custom theme that landed while the user was previewing another
+    /// theme in `/settings`: applied if they cancel/restore without committing,
+    /// discarded if they commit a new theme.
+    pub(crate) pending_startup_theme: Option<crate::theme::LoadedTheme>,
     show_images: bool,
     fullscreen_mouse: bool,
     speed_display_enabled: bool,
@@ -237,14 +252,14 @@ pub(crate) struct SessionUi {
     pending_model_provider: Option<String>,
     pending_thinking_suffix: Option<String>,
     pending_queue: Option<crate::queued::QueuedMessages>,
+    /// Like `pending_snapshot`: the rebuild that follows every attach applies it, before any event.
+    pending_run_streaming: Option<bool>,
     queue_selection: crate::queued::QueueSelection,
     context: Option<crate::chrome::ContextUsage>,
     list_rows: Vec<Value>,
-    pub(crate) turn_active: bool,
-    /// An agent run is in flight (`agent_start` .. `agent_end`): the OSC
-    /// 7501 report stays working across the run's per-step turn
-    /// boundaries.
-    pub(crate) run_open: bool,
+    /// The client's mirror of the daemon's agent run: one state whose only
+    /// writer also owns the working loader.
+    run_state: RunState,
     /// The open run's outcome so far: done, error after a failed step,
     /// idle after a cancellation.
     run_outcome: crate::program_status::Status,
@@ -255,10 +270,6 @@ pub(crate) struct SessionUi {
     /// done/error input), set at the run's end and cleared at the next
     /// turn's start, at attach, and when the session closes.
     pub(crate) settled: Option<crate::program_status::Status>,
-    /// Completed turns observed on this connection. A prompt ACK may arrive
-    /// after its entire streamed turn; it must not restart the loader then.
-    turn_ends_seen: u64,
-    last_prompt_turn_end: u64,
     /// The session's queue delivery mode: `all` delivers the queued steering prefix as one batched
     /// turn at the boundary; `one-at-a-time` one per turn (product default `all`).
     pub(crate) steering_mode: String,
@@ -303,6 +314,10 @@ pub(crate) struct SessionUi {
     /// Monotonic id of the latest issued kernel-bash list request; a late response from an older
     /// request must not repaint a newer snapshot.
     bash_list_epoch: u64,
+    /// The daemon closed the attached session (`session_closed`). A closed session has no live
+    /// shells: no kernel-bash list is requested or applied for it, so the dock stays at zero
+    /// shells until the next attach clears the flag.
+    session_closed: bool,
     bash_updates: mpsc::UnboundedSender<BashActivityUpdate>,
     /// The last `factory_activity` graph reply (the `bash_activities`
     /// pattern): the always-on 2s poll keeps it current whether or not
@@ -456,6 +471,7 @@ pub(crate) struct SessionUi {
     pub(crate) copies: Vec<String>,
     pub(crate) pressed_hyperlink: Option<String>,
     pub(crate) left_mouse_dragged: bool,
+    dismissed_selection_on_press: bool,
     /// Links opened by clicks this run (headless runs have no terminal to
     /// hand a browser to; the verifier reads these).
     pub(crate) opened_urls: Vec<String>,
@@ -514,14 +530,33 @@ impl SessionUi {
         std::mem::take(&mut self.trim_after_frame)
     }
 
-    /// The chat surface's OSC 7501 report: working while a turn or the
-    /// run it belongs to is in flight, including a pending provider retry,
-    /// or while a compaction runs; else the remembered outcome or idle.
+    /// The chat surface's OSC 7501 report: a blocking auth or confirm
+    /// overlay takes precedence; otherwise working while a submitted or live
+    /// run is in flight, including a pending provider retry, or while a
+    /// compaction runs; else the remembered outcome or idle.
     pub(crate) fn program_status(&self, view: &AgentView) -> crate::program_status::Status {
-        if self.turn_active || self.run_open || view.retry.is_some() || view.compaction.is_some() {
+        if let Some(blocked) = overlay_program_status(view) {
+            return blocked;
+        }
+        if self.run_busy() || view.retry.is_some() || view.compaction.is_some() {
             crate::program_status::Status::Working
         } else {
             self.settled.unwrap_or(crate::program_status::Status::Idle)
+        }
+    }
+
+    /// Report the attached session via OSC 7577, or clear on ephemeral sessions.
+    pub(crate) fn report_program_resume(&mut self) {
+        use crate::program_resume::Target;
+        if std::mem::take(&mut self.resume_changed) {
+            match self.session_file.as_deref() {
+                Some(file) => Target::Chat {
+                    file: std::path::Path::new(file),
+                    cwd: &self.session_cwd,
+                },
+                None => Target::Clear,
+            }
+            .report();
         }
     }
 
@@ -792,6 +827,89 @@ impl SessionUi {
     /// The `tui exit` reason recorded at the point the loop stopped.
     pub(crate) fn exit_reason(&self) -> &'static str {
         self.exit_reason
+    }
+}
+
+pub(crate) fn overlay_program_status(view: &AgentView) -> Option<crate::program_status::Status> {
+    use crate::program_status::{BlockedKind, Status};
+    match view.overlay.as_ref()? {
+        Overlay::AuthPanel(panel) => panel
+            .needs_input()
+            .then_some(Status::Blocked(BlockedKind::Auth)),
+        Overlay::ProviderAuth(selector) => Some(Status::Blocked(selector.blocked_kind())),
+        Overlay::Confirm { .. } => Some(Status::Blocked(BlockedKind::Permission)),
+        Overlay::Onboarding(screen) => screen.blocked_kind().map(Status::Blocked),
+        Overlay::ModelPicker(_)
+        | Overlay::ChoicePicker(_)
+        | Overlay::Mcp(_)
+        | Overlay::Library(_)
+        | Overlay::Factory { .. }
+        | Overlay::Heartbeats(_)
+        | Overlay::Goal(_)
+        | Overlay::Bash(_)
+        | Overlay::Info(_)
+        | Overlay::Tree(_)
+        | Overlay::Fork(_)
+        | Overlay::ShareLoader(_)
+        | Overlay::Reload(_)
+        | Overlay::Settings(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod program_status_tests {
+    use super::*;
+    use crate::program_status::{BlockedKind, Status};
+
+    fn view() -> AgentView {
+        AgentView::new(crate::theme::Theme::builtin(
+            "prime",
+            crate::theme::ColorMode::TrueColor,
+        ))
+    }
+
+    #[test]
+    fn blocking_overlays_map_to_expected_osc7501_statuses() {
+        use crate::provider_auth::{AuthSelectorKind, ProviderAuthSelector};
+        let mut v = view();
+        assert_eq!(overlay_program_status(&v), None);
+
+        v.overlay = Some(Overlay::AuthPanel(crate::auth_panel::AuthPanel::new(
+            "Login to Prime Inference",
+        )));
+        assert_eq!(
+            overlay_program_status(&v),
+            None,
+            "a new login flow has no user input yet"
+        );
+        let Some(Overlay::AuthPanel(panel)) = &mut v.overlay else {
+            unreachable!()
+        };
+        panel.show_auth_url("https://example.com/login".into(), None);
+        assert_eq!(
+            overlay_program_status(&v),
+            Some(Status::Blocked(BlockedKind::Auth))
+        );
+
+        v.overlay = Some(Overlay::ProviderAuth(ProviderAuthSelector::new(
+            AuthSelectorKind::Logout,
+            vec![],
+        )));
+        assert_eq!(
+            overlay_program_status(&v),
+            Some(Status::Blocked(BlockedKind::Question))
+        );
+
+        for screen in [
+            crate::onboarding::OnboardingScreen::welcome(),
+            crate::onboarding::OnboardingScreen::new(),
+        ] {
+            v.overlay = Some(Overlay::Onboarding(screen));
+            assert_eq!(
+                overlay_program_status(&v),
+                Some(Status::Blocked(BlockedKind::Question))
+            );
+        }
     }
 }
 

@@ -408,6 +408,7 @@ async fn refine_test_session_with(
         vec![],
         Some(super::harness_digest::HarnessDigestContext {
             global_dir: tmp.path().join("harness"),
+            project_dir: None,
             local_dir: local_harness_dir,
             include_ipython: false,
             include_shell_examples: false,
@@ -454,6 +455,7 @@ async fn daemon_shaped_local_refinement_writes_the_sessions_own_harness_store() 
     // conversation log implies.
     let harness_digest = super::harness_digest::HarnessDigestContext {
         global_dir: crate::refinement::get_global_harness_state_dir(&agent_dir),
+        project_dir: None,
         local_dir: super::harness_digest::local_harness_dir_for_log(&conversation_log),
         include_ipython: false,
         include_shell_examples: false,
@@ -1371,6 +1373,7 @@ async fn refinement_preserves_provider_prefix_and_completed_state_across_resume(
     assert_eq!(committed.refinements.len(), 1);
     let harness = super::harness_digest::HarnessDigestContext {
         global_dir: global_dir.clone(),
+        project_dir: None,
         local_dir: None,
         include_ipython: false,
         include_shell_examples: false,

@@ -416,9 +416,13 @@ fn handle(inner: &Arc<ProvisionerInner>, state: &Mutex<OwnerState>, command: Com
                     // next foreground result: the revival's fresh kernel is
                     // a restart, and the model must hear it.
                     if defunct && manager.retired_for_ignored_interrupt() {
-                        inner
-                            .restart_note_pending
-                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        let snapshot_available = inner.snapshot_available();
+                        inner.note_restart(crate::kernel::provisioner::KernelRestartNote {
+                            mode: crate::kernel::provisioner::KernelRestartMode::Restore,
+                            had_snapshot: snapshot_available,
+                            snapshot_available,
+                            discard_failed: false,
+                        });
                     }
                     defunct
                 }

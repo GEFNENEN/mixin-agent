@@ -27,13 +27,14 @@ pub const BOOTSTRAP_EXECUTION_TIMEOUT_MS: u64 = 30_000;
 #[cfg(test)]
 pub const BOOTSTRAP_EXECUTION_TIMEOUT_MS: u64 = 500;
 pub const KERNEL_ABORT_GRACE_MS: u64 = 1_000;
-pub const KERNEL_BUSY_REUSE_WAIT_MS: u64 = 5_000;
+pub const KERNEL_BUSY_REUSE_WAIT_MS: u64 = 30_000;
 pub const KERNEL_BUSY_INTERRUPT_INTERVAL_MS: u64 = 500;
 /// How long a wait whose wake level was already pending at the write
-/// settles for before detaching: a quick cell answers its own tool result
-/// inline (one model turn saved), while a long cell backgrounds promptly
-/// and the steer proceeds.
-pub const KERNEL_LEVEL_WAKE_SETTLE_MS: u64 = 250;
+/// settles for before detaching: a quick cell (including one doing a quick
+/// host RPC such as `await rlm.inbox.read()` under CPU/disk load) answers its
+/// own tool result inline (one model turn saved), while a long cell still
+/// backgrounds promptly (< 1s) and the steer proceeds.
+pub const KERNEL_LEVEL_WAKE_SETTLE_MS: u64 = 750;
 pub const MAX_LATE_SENT_AGENT_MESSAGE_HANDLERS: usize = 256;
 pub const KERNEL_BUSY_AFTER_INTERRUPT_MESSAGE: &str = "The Python kernel is still running the previously interrupted cell. Wait and try again, or kill the kernel to start fresh.";
 /// The message when a state request or the runtime bootstrap cannot start
@@ -283,6 +284,7 @@ pub struct BackgroundCellOutcome {
 #[derive(Debug, Default)]
 pub struct PendingDetachedCompletions {
     count: std::sync::atomic::AtomicUsize,
+    notify: tokio::sync::Notify,
 }
 
 impl PendingDetachedCompletions {
@@ -292,6 +294,16 @@ impl PendingDetachedCompletions {
         self.count.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Wait for the next detached completion hold or awaited-bash release.
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    pub fn notify_release(&self) {
+        self.notify.notify_waiters();
+    }
+
+    /// Acquire a residency hold for one detached cell until dropped.
     pub(crate) fn acquire(self: &std::sync::Arc<Self>) -> DetachedCompletionHold {
         self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         DetachedCompletionHold {
@@ -301,6 +313,7 @@ impl PendingDetachedCompletions {
 
     fn release(&self) {
         self.count.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
     }
 }
 
@@ -568,4 +581,30 @@ pub fn parse_sent_agent_message(payload: &Value) -> Option<KernelSentAgentMessag
                 .map(str::to_string),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A hold's release wakes an enabled `notified()` waiter: the headless
+    /// barrier parks on that future while a detached cell is live, so the
+    /// release must wake it without any other signal (a drop after the
+    /// completion turn's final `idle_notify` fired).
+    #[tokio::test]
+    async fn a_hold_release_wakes_an_enabled_notified_waiter() {
+        let pending = std::sync::Arc::new(PendingDetachedCompletions::default());
+        let hold = pending.acquire();
+        assert_eq!(pending.count(), 1);
+        let notified = pending.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        drop(hold);
+        assert_eq!(pending.count(), 0);
+        let woken = tokio::time::timeout(std::time::Duration::from_secs(1), notified).await;
+        assert!(
+            woken.is_ok(),
+            "the hold release must wake the enabled notified waiter"
+        );
+    }
 }

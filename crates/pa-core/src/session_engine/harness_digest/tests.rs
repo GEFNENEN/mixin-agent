@@ -10,6 +10,7 @@ fn empty_state_digest_renders_placeholder() {
     let tmp = tempfile::tempdir().unwrap();
     let context = HarnessDigestContext {
         global_dir: tmp.path().join("harness"),
+        project_dir: None,
         local_dir: None,
         include_ipython: true,
         include_shell_examples: false,
@@ -23,6 +24,39 @@ fn empty_state_digest_renders_placeholder() {
     let message = harness_digest_message_text(&digest);
     assert!(message.starts_with("[harness-digest]"));
     assert!(message.ends_with("</harness_state>"));
+}
+
+#[test]
+fn project_entries_render_in_the_digest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let global_dir = tmp.path().join("agent").join("harness");
+    let project_dir = tmp.path().join("project-harness");
+    let mut project = crate::refinement::empty_harness_state();
+    project
+        .entries
+        .get_mut(&crate::refinement::RefinementKind::Memory)
+        .unwrap()
+        .insert(
+            "repo_convention".to_string(),
+            placement_memory(
+                "repo_convention",
+                "repo convention",
+                "run make check before a merge",
+                crate::refinement::HarnessScope::Project,
+            ),
+        );
+    crate::refinement::save_harness_state(&project_dir, &project).unwrap();
+    let context = HarnessDigestContext {
+        global_dir,
+        project_dir: Some(project_dir),
+        local_dir: None,
+        include_ipython: true,
+        include_shell_examples: false,
+        include_refine: true,
+    };
+    let digest = harness_digest_text(&context, HarnessQueryTerms::default());
+    assert!(digest.contains("[project:repo_convention]"));
+    assert!(digest.contains("run make check before a merge"));
 }
 
 #[test]
@@ -328,6 +362,7 @@ async fn placement_rig(
         Vec::new(),
         Some(HarnessDigestContext {
             global_dir,
+            project_dir: None,
             local_dir: Some(local_dir),
             include_ipython: false,
             include_shell_examples: false,

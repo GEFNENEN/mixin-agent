@@ -128,6 +128,10 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
         r#"{"type": "delete_rlm_subagent", "activeSessionId": "sess", "childId": "c1"}"#,
     ),
     (
+        "cleanup_rlm_subagents",
+        r#"{"type": "cleanup_rlm_subagents", "activeSessionId": "sess", "cleanupHours": 6}"#,
+    ),
+    (
         "wait_for_idle",
         r#"{"type": "wait_for_idle", "activeSessionId": "sess"}"#,
     ),
@@ -229,6 +233,43 @@ const WIRE_FIXTURES: &[(&str, &str)] = &[
     (
         "heartbeat_update",
         r#"{"type": "heartbeat_update", "activeSessionId": "sess", "action": "pause"}"#,
+    ),
+    (
+        "get_opencode_go_state",
+        r#"{"type": "get_opencode_go_state", "activeSessionId": "sess"}"#,
+    ),
+    (
+        "set_opencode_go_account",
+        r#"{"type": "set_opencode_go_account", "action": "remove", "accountId": "a1"}"#,
+    ),
+    (
+        "switch_opencode_go_account",
+        r#"{"type": "switch_opencode_go_account", "activeSessionId": "sess", "accountId": "a1"}"#,
+    ),
+    (
+        "review_get_state",
+        r#"{"type": "review_get_state", "activeSessionId": "sess"}"#,
+    ),
+    (
+        "review_set_stance",
+        r#"{"type": "review_set_stance", "activeSessionId": "sess", "findingId": "f1", "stance": "not_issue", "comment": "expected"}"#,
+    ),
+    (
+        "review_delete",
+        r#"{"type": "review_delete", "activeSessionId": "sess", "findingId": "f1"}"#,
+    ),
+    (
+        "review_cleanup_sessions",
+        r#"{"type": "review_cleanup_sessions", "activeSessionId": "sess"}"#,
+    ),
+    (
+        "review_update_session",
+        r#"{"type": "review_update_session", "activeSessionId": "sess", "enableOverride": "inherit"}"#,
+    ),
+    ("review_get_settings", r#"{"type": "review_get_settings"}"#),
+    (
+        "review_update_settings",
+        r#"{"type": "review_update_settings", "defaultEnabled": true}"#,
     ),
     (
         "set_model",

@@ -1,6 +1,7 @@
 use super::{
     auxiliary_model, compaction, compaction_exec, image_model_routing, ipython_state, model_usage,
-    provider_adapter, refine, semantic_edges, telemetry, usage_store, AgentSession, PromptBatchRow,
+    provider_adapter, refine, semantic_edges, telemetry, turn_hook, usage_store, AgentSession,
+    PromptBatchRow,
 };
 
 impl AgentSession {
@@ -21,6 +22,20 @@ impl AgentSession {
         images: &[pa_agent::types::ImageContent],
         batch: &[PromptBatchRow],
     ) -> anyhow::Result<()> {
+        let carries_images = !images.is_empty() || batch.iter().any(|row| !row.images.is_empty());
+        self.rearm_image_model_routing(carries_images).await
+    }
+
+    /// Arm (or clear) the session's image-model route for a turn. Called at
+    /// prompt admission and before a retry `continue_run()` so an `AgentEnd`
+    /// after a failed attempt does not drop an image-routed prompt back onto
+    /// the session's original text-only model.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the image-model router refuses the route or the
+    /// resolved model fails conversion across the agent loop boundary.
+    pub async fn rearm_image_model_routing(&self, carries_images: bool) -> anyhow::Result<()> {
         let Some(router) = self.image_model_router.as_ref() else {
             return Ok(());
         };
@@ -31,7 +46,6 @@ impl AgentSession {
             (router.swap_target)(None);
             self.agent.set_model_override(None);
         }
-        let carries_images = !images.is_empty() || batch.iter().any(|row| !row.images.is_empty());
         // The live thinking level (the agent state's, matching `request_output_budget`'s
         // read) rides the decision: a mid-run `/effort` or model switch must not
         // route with the build-time level.
@@ -147,6 +161,46 @@ impl AgentSession {
     /// keeps the fail-closed disabled default.
     pub fn set_agent_dir(&mut self, agent_dir: std::path::PathBuf) {
         self.agent_dir = Some(agent_dir);
+    }
+
+    /// Install the configured per-turn system-prompt hook (`turnHook`
+    /// settings). The hook runs at each admitted user turn; `None` keeps
+    /// the feature off.
+    pub fn set_turn_hook(&mut self, hook: Option<turn_hook::TurnHook>) {
+        self.turn_hook = hook;
+    }
+
+    /// Install the configured agent-end write-back hook (`stopHook`
+    /// settings): subscribes the loop listener that renders each finished
+    /// run and runs the hook command. The listener renders and spawns the
+    /// command inline (the loop awaits listeners before it settles, so the
+    /// child always lands while the host process is alive); only the wait
+    /// is detached, so neither a slow hook nor a failed one can fail a
+    /// run. `None` keeps the feature off.
+    pub async fn set_stop_hook(&self, hook: Option<std::sync::Arc<super::stop_hook::StopHook>>) {
+        let Some(hook) = hook else {
+            return;
+        };
+        let session = std::sync::Arc::clone(&self.session);
+        self.agent
+            .subscribe(move |event, _signal| {
+                let hook = std::sync::Arc::clone(&hook);
+                let session = std::sync::Arc::clone(&session);
+                Box::pin(async move {
+                    if let pa_agent::types::AgentEvent::AgentEnd { messages, .. } = event {
+                        let (session_id, cwd) = {
+                            let session = session.lock().await;
+                            (
+                                session.get_session_id().to_string(),
+                                session.get_cwd().display().to_string(),
+                            )
+                        };
+                        hook.note_agent_end(&session_id, &cwd, &messages);
+                    }
+                    Ok(())
+                })
+            })
+            .await;
     }
 
     /// Bind the kernel-state probe behind the post-compaction

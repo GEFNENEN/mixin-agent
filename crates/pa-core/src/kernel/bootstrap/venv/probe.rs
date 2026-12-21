@@ -5,12 +5,15 @@ use super::{
     collect_python_files, Digest, HashMap, KernelPythonSkill, Mutex, Path, PathBuf, Stdio,
     DEFAULT_RLM_EXTRA_PACKAGES,
 };
+use crate::kernel::bootstrap::runtime_code::SKILL_LOADER_CODE;
 
 fn python_imports(python: &str, module_name: &str) -> bool {
-    run_quiet(python, &["-c", &format!("import {module_name}")])
+    run_quiet(python, &["-c", &format!("import {module_name}")]).unwrap_or(false)
 }
 
-fn run_quiet(command: &str, args: &[&str]) -> bool {
+/// Whether the command exited successfully; `Err` when it could not be
+/// started at all, e.g. an interpreter this user may not execute.
+fn run_quiet(command: &str, args: &[&str]) -> std::io::Result<bool> {
     let mut child = std::process::Command::new(command);
     child
         // Never let the repository cwd shadow the installed runtime during a
@@ -29,7 +32,7 @@ fn run_quiet(command: &str, args: &[&str]) -> bool {
     if cfg!(windows) {
         child.env("PYTHONUTF8", "1");
     }
-    matches!(child.status(), Ok(status) if status.success())
+    Ok(child.status()?.success())
 }
 
 #[cfg(all(test, unix))]
@@ -74,10 +77,17 @@ mod safe_path_tests {
 /// The runtime-ready assertion from the TS product: a current
 /// prime-agent-runtime with the callable RLM surface, harness CRUD, bash
 /// handles, and protocol version 3.
-const RUNTIME_READY_CHECK: &str = "import inspect; import rlm; from rlm import McpIntegration; import rlm.mcp as mcp; from rlm.harness import HarnessEntry; _harness_methods = ['create_memory', 'update_memory', 'delete_memory', 'create_skill', 'update_skill', 'delete_skill', 'create_subagent', 'update_subagent', 'delete_subagent', 'create_prompt_note', 'update_prompt_note', 'delete_prompt_note', 'record_refinement']; _mcp_discovery_methods = ['list_plugins', 'search_plugins', 'list_connections', 'search_tools', 'describe_tool']; assert callable(mcp.list_tools); assert callable(mcp.call_tool); assert all(callable(getattr(mcp, _m, None)) for _m in _mcp_discovery_methods), \"rlm.mcp is missing MCP discovery methods (list_plugins, search_plugins, list_connections, search_tools, describe_tool); the kernel venv needs a current prime-agent-runtime\"; assert callable(rlm.spawn); assert hasattr(rlm, 'rlm'); assert callable(rlm.rlm.spawn); assert inspect.signature(rlm.spawn).parameters['name'].default is inspect.Parameter.empty; assert not hasattr(rlm, 'run'); assert not hasattr(rlm.rlm, 'run'); assert callable(rlm.end_turn); assert callable(rlm.rlm.end_turn); assert callable(rlm.host_request); assert callable(rlm.find_models); assert callable(rlm.rlm.find_models); assert callable(rlm.create_session); assert callable(rlm.rlm.create_session); assert callable(rlm.progress_note); assert callable(rlm.rlm.progress_note); assert callable(rlm.rename); assert callable(rlm.rlm.rename); assert hasattr(rlm, 'harness'); assert hasattr(rlm, 'get_harness_state'); assert hasattr(rlm.rlm, 'harness'); assert hasattr(rlm.rlm, 'get_harness_state'); assert all(callable(getattr(_harness, _method, None)) for _harness in (rlm.harness, rlm.rlm.harness) for _method in _harness_methods); assert 'reference' in HarnessEntry.__dataclass_fields__; assert 'scope' in HarnessEntry.__dataclass_fields__; assert 'reference' in inspect.signature(rlm.harness.create_skill).parameters; assert 'reference' in inspect.signature(rlm.harness.update_skill).parameters; assert 'global_' in inspect.signature(rlm.harness.create_memory).parameters; assert 'global_' in inspect.signature(rlm.get_harness_state).parameters; assert not hasattr(rlm, 'background'); assert not hasattr(rlm.rlm, 'background'); from rlm.bash import BashHandle, BashResult; assert callable(rlm.bash); assert list(inspect.signature(rlm.bash).parameters) == ['command', 'persistent', 'unknown']; assert callable(rlm.persistent_shells); assert callable(rlm._set_completion_notices_wired); assert all(callable(getattr(BashHandle, _m, None)) for _m in ('tail', 'output', 'poll', 'kill')); assert {'exit_code', 'output', 'duration'} <= set(BashResult.__dataclass_fields__); import rlm.repl as _repl; assert callable(_repl.main); assert callable(_repl.emit); assert callable(_repl.host_request); assert callable(_repl.is_active); assert _repl.PROTOCOL_VERSION == 3; assert callable(rlm.emit); assert not hasattr(rlm, 'HOST_COMM_TARGET'); assert not hasattr(mcp, 'install_shutdown_hook')";
+const RUNTIME_READY_CHECK: &str = "import inspect; import rlm; from rlm import McpIntegration; import rlm.mcp as mcp; from rlm.harness import HarnessEntry; _harness_methods = ['create_memory', 'update_memory', 'delete_memory', 'create_skill', 'update_skill', 'delete_skill', 'create_subagent', 'update_subagent', 'delete_subagent', 'create_prompt_note', 'update_prompt_note', 'delete_prompt_note', 'record_refinement']; _mcp_discovery_methods = ['list_plugins', 'search_plugins', 'list_connections', 'search_tools', 'describe_tool']; assert callable(mcp.list_tools); assert callable(mcp.call_tool); assert all(callable(getattr(mcp, _m, None)) for _m in _mcp_discovery_methods), \"rlm.mcp is missing MCP discovery methods (list_plugins, search_plugins, list_connections, search_tools, describe_tool); the kernel venv needs a current prime-agent-runtime\"; assert callable(rlm.spawn); assert hasattr(rlm, 'rlm'); assert callable(rlm.rlm.spawn); assert inspect.signature(rlm.spawn).parameters['name'].default is inspect.Parameter.empty; assert not hasattr(rlm, 'run'); assert not hasattr(rlm.rlm, 'run'); assert callable(rlm.end_turn); assert callable(rlm.rlm.end_turn); assert callable(rlm.restart_kernel); assert callable(rlm.rlm.restart_kernel); assert callable(rlm.host_request); assert callable(rlm.find_models); assert callable(rlm.rlm.find_models); assert callable(rlm.create_session); assert callable(rlm.rlm.create_session); assert callable(rlm.progress_note); assert callable(rlm.rlm.progress_note); assert callable(rlm.rename); assert callable(rlm.rlm.rename); assert hasattr(rlm, 'harness'); assert hasattr(rlm, 'get_harness_state'); assert hasattr(rlm.rlm, 'harness'); assert hasattr(rlm.rlm, 'get_harness_state'); assert all(callable(getattr(_harness, _method, None)) for _harness in (rlm.harness, rlm.rlm.harness) for _method in _harness_methods); assert 'reference' in HarnessEntry.__dataclass_fields__; assert 'scope' in HarnessEntry.__dataclass_fields__; assert 'reference' in inspect.signature(rlm.harness.create_skill).parameters; assert 'reference' in inspect.signature(rlm.harness.update_skill).parameters; assert 'global_' in inspect.signature(rlm.harness.create_memory).parameters; assert 'global_' in inspect.signature(rlm.get_harness_state).parameters; assert not hasattr(rlm, 'background'); assert not hasattr(rlm.rlm, 'background'); from rlm.bash import BashHandle, BashResult; assert callable(rlm.bash); assert list(inspect.signature(rlm.bash).parameters) == ['command', 'persistent', 'unknown']; assert callable(rlm.persistent_shells); assert callable(rlm._set_completion_notices_wired); assert all(callable(getattr(BashHandle, _m, None)) for _m in ('tail', 'output', 'poll', 'kill')); assert {'exit_code', 'output', 'duration'} <= set(BashResult.__dataclass_fields__); import rlm.repl as _repl; assert callable(_repl.main); assert callable(_repl.emit); assert callable(_repl.host_request); assert callable(_repl.is_active); assert _repl.PROTOCOL_VERSION == 3; assert callable(rlm.emit); assert not hasattr(rlm, 'HOST_COMM_TARGET'); assert not hasattr(mcp, 'install_shutdown_hook')";
 
-pub(crate) fn has_prime_agent_runtime(python: &str) -> bool {
+pub(crate) fn has_prime_agent_runtime(python: &str) -> std::io::Result<bool> {
     run_quiet(python, &["-c", RUNTIME_READY_CHECK])
+}
+
+/// The full readiness signal a record-less venv must show before it may be
+/// adopted: the runtime surface and `dill` both import. A partial install
+/// fails this and still gets rebuilt.
+pub(crate) fn has_working_runtime(python: &str) -> bool {
+    has_prime_agent_runtime(python).unwrap_or(false) && python_imports(python, "dill")
 }
 
 pub(crate) fn missing_rlm_extra_import_labels(python: &str) -> Vec<&'static str> {
@@ -88,15 +98,161 @@ pub(crate) fn missing_rlm_extra_import_labels(python: &str) -> Vec<&'static str>
         .collect()
 }
 
+fn python_imports_skill(python: &str, skill: &KernelPythonSkill) -> bool {
+    let probe = format!(
+        "{SKILL_LOADER_CODE}\n_prime_agent_import_skill_module(_prime_agent_sys.argv[1], _prime_agent_sys.argv[2])\n"
+    );
+    run_quiet(
+        python,
+        &[
+            "-c",
+            &probe,
+            &skill.import_name,
+            &skill.package_path.to_string_lossy(),
+        ],
+    )
+    .unwrap_or(false)
+}
+
 pub(crate) fn missing_python_skill_import_labels(
     python: &str,
     python_skills: &[KernelPythonSkill],
 ) -> Vec<String> {
     python_skills
         .iter()
-        .filter(|skill| !python_imports(python, &skill.import_name))
+        .filter(|skill| !python_imports_skill(python, skill))
         .map(|skill| format!("{} ({})", skill.name, skill.import_name))
         .collect()
+}
+
+#[cfg(all(test, unix))]
+mod skill_probe_tests {
+    use super::{
+        missing_python_skill_import_labels, python_imports, python_imports_skill,
+        KernelPythonSkill, Path,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    fn python_with_site_dir(dir: &Path, site: &Path) -> Option<String> {
+        let python = ["python3.11", "python3"].into_iter().find(|python| {
+            std::process::Command::new(python)
+                .args(["-P", "-s", "-c", "pass"])
+                .status()
+                .is_ok_and(|status| status.success())
+        })?;
+        let interpreter = dir.join("python-with-site");
+        std::fs::write(
+            &interpreter,
+            format!(
+                "#!/bin/sh\nPYTHONPATH=\"{}\" exec {python} \"$@\"\n",
+                site.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&interpreter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Some(interpreter.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn skill_probe_binds_to_selected_source_over_broken_or_absent_homonym() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = dir.path().join("site");
+        std::fs::create_dir_all(site.join("homonym")).unwrap();
+        std::fs::write(
+            site.join("homonym/__init__.py"),
+            "raise RuntimeError('broken installed homonym')\n",
+        )
+        .unwrap();
+        let Some(python) = python_with_site_dir(dir.path(), &site) else {
+            return;
+        };
+        assert!(!python_imports(&python, "homonym"));
+        assert!(!python_imports(&python, "only_selected"));
+
+        let selected_dir = dir.path().join("selected-skill");
+        std::fs::create_dir_all(selected_dir.join("src/homonym")).unwrap();
+        std::fs::write(
+            selected_dir.join("src/homonym/helper.py"),
+            "VALUE = 'selected-source'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            selected_dir.join("src/homonym/__init__.py"),
+            "from .helper import VALUE\nassert VALUE == 'selected-source'\n",
+        )
+        .unwrap();
+
+        let uninstalled_dir = dir.path().join("uninstalled-skill");
+        std::fs::create_dir_all(uninstalled_dir.join("src/only_selected")).unwrap();
+        std::fs::write(
+            uninstalled_dir.join("src/only_selected/__init__.py"),
+            "VALUE = 'local-only'\n",
+        )
+        .unwrap();
+
+        let skills = vec![
+            KernelPythonSkill {
+                name: "homonym".into(),
+                import_name: "homonym".into(),
+                package_path: selected_dir.clone(),
+                pyproject_path: selected_dir.join("pyproject.toml"),
+            },
+            KernelPythonSkill {
+                name: "only-selected".into(),
+                import_name: "only_selected".into(),
+                package_path: uninstalled_dir.clone(),
+                pyproject_path: uninstalled_dir.join("pyproject.toml"),
+            },
+        ];
+        assert!(python_imports_skill(&python, &skills[0]));
+        assert!(python_imports_skill(&python, &skills[1]));
+        assert!(missing_python_skill_import_labels(&python, &skills).is_empty());
+    }
+
+    #[test]
+    fn skill_probe_reports_broken_selected_source_instead_of_falling_back_to_homonym() {
+        let dir = tempfile::tempdir().unwrap();
+        let site = dir.path().join("site");
+        std::fs::create_dir_all(site.join("homonym")).unwrap();
+        std::fs::write(
+            site.join("homonym/__init__.py"),
+            "def run():\n    return 'installed-homonym'\n",
+        )
+        .unwrap();
+        let Some(python) = python_with_site_dir(dir.path(), &site) else {
+            return;
+        };
+        assert!(python_imports(&python, "homonym"));
+
+        let broken_dir = dir.path().join("broken-skill");
+        std::fs::create_dir_all(broken_dir.join("src/homonym")).unwrap();
+        std::fs::write(
+            broken_dir.join("src/homonym/__init__.py"),
+            "import _nonexistent_dep_t0112\n",
+        )
+        .unwrap();
+
+        let broken_skill = KernelPythonSkill {
+            name: "homonym".into(),
+            import_name: "homonym".into(),
+            package_path: broken_dir.clone(),
+            pyproject_path: broken_dir.join("pyproject.toml"),
+        };
+        assert!(!python_imports_skill(&python, &broken_skill));
+        assert_eq!(
+            missing_python_skill_import_labels(&python, &[broken_skill]),
+            vec!["homonym (homonym)".to_string()]
+        );
+
+        let no_source_skill = KernelPythonSkill {
+            name: "homonym".into(),
+            import_name: "homonym".into(),
+            package_path: dir.path().join("no-source"),
+            pyproject_path: dir.path().join("no-source/pyproject.toml"),
+        };
+        assert!(python_imports_skill(&python, &no_source_skill));
+        assert!(missing_python_skill_import_labels(&python, &[no_source_skill]).is_empty());
+    }
 }
 
 /// Process-global memo of a successful runtime-ready probe, tiered above the cross-process on-disk
@@ -226,7 +382,7 @@ pub(super) fn has_prime_agent_runtime_memoized(
         entries.insert(key, memo_path);
         return true;
     }
-    if !has_prime_agent_runtime(python) || !python_imports(python, "dill") {
+    if !has_prime_agent_runtime(python).unwrap_or(false) || !python_imports(python, "dill") {
         return false;
     }
     let mut memo = lock_probe_memo();

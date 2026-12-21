@@ -1,0 +1,1 @@
+- Added a project-scoped continual harness tier: refinements can persist per repository, stable across renames and worktrees, alongside the session-local and global stores.

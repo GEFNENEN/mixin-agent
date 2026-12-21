@@ -131,60 +131,6 @@ pub fn normalize_release_version(version: &str) -> &str {
     version.trim().trim_start_matches('v')
 }
 
-/// The update channel of a version: a preferred channel wins; otherwise a
-/// `-beta*` prerelease stays on nightly and anything else follows stable.
-#[must_use]
-pub fn resolve_update_channel(
-    current_version: &str,
-    preferred: Option<UpdateChannel>,
-) -> UpdateChannel {
-    if let Some(channel) = preferred {
-        return channel;
-    }
-    match parse_package_version(current_version).and_then(|parsed| parsed.prerelease) {
-        Some(prerelease) if prerelease.starts_with("beta") => UpdateChannel::Nightly,
-        _ => UpdateChannel::Stable,
-    }
-}
-
-/// The release channel (`beta.json` = nightly, `latest.json` = stable).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UpdateChannel {
-    Stable,
-    Nightly,
-}
-
-impl UpdateChannel {
-    /// The manifest file the channel publishes at the download base URL.
-    #[must_use]
-    pub fn manifest_path(self) -> &'static str {
-        match self {
-            Self::Stable => "latest.json",
-            Self::Nightly => "beta.json",
-        }
-    }
-
-    /// The channel's wire name.
-    #[must_use]
-    pub fn wire_name(self) -> &'static str {
-        match self {
-            Self::Stable => "stable",
-            Self::Nightly => "nightly",
-        }
-    }
-
-    /// Parse the wire name; an unknown value reads as unset (a preferred
-    /// channel then infers from the running version).
-    #[must_use]
-    pub fn from_wire(wire: &str) -> Option<Self> {
-        match wire {
-            "stable" => Some(Self::Stable),
-            "nightly" => Some(Self::Nightly),
-            _ => None,
-        }
-    }
-}
-
 /// Whether a version carries a prerelease tag: the stable channel publishes untagged
 /// releases; a tagged version there is an unpromoted train that can replace newer code.
 #[must_use]
@@ -233,47 +179,15 @@ fn same_base_opaque_build_tag(candidate_version: &str, current_version: &str) ->
     false
 }
 
-/// Whether `candidate_version` should replace `current_version` on the
-/// effective channel: same-channel updates must be strictly newer; an
-/// explicit switch accepts any different version whose base is not older.
+/// Whether `candidate_version` should replace `current_version`: the
+/// candidate must be strictly newer, and an opaque same-base build-tag
+/// shuffle is never update evidence.
 #[must_use]
-pub fn is_release_update_candidate(
-    candidate_version: &str,
-    current_version: &str,
-    channel: Option<UpdateChannel>,
-) -> bool {
-    // The opaque-tag refusal applies to the current channel — an explicit switch
-    // to another channel is operator intent and the switch branch below decides it.
-    if (channel.is_none() || channel == Some(resolve_update_channel(current_version, None)))
-        && same_base_opaque_build_tag(candidate_version, current_version)
-    {
+pub fn is_release_update_candidate(candidate_version: &str, current_version: &str) -> bool {
+    if same_base_opaque_build_tag(candidate_version, current_version) {
         return false;
     }
-    if is_newer_package_version(candidate_version, current_version) {
-        return true;
-    }
-    let Some(channel) = channel else {
-        return false;
-    };
-    if channel == resolve_update_channel(current_version, None) {
-        return false;
-    }
-    if normalize_release_version(candidate_version) == normalize_release_version(current_version) {
-        return false;
-    }
-    let Some(candidate) = parse_package_version(candidate_version) else {
-        return true;
-    };
-    let Some(current) = parse_package_version(current_version) else {
-        return true;
-    };
-    if candidate.major != current.major {
-        return candidate.major > current.major;
-    }
-    if candidate.minor != current.minor {
-        return candidate.minor > current.minor;
-    }
-    candidate.patch >= current.patch
+    is_newer_package_version(candidate_version, current_version)
 }
 
 #[cfg(test)]
@@ -326,18 +240,11 @@ mod tests {
         ));
         assert!(!is_release_update_candidate(
             "0.10.0-rust-64f66e3d",
-            "0.10.0-rust-4a8bcb15",
-            None
+            "0.10.0-rust-4a8bcb15"
         ));
-        assert!(is_release_update_candidate(
+        assert!(!is_release_update_candidate(
             "1.2.3-beta.5",
-            "1.2.3-rust-aaaa",
-            Some(UpdateChannel::Nightly)
-        ));
-        assert!(is_release_update_candidate(
-            "0.10.0-rust-64f66e3d",
-            "0.10.0-rust-4a8bcb15",
-            Some(UpdateChannel::Nightly)
+            "1.2.3-rust-aaaa"
         ));
         assert!(same_base_opaque_build_tag(
             "0.9.5-beta.1986.1.6f413ac",
@@ -349,8 +256,7 @@ mod tests {
         ));
         assert!(is_release_update_candidate(
             "0.9.5-beta.1987.1.9d2ecd0b",
-            "0.9.5-beta.1986.1.6f413ac",
-            None
+            "0.9.5-beta.1986.1.6f413ac"
         ));
         assert!(!same_base_opaque_build_tag(
             "0.10.1",
@@ -369,29 +275,13 @@ mod tests {
     }
 
     #[test]
-    fn channel_and_candidate_rules_match_ts() {
-        assert_eq!(
-            resolve_update_channel("1.2.3-beta.4", None),
-            UpdateChannel::Nightly
-        );
-        assert_eq!(resolve_update_channel("1.2.3", None), UpdateChannel::Stable);
-        assert_eq!(
-            resolve_update_channel("1.2.3", Some(UpdateChannel::Nightly)),
-            UpdateChannel::Nightly
-        );
-        assert_eq!(UpdateChannel::Stable.manifest_path(), "latest.json");
-        assert_eq!(UpdateChannel::Nightly.manifest_path(), "beta.json");
-        assert!(!is_release_update_candidate("1.2.3", "1.2.4", None));
-        assert!(is_release_update_candidate("1.2.4", "1.2.3", None));
-        assert!(is_release_update_candidate(
-            "1.2.3-beta.5",
-            "1.2.3",
-            Some(UpdateChannel::Nightly)
-        ));
+    fn candidate_rules_match_ts() {
+        assert!(!is_release_update_candidate("1.2.3", "1.2.4"));
+        assert!(is_release_update_candidate("1.2.4", "1.2.3"));
         assert!(!is_release_update_candidate(
-            "1.2.2",
-            "1.2.3",
-            Some(UpdateChannel::Nightly)
+            "1.2.3-beta.5",
+            "1.2.3-rust-aaaa"
         ));
+        assert!(!is_release_update_candidate("1.2.2", "1.2.3"));
     }
 }

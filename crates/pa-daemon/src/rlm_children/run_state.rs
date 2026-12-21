@@ -82,13 +82,21 @@ impl RunState {
         }
     }
 
-    /// A row rebuilt from the spawn ledger: settled, nothing owed.
+    /// A row rebuilt from the spawn ledger: settled, nothing owed. A reseeded
+    /// row has no in-memory end time; callers that need last activity pass the
+    /// durable session file's modification time.
+    #[cfg(test)]
     pub(super) fn reseeded(verdict: RunVerdict) -> Self {
+        Self::reseeded_at(verdict, None)
+    }
+
+    /// A reseeded row with its reconstructed last-activity time.
+    pub(super) fn reseeded_at(verdict: RunVerdict, ended_at_ms: Option<u64>) -> Self {
         Self {
             phase: RunPhase::Settled(verdict),
             prompt: PromptPhase::Admitted,
             changed: Arc::new(Notify::new()),
-            ended_at_ms: None,
+            ended_at_ms,
         }
     }
 

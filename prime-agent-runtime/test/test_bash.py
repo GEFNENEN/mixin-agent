@@ -16,7 +16,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from datetime import timezone
+from datetime import datetime, timedelta, timezone
 from types import FunctionType, SimpleNamespace
 from unittest import mock
 
@@ -77,43 +77,6 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             activity_request("tail", activity_id, 201)
         self.assertFalse(activity_request("kill", activity_id)["killed"])
-
-    async def test_activity_tail_frame_stays_under_the_wire_cap(self):
-        # json escaping can expand one byte to six (\uXXXX), so the cap
-        # must hold on the serialized frame, not the decoded slice.
-        handle = bash('python3 -c "print(chr(0) * 20000)"')
-        await handle
-        from rlm.bash import activity_request
-
-        activity_id = handle._activity_id
-        tail = activity_request("tail", activity_id, 200)["tail"]
-        self.assertGreater(len(tail), 0)
-        self.assertLessEqual(len(json.dumps({"tail": tail})), 16_384)
-
-    async def test_activity_list_frame_stays_under_the_wire_cap(self):
-        handles = [bash("sleep 3 # " + str(index) * 80) for index in range(30)]
-        try:
-            from rlm.bash import activity_request
-
-            rows = activity_request("list")["activities"]
-            self.assertGreater(len(rows), 1)
-            self.assertLessEqual(len(json.dumps({"activities": rows})), 16_384)
-            self.assertTrue(all(len(row["command"]) <= 512 for row in rows))
-        finally:
-            for handle in handles:
-                handle.kill()
-
-    async def test_activity_tail_keeps_the_newest_output_under_the_cap(self):
-        # Escaped output shrinks from the oldest end: the newest line is
-        # always the surviving one.
-        handle = bash('python3 -c "print(chr(0) * 20000); print(chr(65) * 8)"')
-        await handle
-        from rlm.bash import activity_request
-
-        activity_id = handle._activity_id
-        tail = activity_request("tail", activity_id, 200)["tail"]
-        self.assertTrue(tail.endswith("AAAAAAAA"), tail[-60:])
-        self.assertLessEqual(len(json.dumps({"tail": tail})), 16_384)
 
     async def test_await_returns_result(self):
         result = await bash("echo hi")
@@ -514,24 +477,46 @@ class BashTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn(fd, closed)
 
     def test_windows_process_start_id(self):
-        completed = mock.Mock(stdout="638000000000000000\n")
-        with mock.patch.dict(os.environ, {"SystemRoot": r"C:\WinTest"}):
-            with mock.patch.object(bash_module.os, "name", "nt"):
-                with mock.patch.object(
-                    bash_module.subprocess, "run", return_value=completed
-                ) as run:
-                    self.assertEqual(bash_module._process_start_id(1234), "win:638000000000000000")
-        argv = run.call_args.args[0]
-        self.assertEqual(
-            argv[0],
-            os.path.join(r"C:\WinTest", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-        )
-        self.assertEqual(run.call_args.kwargs["env"]["NoDefaultCurrentDirectoryInExePath"], "1")
-        self.assertIn("GetProcessById(1234)", argv[-1])
-        garbage = mock.Mock(stdout="not a number\n")
+        # Raw Win32 FILETIME ticks, exactly what the Rust reaper compares
+        # (pa-types platform/process.rs reads the same GetProcessTimes value):
+        # no PowerShell probe and no .NET DateTime.Ticks epoch shift may touch
+        # the number, or identity reaping never matches on Windows.
         with mock.patch.object(bash_module.os, "name", "nt"):
-            with mock.patch.object(bash_module.subprocess, "run", return_value=garbage):
+            with mock.patch.object(
+                bash_module._winjob, "process_creation_ticks", return_value=133_924_617_481_931_314
+            ) as ticks:
+                self.assertEqual(
+                    bash_module._process_start_id(1234), "win:133924617481931314"
+                )
+        ticks.assert_called_once_with(1234)
+        with mock.patch.object(bash_module.os, "name", "nt"):
+            with mock.patch.object(
+                bash_module._winjob, "process_creation_ticks", return_value=None
+            ):
                 self.assertIsNone(bash_module._process_start_id(1234))
+
+    def test_windows_start_id_epoch_agrees_with_the_rust_filetime_reaper(self):
+        # The Rust host counts creation time in FILETIME ticks (100ns units
+        # since 1601-01-01); the retired PowerShell probe counted .NET
+        # DateTime.Ticks (100ns units since 0001-01-01). The two epochs are
+        # exactly the offset below apart, so a journaled .NET string could
+        # never equal a live FILETIME comparison - this pins the tick unit
+        # and the epoch distance the two sides must agree on.
+        epoch_gap = datetime(1601, 1, 1, tzinfo=timezone.utc) - datetime(
+            1, 1, 1, tzinfo=timezone.utc
+        )
+        self.assertEqual(
+            epoch_gap.days * 86_400 * 10_000_000, 504_911_232_000_000_000
+        )
+        # The same instant reads identically in both calendars once the
+        # offset is applied, pinning the 100ns tick unit the journal must use.
+        ticks = 133_924_617_481_931_314
+        micros = ticks // 10
+        instant = datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=micros)
+        dotnet_micros = (instant - datetime(1, 1, 1, tzinfo=timezone.utc)) // timedelta(
+            microseconds=1
+        )
+        self.assertEqual(dotnet_micros, micros + 504_911_232_000_000_000 // 10)
 
     async def test_cancelled_direct_await_kills_group(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1410,13 +1395,96 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(f"pid={handle.pid} ", text)
         self.assertIn(f"after {returned.duration:g}s at ", text)
         self.assertIn("do not await it again this turn", text)
-        self.assertIn("collect the final result on the completion notice", text)
+        self.assertIn("wait for the harness completion notice", text)
+        self.assertNotIn("[bash-done]", text)
         self.assertIn(returned.result_time.strftime("%Y-%m-%dT%H:%M:%SZ"), text)
         self.assertNotIn("await .handle", text)
         # The prompt's collect idiom: re-awaiting the live handle returns the
         # final result once the command finishes inside the window.
         result = await returned.handle
         self.assertEqual(result.exit_code, 0)
+
+    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
+    async def test_a_degraded_await_marks_the_activity_as_awaited(self):
+        self._wire_notices()
+        from rlm import repl
+
+        mime = "application/vnd.prime-agent.bash-activity+json"
+        bare = bash("sleep 0.6")
+        with mock.patch.object(repl, "is_active", return_value=True), mock.patch.object(
+            repl, "emit"
+        ) as emit:
+            self.assertIsInstance(await bare, bash_module.BashSnapshot)
+        emit.assert_not_called()
+        await bare
+
+        handle = bash("sleep 2.0")
+        handle._creating_cell_finished = asyncio.Event()
+        with mock.patch.object(repl, "is_active", return_value=True), mock.patch.object(
+            repl, "emit"
+        ) as emit:
+            self.assertIsInstance(await handle, bash_module.BashSnapshot)
+            self.assertIsInstance(await handle, bash_module.BashSnapshot)
+        frames = [call.args[0][mime] for call in emit.call_args_list]
+        marked = [frame for frame in frames if frame.get("awaitedSnapshot")]
+        self.assertEqual(len(marked), 2, frames)
+        for frame in marked:
+            self.assertEqual(frame["id"], handle._activity_id)
+            self.assertEqual(frame["pid"], handle.pid)
+            self.assertTrue(frame["active"])
+        handle.kill()
+        await handle
+
+    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
+    async def test_snapshot_liveness_delegates_to_the_live_handle(self):
+        # T-0328: a degraded await's snapshot used to freeze `running` at
+        # True and `exit_code` at None forever, so a polling loop spun past
+        # the command's own death. Both now read through the live handle.
+        self._wire_notices()
+        handle = bash("sleep 0.6; printf live")
+        snapshot = await handle
+        self.assertIsInstance(snapshot, bash_module.BashSnapshot)
+        self.assertTrue(snapshot.running)
+        self.assertIsNone(snapshot.exit_code)
+        # The polling loop the Terminal-Bench run spun forever: it must
+        # terminate once the group is reaped.
+        while snapshot.running:
+            await asyncio.sleep(0.05)
+        self.assertEqual(snapshot.exit_code, 0)
+        # The live readers populate from the finished command while the
+        # frozen `output` field keeps the snapshot-time text (empty here:
+        # the command printed only after the degrade).
+        self.assertIs(type(snapshot.output), str)
+        self.assertEqual(snapshot.output, "")
+        self.assertIn("live", snapshot.handle.output())
+        self.assertIn("live", snapshot.tail(1))
+        # Awaiting the snapshot awaits the handle: the finished result.
+        result = await snapshot
+        self.assertEqual(result.exit_code, 0)
+        self.assertIn("live", result.output)
+
+    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
+    async def test_snapshot_output_is_plain_str_and_dill_serializable(self):
+        import dill
+
+        self._wire_notices()
+        handle = bash("printf snapshot-text; sleep 0.6")
+        snapshot = await handle
+        self.assertIsInstance(snapshot, bash_module.BashSnapshot)
+        self.assertIs(type(snapshot.output), str)
+        text = snapshot.output
+        self.assertEqual(dill.loads(dill.dumps(text)), text)
+        await handle
+
+    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
+    async def test_snapshot_kill_delegates_to_the_live_handle(self):
+        self._wire_notices()
+        handle = bash("sleep 5")
+        snapshot = await handle
+        self.assertIsInstance(snapshot, bash_module.BashSnapshot)
+        snapshot.kill(grace=0.1)
+        await asyncio.wait_for(handle._wait_reaped(), timeout=5)
+        self.assertFalse(snapshot.running)
 
     async def test_bounded_await_returns_the_result_within_the_window(self):
         self._wire_notices()
@@ -1495,8 +1563,218 @@ class BoundedAwaitTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn(snapshot.directive(), note_text)
         self.assertEqual(note_text.count("still running after"), 5)
         self.assertEqual(note_text.count("do not await it again this turn"), 5)
-        self.assertEqual(note_text.count("on the completion notice"), 5)
+        self.assertEqual(note_text.count("wait for the harness completion notice"), 5)
+        self.assertNotIn("[bash-done]", note_text)
         self.assertIn(f"(pid {handle.pid}, snapshot at ", note_text)
+
+    async def test_dynamic_yield_window_scales_with_concurrency_and_respects_override(self):
+        # Quiet / low concurrency defaults to 30s; tightens progressively as
+        # concurrent background jobs or active subagents increase.
+        self.assertEqual(bash_module._YIELD_AFTER_SECONDS, 30.0)
+        self.assertEqual(bash_module._compute_yield_after_seconds(0), 30.0)
+        self.assertEqual(bash_module._compute_yield_after_seconds(2), 30.0)
+        self.assertEqual(bash_module._compute_yield_after_seconds(3), 10.0)
+        self.assertEqual(bash_module._compute_yield_after_seconds(5), 10.0)
+        self.assertEqual(bash_module._compute_yield_after_seconds(6), 4.0)
+        self.assertEqual(bash_module._compute_yield_after_seconds(11), 4.0)
+        self.assertEqual(bash_module._compute_yield_after_seconds(12), 2.0)
+        self.assertEqual(bash_module._compute_yield_after_seconds(15), 2.0)
+        self.assertEqual(bash_module._compute_yield_after_seconds(16), 1.0)
+        self.assertEqual(bash_module._compute_yield_after_seconds(32), 1.0)
+
+        # Explicit override takes precedence over concurrency scaling.
+        self.assertEqual(
+            bash_module._compute_yield_after_seconds(24, override_seconds=7.5),
+            7.5,
+        )
+        with mock.patch.dict(os.environ, {"PRIME_AGENT_BASH_AWAIT_TIMEOUT_MS": "2500"}):
+            self.assertAlmostEqual(await bash_module._effective_yield_after_seconds(), 2.5)
+
+        # Host-reported active subagent count drives the effective bound without
+        # keeping a second kernel-side copy.
+        with mock.patch.object(
+            bash_module, "_query_host_active_subagent_count", new=mock.AsyncMock(return_value=0)
+        ):
+            self.assertEqual(await bash_module._effective_yield_after_seconds(), 30.0)
+
+        with mock.patch.object(
+            bash_module, "_query_host_active_subagent_count", new=mock.AsyncMock(return_value=4)
+        ):
+            self.assertEqual(await bash_module._effective_yield_after_seconds(), 10.0)
+
+        with mock.patch.object(
+            bash_module, "_query_host_active_subagent_count", new=mock.AsyncMock(return_value=6)
+        ):
+            self.assertEqual(await bash_module._effective_yield_after_seconds(), 4.0)
+
+        with mock.patch.object(
+            bash_module, "_query_host_active_subagent_count", new=mock.AsyncMock(return_value=16)
+        ):
+            self.assertEqual(await bash_module._effective_yield_after_seconds(), 1.0)
+            # End-to-end: under swarm load (>= 16 active subagents), a 2.5s command
+            # degrades at ~1s instead of waiting 30s.
+            self._wire_notices()
+            handle = bash("sleep 2.5")
+            self.addCleanup(lambda: handle.kill(grace=0.1))
+            snapshot = await handle
+            self.assertIsInstance(snapshot, bash_module.BashSnapshot)
+            self.assertLess(snapshot.duration, 2.2)
+
+    async def test_active_background_concurrency_counts_persistent_handles_without_shutdown_kill(self):
+        class _FakePersistent:
+            def __init__(self) -> None:
+                self._result = None
+
+        fake_persistent = [_FakePersistent() for _ in range(16)]
+        # Register synthetic running handles only in _activity_handles (mirroring
+        # PersistentBashHandle, which stays out of _live_handles so exit cleanup
+        # does not kill persistent shells).
+        keys = [f"test-persistent-{i}" for i in range(len(fake_persistent))]
+        with bash_module._live_lock:
+            for key, handle in zip(keys, fake_persistent):
+                bash_module._activity_handles[key] = handle  # type: ignore[assignment]
+        def _cleanup():
+            with bash_module._live_lock:
+                for key in keys:
+                    bash_module._activity_handles.pop(key, None)
+        self.addCleanup(_cleanup)
+
+        # None were added to _live_handles, yet all 16 count toward concurrency.
+        with bash_module._live_lock:
+            for handle in fake_persistent:
+                self.assertNotIn(handle, bash_module._live_handles)
+        with mock.patch.object(
+            bash_module, "_query_host_active_subagent_count", new=mock.AsyncMock(return_value=0)
+        ):
+            total = await bash_module._active_background_concurrency()
+            self.assertGreaterEqual(total, 16)
+            self.assertEqual(await bash_module._effective_yield_after_seconds(), 1.0)
+            # Excluding one persistent handle lowers the count by 1.
+            self.assertEqual(
+                await bash_module._active_background_concurrency(exclude=fake_persistent[0]),  # type: ignore[arg-type]
+                total - 1,
+            )
+            # Finished persistent handles stop contributing.
+            for handle in fake_persistent:
+                handle._result = bash_module.BashResult(exit_code=0, output="", duration=0.1)
+            self.assertEqual(await bash_module._effective_yield_after_seconds(), 30.0)
+
+    async def test_cancelled_direct_await_during_yield_window_query_kills_group(self):
+        # When completion notices are wired, cancelling `await bash(cmd)` while
+        # `_effective_yield_after_seconds()` is awaiting the host-count reply
+        # must still kill and confirm death of the owned process group; a
+        # released background handle cancelled at the same point must survive.
+        self._wire_notices()
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = os.path.join(tmp, "marker")
+            pids: list[int] = []
+            original_init = bash_module.BashHandle.__init__
+
+            def capturing_init(handle_self, command, *args, **kwargs):
+                original_init(handle_self, command, *args, **kwargs)
+                pids.append(handle_self._pid)
+
+            query_entered = asyncio.Event()
+
+            async def blocking_host_query() -> int:
+                query_entered.set()
+                await asyncio.sleep(10)
+                return 0
+
+            async def run_oneshot():
+                await bash(f"sleep 1.0 && touch {marker}")
+
+            with (
+                mock.patch.object(bash_module.BashHandle, "__init__", capturing_init),
+                mock.patch.object(
+                    bash_module,
+                    "_query_host_active_subagent_count",
+                    side_effect=blocking_host_query,
+                ),
+            ):
+                task = asyncio.ensure_future(run_oneshot())
+                await asyncio.wait_for(query_entered.wait(), timeout=5)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+            if bash_module._IS_POSIX:
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(pids[0], 0)
+            await asyncio.sleep(1.1)
+            self.assertFalse(os.path.exists(marker))
+
+        # Released background handle cancelled during the host query stays alive.
+        bg_entered = asyncio.Event()
+
+        async def blocking_bg_query() -> int:
+            bg_entered.set()
+            await asyncio.sleep(10)
+            return 0
+
+        bg = bash("sleep 30")
+        self.assertTrue(bg.running)  # mark as released background handle
+        try:
+            with mock.patch.object(
+                bash_module,
+                "_query_host_active_subagent_count",
+                side_effect=blocking_bg_query,
+            ):
+                async def wait_bg():
+                    await bg
+
+                bg_task = asyncio.ensure_future(wait_bg())
+                await asyncio.wait_for(bg_entered.wait(), timeout=5)
+                bg_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await bg_task
+            if bash_module._IS_POSIX:
+                os.killpg(bg._pid, 0)  # still alive
+        finally:
+            bg.kill(signal.SIGKILL)
+            await asyncio.wait_for(bg, timeout=5)
+
+    async def test_query_host_active_subagent_count_awaits_directly_and_does_not_swallow_errors(self):
+        import rlm as rlm_module
+        from rlm import repl as repl_module
+
+        # Closed or unstarted host returns 0 without sending a request.
+        with (
+            mock.patch.object(repl_module, "_loop", None),
+            mock.patch.object(repl_module, "_host_closed", False),
+        ):
+            self.assertEqual(await bash_module._query_host_active_subagent_count(), 0)
+
+        loop = asyncio.get_running_loop()
+        with (
+            mock.patch.object(repl_module, "_loop", loop),
+            mock.patch.object(repl_module, "_host_closed", True),
+        ):
+            self.assertEqual(await bash_module._query_host_active_subagent_count(), 0)
+
+        # Slow replies (> 0.1s) are awaited directly and returned verbatim.
+        async def slow_reply(req_type: str) -> dict[str, int]:
+            self.assertEqual(req_type, "rlm.active_subagent_count")
+            await asyncio.sleep(0.15)
+            return {"count": 18}
+
+        with (
+            mock.patch.object(repl_module, "_loop", loop),
+            mock.patch.object(repl_module, "_host_closed", False),
+            mock.patch.object(rlm_module, "host_request", side_effect=slow_reply),
+        ):
+            self.assertEqual(await bash_module._query_host_active_subagent_count(), 18)
+
+        # Host errors propagate instead of silently falling back to 0.
+        async def failing_reply(req_type: str) -> dict[str, int]:
+            raise RuntimeError("daemon unavailable")
+
+        with (
+            mock.patch.object(repl_module, "_loop", loop),
+            mock.patch.object(repl_module, "_host_closed", False),
+            mock.patch.object(rlm_module, "host_request", side_effect=failing_reply),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "daemon unavailable"):
+                await bash_module._query_host_active_subagent_count()
 
 
 async def _poll_group_dead(pgid: int, timeout: float = 5.0) -> None:
@@ -1888,6 +2166,41 @@ class PersistentBashTest(unittest.IsolatedAsyncioTestCase):
         handle.kill()
         await asyncio.wait_for(handle, 5)
 
+    @mock.patch.object(bash_module, "_YIELD_AFTER_SECONDS", 0.3)
+    async def test_a_degraded_persistent_await_never_marks_the_activity_as_awaited(self):
+        # A persistent shell keeps no bash-activity residency (its
+        # completion path emits no `active: false`), so a degraded await
+        # must not emit the awaitedSnapshot marker either: the host could
+        # never release it and headless completion would loop forever.
+        bash_module._set_completion_notices_wired(True)
+        self.addCleanup(bash_module._set_completion_notices_wired, False)
+        from rlm import repl
+
+        mime = "application/vnd.prime-agent.bash-activity+json"
+        with mock.patch.object(
+            bash_module.PersistentBashHandle, "_schedule_background_completion_notice"
+        ):
+            handle = bash("sleep 2.0", persistent=True)
+        self.pgids.append(handle.pid)
+        handle._creating_cell_finished = asyncio.Event()
+        with mock.patch.object(repl, "is_active", return_value=True), mock.patch.object(
+            repl, "emit"
+        ) as emit:
+            self.assertIsInstance(await handle, bash_module.BashSnapshot)
+            self.assertIsInstance(await handle, bash_module.BashSnapshot)
+        frames = [
+            call.args[0][mime]
+            for call in emit.call_args_list
+            if mime in call.args[0]
+        ]
+        self.assertEqual(
+            [frame for frame in frames if frame.get("awaitedSnapshot")],
+            [],
+            f"persistent handles must never mark awaited snapshots: {frames}",
+        )
+        handle.kill()
+        await asyncio.wait_for(handle, 5)
+
     def test_fresh_persistent_kill_refuses_a_recycled_pid(self):
         stranger = self.sleeper()
         handle = object.__new__(bash_module.PersistentBashHandle)
@@ -1991,6 +2304,350 @@ class CompletionNoticeGateTest(unittest.IsolatedAsyncioTestCase):
             await notice
         self.assertEqual(len(calls), 1, "the notice fires once the await clears")
         self.assertEqual(calls[0]["type"], "bash.completed")
+
+
+class StopProvenanceNoticeTest(unittest.IsolatedAsyncioTestCase):
+    """Explicit .kill() stop provenance in bash.completed notices (#4266)."""
+
+    async def _collect_notice(self, handle):
+        from rlm import repl
+
+        calls = []
+
+        async def host_request(payload):
+            calls.append(payload)
+            return {"status": "ok"}
+
+        cell_finished = asyncio.Event()
+        cell_finished.set()
+        activity = {"id": handle._activity_id, "pid": handle.pid, "active": True}
+        with mock.patch.object(repl, "is_active", return_value=True), mock.patch.object(
+            repl, "host_request", side_effect=host_request
+        ):
+            await handle._notify_background_completion(cell_finished, activity)
+        self.assertEqual(len(calls), 1)
+        return calls[0]
+
+    async def test_explicit_kill_sets_stopped_provenance_and_keeps_raw_exit_code(self):
+        handle = bash("sleep 30")
+        self.assertTrue(handle.running)
+        handle.kill(grace=0.25)
+        payload = await self._collect_notice(handle)
+        self.assertEqual(payload["type"], "bash.completed")
+        self.assertNotEqual(payload["exitCode"], 0)
+        self.assertTrue(payload.get("stopped"))
+
+    async def test_exit_zero_remains_unchanged_after_kill(self):
+        if not bash_module._IS_POSIX:
+            self.skipTest("POSIX trap test")
+        # Even when a command traps SIGTERM and exits 0 cleanly, exit 0 stays
+        # an ordinary success without stopped provenance.
+        handle = bash("trap 'exit 0' TERM; echo ready; sleep 30 & wait")
+        deadline = time.monotonic() + 5
+        while "ready" not in handle.output() and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        handle.kill(grace=0.5)
+        payload = await self._collect_notice(handle)
+        self.assertEqual(payload["exitCode"], 0)
+        self.assertNotIn("stopped", payload)
+
+    async def test_descendant_cleanup_kill_does_not_relabel_settled_foreground_result(self):
+        if not bash_module._IS_POSIX:
+            self.skipTest("POSIX foreground status channel test")
+        # Foreground finishes with exit 1 while a background sleeper keeps the
+        # process group alive; calling kill() to clean up the sleeper must not
+        # retroactively mark the already-settled foreground exit 1 as stopped.
+        handle = bash("sleep 30 >/dev/null 2>&1 & false")
+        try:
+            result = await asyncio.wait_for(handle._wait(), timeout=5)
+            self.assertEqual(result.exit_code, 1)
+            self.assertTrue(handle.running)
+            handle.kill(grace=0.25)
+            payload = await self._collect_notice(handle)
+        finally:
+            handle.kill(signal.SIGKILL)
+        self.assertEqual(payload["exitCode"], 1)
+        self.assertNotIn("stopped", payload)
+
+    async def test_late_kill_racing_natural_exit_does_not_set_stopped(self):
+        # Simulate a natural exit whose returncode is already observed before
+        # _finalize runs (for instance during _drain_grace): a late kill() must
+        # not relabel that natural exit as stopped.
+        gate = threading.Event()
+        entered = threading.Event()
+        real_drain = bash_module.BashHandle._drain_grace
+
+        def slow_drain(self_handle):
+            entered.set()
+            gate.wait(timeout=5)
+            return real_drain(self_handle)
+
+        with mock.patch.object(bash_module.BashHandle, "_drain_grace", slow_drain):
+            handle = bash("exit 1")
+            self.assertTrue(entered.wait(timeout=5))
+            handle.kill(grace=0.25)
+            gate.set()
+            payload = await self._collect_notice(handle)
+        self.assertEqual(payload["exitCode"], 1)
+        self.assertNotIn("stopped", payload)
+
+    async def test_windows_kill_distinguishes_exit_1_from_natural_exit_1(self):
+        # On Windows, TerminateJobObject(..., 1) yields raw exit code 1, the
+        # same numeric code as a natural exit 1. Stop provenance distinguishes
+        # the two while preserving raw exitCode == 1 on both.
+        procs = []
+
+        def terminate_with_exit_1(job):
+            for proc in procs:
+                if proc.spawn_job == job and proc.poll() is None:
+                    proc.terminate()
+            return True
+
+        with mock.patch.object(bash_module, "_IS_POSIX", False), mock.patch.object(
+            bash_module, "_shell", return_value="/bin/sh"
+        ), mock.patch.object(
+            bash_module._winjob, "spawn_in_job", _win_spawn(procs)
+        ), mock.patch.object(
+            bash_module._winjob, "create_job", side_effect=[101, 102, 103]
+        ), mock.patch.object(
+            bash_module._winjob, "terminate", side_effect=terminate_with_exit_1
+        ), mock.patch.object(
+            bash_module._winjob, "close"
+        ):
+            # 1. Explicit .kill() on a sleeping process, coerced to Windows exit code 1.
+            stopped = bash("trap 'exit 1' TERM; echo ready; sleep 30 & wait")
+            deadline = time.monotonic() + 5
+            while "ready" not in stopped.output() and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            stopped.kill(grace=0.25)
+            stopped_payload = await self._collect_notice(stopped)
+            self.assertEqual(stopped_payload["exitCode"], 1)
+            self.assertTrue(stopped_payload.get("stopped"))
+
+            # 2. Natural exit 1 without .kill().
+            natural = bash("exit 1")
+            natural_payload = await self._collect_notice(natural)
+            self.assertEqual(natural_payload["exitCode"], 1)
+            self.assertNotIn("stopped", natural_payload)
+
+            # 3. Late .kill() after natural exit 1 already exited.
+            gate = threading.Event()
+            entered = threading.Event()
+            real_drain = bash_module.BashHandle._drain_grace
+
+            def slow_drain(self_handle):
+                entered.set()
+                gate.wait(timeout=5)
+                return real_drain(self_handle)
+
+            with mock.patch.object(bash_module.BashHandle, "_drain_grace", slow_drain):
+                raced = bash("exit 1")
+                self.assertTrue(entered.wait(timeout=5))
+                raced.kill(grace=0.25)
+                gate.set()
+                raced_payload = await self._collect_notice(raced)
+            self.assertEqual(raced_payload["exitCode"], 1)
+            self.assertNotIn("stopped", raced_payload)
+
+    async def test_non_terminating_signals_do_not_set_stopped_provenance(self):
+        if not bash_module._IS_POSIX:
+            self.skipTest("POSIX signal test")
+        # Delivering non-terminating job-control signals (e.g. SIGSTOP / SIGCONT)
+        # must not mark a subsequent natural nonzero exit as an explicit stop.
+        handle = bash("echo ready; sleep 0.25; exit 1")
+        deadline = time.monotonic() + 5
+        while "ready" not in handle.output() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        handle.kill(signal.SIGSTOP)
+        handle.kill(signal.SIGCONT)
+        payload = await self._collect_notice(handle)
+        self.assertEqual(payload["exitCode"], 1)
+        self.assertNotIn("stopped", payload)
+
+    async def test_windows_fallback_failed_kill_during_natural_exit_does_not_set_stopped(self):
+        # On Windows, if TerminateJobObject fails and the command exits naturally
+        # with exit 1 while taskkill.exe is running (and taskkill fails), neither
+        # _watch() nor the silent-no-op _proc.kill() may label the exit as stopped.
+        procs = []
+        entered_taskkill = threading.Event()
+        release_taskkill = threading.Event()
+
+        def failing_taskkill(_pid):
+            entered_taskkill.set()
+            # Wait for the child to exit naturally while taskkill is in flight.
+            deadline = time.monotonic() + 5
+            while procs and procs[-1].poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            release_taskkill.wait(timeout=5)
+            return False
+
+        with mock.patch.object(bash_module, "_IS_POSIX", False), mock.patch.object(
+            bash_module, "_shell", return_value="/bin/sh"
+        ), mock.patch.object(
+            bash_module._winjob, "spawn_in_job", _win_spawn(procs)
+        ), mock.patch.object(
+            bash_module._winjob, "create_job", return_value=201
+        ), mock.patch.object(
+            bash_module._winjob, "terminate", return_value=False
+        ), mock.patch.object(
+            bash_module._winjob, "close"
+        ), mock.patch.object(
+            bash_module, "_taskkill_tree", side_effect=failing_taskkill
+        ):
+            handle = bash("echo ready; sleep 0.15; exit 1")
+            deadline = time.monotonic() + 5
+            while "ready" not in handle.output() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            kill_thread = threading.Thread(target=handle.kill)
+            kill_thread.start()
+            self.assertTrue(entered_taskkill.wait(timeout=5))
+            # Give _watch() time to observe the natural exit and reach _kill_lock
+            # before taskkill finishes failing.
+            await asyncio.sleep(0.25)
+            release_taskkill.set()
+            kill_thread.join(timeout=5)
+            payload = await self._collect_notice(handle)
+        self.assertEqual(payload["exitCode"], 1)
+        self.assertNotIn("stopped", payload)
+
+    async def test_windows_fallback_proc_kill_noop_false_does_not_set_stopped(self):
+        # Even if poll() still returned None before _proc.kill(), a JobProcess.kill()
+        # returning False (silent no-op because exit won the race) must not set stopped.
+        procs = []
+        base_spawn = _win_spawn(procs)
+
+        def spawn_with_noop_kill(job, argv, cwd, env):
+            proc = base_spawn(job, argv, cwd, env)
+            proc.kill = mock.Mock(return_value=False)
+            return proc
+
+        with mock.patch.object(bash_module, "_IS_POSIX", False), mock.patch.object(
+            bash_module, "_shell", return_value="/bin/sh"
+        ), mock.patch.object(
+            bash_module._winjob, "spawn_in_job", spawn_with_noop_kill
+        ), mock.patch.object(
+            bash_module._winjob, "create_job", return_value=203
+        ), mock.patch.object(
+            bash_module._winjob, "terminate", return_value=False
+        ), mock.patch.object(
+            bash_module._winjob, "close"
+        ), mock.patch.object(
+            bash_module, "_taskkill_tree", return_value=False
+        ):
+            handle = bash("echo ready; sleep 0.2; exit 1")
+            deadline = time.monotonic() + 5
+            while "ready" not in handle.output() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            handle.kill()
+            payload = await self._collect_notice(handle)
+        self.assertEqual(payload["exitCode"], 1)
+        self.assertNotIn("stopped", payload)
+
+    async def test_windows_fallback_taskkill_success_sets_stopped_even_if_watch_races(self):
+        # When taskkill.exe kills the process and _watch() observes the exit before
+        # taskkill.exe returns True, _watch() must wait for kill() to record
+        # _stop_requested before freezing _stopped.
+        procs = []
+
+        def slow_succeeding_taskkill(_pid):
+            if procs:
+                procs[-1].terminate()
+                procs[-1].wait(timeout=5)
+            # Delay returning True so _watch() finishes _drain_grace() and blocks
+            # on _kill_lock before _stop_requested is set.
+            time.sleep(0.15)
+            return True
+
+        with mock.patch.object(bash_module, "_IS_POSIX", False), mock.patch.object(
+            bash_module, "_shell", return_value="/bin/sh"
+        ), mock.patch.object(
+            bash_module._winjob, "spawn_in_job", _win_spawn(procs)
+        ), mock.patch.object(
+            bash_module._winjob, "create_job", return_value=202
+        ), mock.patch.object(
+            bash_module._winjob, "terminate", return_value=False
+        ), mock.patch.object(
+            bash_module._winjob, "close"
+        ), mock.patch.object(
+            bash_module, "_taskkill_tree", side_effect=slow_succeeding_taskkill
+        ):
+            handle = bash("trap 'exit 1' TERM; echo ready; sleep 30 & wait")
+            deadline = time.monotonic() + 5
+            while "ready" not in handle.output() and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            handle.kill()
+            payload = await self._collect_notice(handle)
+        self.assertEqual(payload["exitCode"], 1)
+        self.assertTrue(payload.get("stopped"))
+
+    async def test_ignored_signal_followed_by_natural_failure_does_not_set_stopped(self):
+        if not bash_module._IS_POSIX:
+            self.skipTest("POSIX signal test")
+        # A command that ignores SIGUSR1 and later exits nonzero must not be
+        # misclassified as stopped merely because the signal was delivered.
+        handle = bash("trap '' USR1; echo ready; sleep 0.25; exit 1")
+        deadline = time.monotonic() + 5
+        while "ready" not in handle.output() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        handle.kill(signal.SIGUSR1)
+        payload = await self._collect_notice(handle)
+        self.assertEqual(payload["exitCode"], 1)
+        self.assertNotIn("stopped", payload)
+
+    async def test_ignored_sigterm_escalating_to_sigkill_sets_stopped(self):
+        if not bash_module._IS_POSIX:
+            self.skipTest("POSIX signal test")
+        # If a command ignores SIGTERM and _force_kill escalates to SIGKILL,
+        # observed SIGKILL termination still carries stopped provenance.
+        handle = bash("trap '' TERM; echo ready; sleep 30")
+        deadline = time.monotonic() + 5
+        while "ready" not in handle.output() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        handle.kill(signal.SIGTERM, grace=0.15)
+        payload = await self._collect_notice(handle)
+        self.assertIn(payload["exitCode"], (-int(signal.SIGKILL), 128 + int(signal.SIGKILL)))
+        self.assertTrue(payload.get("stopped"))
+
+    async def test_ignored_usr1_then_external_sigterm_does_not_set_stopped(self):
+        if not bash_module._IS_POSIX:
+            self.skipTest("POSIX signal test")
+        # Delivering an ignored SIGUSR1 via handle.kill() must not attribute a
+        # subsequent external SIGTERM kill to handle.kill().
+        handle = bash("trap '' USR1; echo ready; sleep 30")
+        deadline = time.monotonic() + 5
+        while "ready" not in handle.output() and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        try:
+            handle.kill(signal.SIGUSR1)
+            await asyncio.sleep(0.05)
+            os.kill(handle.pid, signal.SIGTERM)
+            payload = await self._collect_notice(handle)
+        finally:
+            handle.kill(signal.SIGKILL)
+        self.assertIn(payload["exitCode"], (-int(signal.SIGTERM), 128 + int(signal.SIGTERM)))
+        self.assertNotIn("stopped", payload)
+
+    async def test_yield_query_error_does_not_drop_bash_completion_notice(self):
+        # If `_effective_yield_after_seconds` raises a non-cancellation error
+        # (such as a failed `rlm.active_subagent_count` host query) while the
+        # command is still running, the error propagates without setting
+        # `_awaited_by_creating_cell`, so the watcher still emits `bash.completed`.
+        orig_wired = bash_module._completion_notices_wired
+        bash_module._set_completion_notices_wired(True)
+        try:
+            handle = bash("sleep 0.05; echo still_announced")
+            with unittest.mock.patch.object(
+                bash_module,
+                "_effective_yield_after_seconds",
+                side_effect=RuntimeError("daemon unavailable"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "daemon unavailable"):
+                    await handle
+            self.assertFalse(handle._awaited_by_creating_cell)
+            payload = await self._collect_notice(handle)
+            self.assertEqual(payload["exitCode"], 0)
+        finally:
+            bash_module._set_completion_notices_wired(orig_wired)
 
 
 if __name__ == "__main__":

@@ -107,19 +107,21 @@ $version = & $binary --version
 if (-not $version) { throw 'the release binary did not answer --version' }
 & $py scripts/release/assemble_artifacts.py --repo-root $repo --version $version --target x86_64-pc-windows-msvc --binary $binary --catalog-assets $assets --out-dir $dist
 if ($LASTEXITCODE -ne 0) { throw 'assemble_artifacts.py failed for the msvc target' }
-$artifact = "prime-agent-$version-win32-x64.tar.gz"
+$artifact = "mixin-agent-$version-win32-x64.tar.gz"
 if (-not (Test-Path (Join-Path $dist $artifact))) { throw "the assembled artifact is missing: $artifact" }
 
 # 3. The local channel: the stable pointer, the manifest with the win32-x64
 #    row (the shape release.yml's emission publishes), the versioned prefix.
 $channel = Join-Path $scratch 'channel'
-$releaseDir = Join-Path $channel "releases\v$version"
+$latestDir = Join-Path $channel "releases\latest\download"
+New-Item -ItemType Directory -Path $latestDir -Force | Out-Null
+$releaseDir = Join-Path $channel "releases\download\v$version"
 New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
 Copy-Item (Join-Path $dist $artifact) $releaseDir
 Copy-Item (Join-Path $dist 'SHA256SUMS') $releaseDir
-Set-Content -LiteralPath (Join-Path $channel 'stable') -Value $version -NoNewline
+Set-Content -LiteralPath (Join-Path $latestDir 'stable') -Value $version -NoNewline
 $manifestRow = "{`"platform`": `"win32-x64`", `"file`": `"$artifact`", `"sha256`": `"$( (Get-FileHash -LiteralPath (Join-Path $releaseDir $artifact) -Algorithm SHA256).Hash.ToLower() )`"}"
-Set-Content -LiteralPath (Join-Path $channel 'latest.json') -Value "{`"version`": `"v$version`", `"binaries`": [$manifestRow], `"binaries_v2`": [$manifestRow]}"
+Set-Content -LiteralPath (Join-Path $latestDir 'latest.json') -Value "{`"version`": `"v$version`", `"binaries`": [$manifestRow], `"binaries_v2`": [$manifestRow]}"
 
 # 4. Serve the channel on localhost (the installers read everything from
 #    this one base URL).
@@ -160,7 +162,6 @@ try {
     $prefixA = Join-Path $scratch 'prefix-a'
     New-Item -ItemType Directory -Path $prefixA | Out-Null
     $env:PRIME_AGENT_DOWNLOAD_BASE_URL = $base
-    $env:PRIME_AGENT_RELEASE_CHANNEL = 'stable'
     $env:PRIME_AGENT_RUST_PREFIX = $prefixA
     $env:PRIME_AGENT_ALLOW_HTTP = '1'
     # The transcript is captured (the fallback harness's pattern): it is the
@@ -194,7 +195,6 @@ try {
     $bash = 'C:\Program Files\Git\bin\bash.exe'
     if (-not (Test-Path $bash)) { throw "Git Bash is required for the sh route: $bash" }
     $env:PRIME_AGENT_DOWNLOAD_BASE_URL = $base
-    $env:PRIME_AGENT_RELEASE_CHANNEL = 'stable'
     $env:PRIME_AGENT_RUST_PREFIX = $prefixB
     $env:PRIME_AGENT_ALLOW_HTTP = '1'
     & $bash (Join-Path $repo 'install-rust.sh')
