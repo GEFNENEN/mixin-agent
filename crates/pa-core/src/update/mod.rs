@@ -48,6 +48,28 @@ pub fn is_secure_update_url(url: &str) -> bool {
 pub const INSECURE_UPDATE_URL_MESSAGE: &str =
     "refusing to fetch an update over an insecure URL: https is required (plain http only to loopback)";
 
+/// The latest-release asset URL for a channel file: `{base}/releases/latest/download/{name}`.
+/// The channel manifest (`latest.json`), the version pointer (`stable`) and the installer
+/// scripts all live as assets on the latest published release.
+#[must_use]
+pub fn latest_channel_asset_url(base_url: &str, name: &str) -> String {
+    format!(
+        "{}/releases/latest/download/{name}",
+        base_url.trim_end_matches('/')
+    )
+}
+
+/// The versioned release asset URL: `{base}/releases/download/v{version}/{file}`.
+/// The archives and their `SHA256SUMS` live as assets on the `v<version>` release.
+#[must_use]
+pub fn versioned_release_asset_url(base_url: &str, version: &str, file: &str) -> String {
+    format!(
+        "{}/releases/download/v{}/{file}",
+        base_url.trim_end_matches('/'),
+        version.trim_start_matches('v')
+    )
+}
+
 /// The HTTP client for every update fetch: each redirect hop must pass
 /// [`is_secure_update_url`] too, so an https URL cannot hand the fetch to a
 /// plaintext one; the hop limit stays reqwest's default of ten.
@@ -81,7 +103,7 @@ mod tests {
         // A local mirror and the tests' own servers stay usable.
         assert!(is_secure_update_url("http://127.0.0.1:8080/latest.json"));
         assert!(is_secure_update_url("http://localhost:9/install.sh"));
-        assert!(is_secure_update_url("http://[::1]:8080/beta.json"));
+        assert!(is_secure_update_url("http://[::1]:8080/latest.json"));
         // A remote plaintext URL is refused in any spelling.
         assert!(!is_secure_update_url(
             "http://pub.example.r2.dev/latest.json"

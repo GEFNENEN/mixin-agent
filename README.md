@@ -19,8 +19,8 @@ Prime Agent: A Self-Improving RLM Harness
 </p>
 
 <p align="center">
-  <a href="https://github.com/PrimeIntellect-ai/prime-agent/actions/workflows/ci.yml">
-    <img src="https://github.com/PrimeIntellect-ai/prime-agent/actions/workflows/ci.yml/badge.svg" alt="CI" />
+  <a href="https://github.com/GEFNENEN/mixin-agent/actions/workflows/ci.yml">
+    <img src="https://github.com/GEFNENEN/mixin-agent/actions/workflows/ci.yml/badge.svg" alt="CI" />
   </a>
   <a href="https://arxiv.org/abs/2608.23552">
     <img src="https://img.shields.io/badge/arXiv-2608.23552-b31b1b.svg" alt="arXiv" />
@@ -33,6 +33,15 @@ Prime Agent: A Self-Improving RLM Harness
   </a>
 </p>
 
+> ### About this fork
+>
+> **Mixin Agent** is a fork of [PrimeIntellect-ai/prime-agent](https://github.com/PrimeIntellect-ai/prime-agent), maintained at [GEFNENEN/mixin-agent](https://github.com/GEFNENEN/mixin-agent).
+>
+> - **Upstream:** `PrimeIntellect-ai/prime-agent`. This repository keeps the GitHub fork relationship; upstream is synced periodically. Fork-specific changes are listed in [`PATCHES.md`](PATCHES.md); the sync process is in [`MAINTAINING.md`](MAINTAINING.md).
+> - **Identity & coexistence:** this fork installs as `mixin-agent` (command `mixin-agent`, install prefix `~/.local/share/mixin-agent`, config `~/.mixin-agent`). It has its own runtime identity and can coexist with an official Prime Agent installation.
+> - **Releases & updates:** releases are published on this repository's GitHub Releases with this fork's own version line (from `0.1.0`); installed builds auto-update from this repository's channel.
+> - **Desktop client:** [GEFNENEN/mixin-agent-desktop](https://github.com/GEFNENEN/mixin-agent-desktop).
+
 Prime Agent is an open-source coding and research agent for general and long-running work. It is designed around two core abstractions:
 
 - The **[Recursive Language Model (RLM)](https://www.primeintellect.ai/blog/rlm)** treats context as variables (*prompt-as-a-variable*) and tools like recursive subagents as function calls (*programmatic tool /sub-agent calling*) inside a persistent REPL.
@@ -43,13 +52,13 @@ Prime Agent is an open-source coding and research agent for general and long-run
 Install the latest stable version with the one-command installer:
 
 ```bash
-curl -fsSL https://app.primeintellect.ai/prime-agent/install.sh | sh
+curl -fsSL https://github.com/GEFNENEN/mixin-agent/releases/latest/download/install.sh | sh
 ```
 
 On Windows, install from PowerShell:
 
 ```powershell
-irm https://app.primeintellect.ai/prime-agent/install.ps1 | iex
+irm https://github.com/GEFNENEN/mixin-agent/releases/latest/download/install.ps1 | iex
 ```
 
 The Windows installer downloads the latest stable Windows x64 build and verifies its checksum before installation.

@@ -1,12 +1,11 @@
 # install.ps1 — the Windows-native installer for Prime Agent (Rust build).
 #
-# THE ONE-LINER (the production endpoint serves the stable installer):
+# THE ONE-LINER (the fork's GitHub Releases channel):
 #
-#   irm https://app.primeintellect.ai/prime-agent/install.ps1 | iex
+#   irm https://github.com/GEFNENEN/mixin-agent/releases/latest/download/install.ps1 | iex
 #
-# The release pipeline's publish step renders this file to <base>/install.ps1
-# (the stable channel) and <base>/install-beta.ps1 (the beta channel), the
-# build's download base + channel stamped in.
+# The release workflow uploads this file as the release's install.ps1 asset
+# (an anonymous latest-release download).
 #
 # The Git Bash route is the same channel through install-rust.sh (the sh
 # one-liner `curl -fsSL .../install.sh | sh` under Git Bash/MSYS2/Cygwin);
@@ -14,17 +13,15 @@
 # layout — $PREFIX\share\prime-agent\ (the payload) and $PREFIX\bin\
 # (the launcher pair) — so either route can update the other's install.
 #
-# THE CHANNEL (install-rust.sh parity): the channel pointer (<base>/stable
-# or <base>/beta) gives the version, the channel manifest (<base>/latest.json
-# or <base>/beta.json) gives this platform's artifact row, and the versioned
-# release prefix serves the tarball plus its SHA256SUMS; the checksum is
-# verified before anything is published. Every file this installer reads
-# comes from the download base. CI may fetch this script from a GitHub ref
-# to verify changes before they reach the production installer endpoint.
+# THE CHANNEL (install-rust.sh parity): the channel pointer
+# (<base>/releases/latest/download/stable) gives the version, the channel
+# manifest (<base>/releases/latest/download/latest.json) gives this
+# platform's artifact row, and the versioned release
+# (<base>/releases/download/v<version>/) serves the tarball plus its
+# SHA256SUMS; the checksum is verified before anything is published.
 #
-# CHANNEL SELECTION: the production installer uses stable. A missing
-# platform artifact is a release error, not permission to switch channels.
-# Beta remains available through an explicit channel selection.
+# CHANNEL SELECTION: the installer is stable-only. A missing platform
+# artifact is a release error, never permission to switch channels.
 #
 # NO TYPESCRIPT TAKEOVER STEPS: the TypeScript product never shipped a
 # Windows build, so there is no TS daemon, native install, or npm package
@@ -33,8 +30,7 @@
 # binary open; the payload swap needs the daemon down first).
 #
 # Configuration (environment, install-rust.sh's own knobs):
-#   PRIME_AGENT_DOWNLOAD_BASE_URL  the R2-backed download base
-#   PRIME_AGENT_RELEASE_CHANNEL    stable | beta
+#   PRIME_AGENT_DOWNLOAD_BASE_URL  the download base (the GitHub repo URL)
 #   PRIME_AGENT_VERSION            pin an exact version
 #   PRIME_AGENT_RUST_PREFIX        install prefix (default: $HOME\.local)
 #   PRIME_AGENT_UV_BIN_DIR         uv install dir (default: $HOME\.local\bin)
@@ -57,12 +53,9 @@ try {
 & {
 $ErrorActionPreference = 'Stop'
 
-# The publish-rendered defaults: the release pipeline copies this file to
-# <base>/install.ps1 with $DownloadBaseUrlDefault set to the R2 public base
-# and $ReleaseChannelDefault set to the channel; the repo-file default is
-# the same bucket-root base install-rust.sh carries, so the raw repo copy
-# installs out of the box too.
-$DownloadBaseUrlDefault = 'https://pub-728493de92a943e2a9b2d17b4719f318.r2.dev'
+# The channel default: the fork's GitHub Releases channel (the repo copy of
+# this script is uploaded as the release's install.ps1 asset).
+$DownloadBaseUrlDefault = 'https://github.com/GEFNENEN/mixin-agent'
 $ReleaseChannelDefault = 'stable'
 
 # The installer-owned bookkeeping, initialized BEFORE any Fail can run
@@ -184,12 +177,11 @@ function Save-Release {
 
 # --- the knobs ----------------------------------------------------------------
 $baseUrl = if ($env:PRIME_AGENT_DOWNLOAD_BASE_URL) { $env:PRIME_AGENT_DOWNLOAD_BASE_URL } else { $DownloadBaseUrlDefault }
-$channelRequested = $env:PRIME_AGENT_RELEASE_CHANNEL
-$channel = if ($channelRequested) { $channelRequested } else { $ReleaseChannelDefault }
+$channel = $ReleaseChannelDefault
 $versionPin = $env:PRIME_AGENT_VERSION
 $prefix = if ($env:PRIME_AGENT_RUST_PREFIX) { $env:PRIME_AGENT_RUST_PREFIX } else { Join-Path $HOME '.local' }
 
-# THE HTTPS RULE: the channel is served over the R2-backed domain, and a
+# THE HTTPS RULE: the channel is served over https, and a
 # plaintext download base would let a network attacker swap the payload
 # the checksum then "verifies" into place. The one escape hatch is the
 # explicitly-named knob for local-channel/e2e use (install-rust.sh carries
@@ -203,7 +195,7 @@ if ($baseUrl -notmatch '^https://') {
     }
 }
 $baseUrl = $baseUrl.TrimEnd('/')
-if (@('stable', 'beta') -notcontains $channel) { Fail "unknown release channel: $channel (stable or beta)" }
+if ($channel -ne 'stable') { Fail "unknown release channel: $channel (only stable is published)" }
 # The prefix does not need to exist (a fresh Windows profile has no
 # $HOME\.local; the share/bin creation below makes it), but it must name
 # a directory path, not an existing FILE.
@@ -225,9 +217,10 @@ if ($env:PRIME_AGENT_UV_BIN_DIR -and $env:PRIME_AGENT_UV_BIN_DIR.Contains(';')) 
     Fail "PRIME_AGENT_UV_BIN_DIR must not contain a semicolon (the Windows PATH separator): $($env:PRIME_AGENT_UV_BIN_DIR)"
 }
 
-# The channel files: the pointer (<base>/stable or <base>/beta) names the
-# version, the channel manifest (<base>/latest.json or <base>/beta.json)
-# the rows; the version resolution below reads the pair per channel.
+# The channel files: the pointer (<base>/releases/latest/download/stable)
+# names the version, the channel manifest
+# (<base>/releases/latest/download/latest.json) the rows; the version
+# resolution below reads the pair.
 
 # The platform this script serves: the channel manifest's win32-x64 row
 # (the TS NATIVE_PLATFORMS spelling pa-core::update::install reads) — a
@@ -247,7 +240,7 @@ if ($effectiveArchitecture -ne 'AMD64') {
 # the channel manifest must carry for this platform (the reader's own rule,
 # pa-core::update::release::parse_channel_manifest).
 function ExpectedFileName($version, $platform) {
-    return "prime-agent-$version-$platform.tar.gz"
+    return "mixin-agent-$version-$platform.tar.gz"
 }
 
 # --- resolve the version (the channel pointer, or the pinned version) --------
@@ -259,11 +252,10 @@ function ExpectedFileName($version, $platform) {
 # PAIR, retrying once on a version mismatch (the publish writes the
 # manifest first and the pointer second: a read between the two writes sees
 # the old pointer with the new manifest — a transient window, not a broken
-# channel — install-rust.sh's consistency retry). Both explicitly selected
-# channels use the same pair reader and retry discipline.
+# channel — install-rust.sh's consistency retry).
 function Read-ChannelPair($channelName) {
     $pairPointer = $channelName
-    $pairManifestName = if ($channelName -eq 'beta') { 'beta.json' } else { 'latest.json' }
+    $pairManifestName = 'latest.json'
     $attempt = 0
     # The same quiet discipline as the download block: these reads are web
     # cmdlets too (their progress records flash the console); pinned here,
@@ -280,9 +272,9 @@ function Read-ChannelPair($channelName) {
             # spelling is a valid historical form - normalize it (the manifest's
             # version is bare; the release prefix and the artifact names carry
             # no extra `v` - the bots' finding).
-            $pairVersion = (Invoke-RestMethod -Uri "$baseUrl/$pairPointer" -UseBasicParsing).ToString().Trim().TrimStart('v')
-            if (-not $pairVersion) { Fail "could not resolve the latest $channelName version from $baseUrl/$pairPointer" }
-            $pairManifest = Invoke-RestMethod -Uri "$baseUrl/$pairManifestName" -UseBasicParsing
+            $pairVersion = (Invoke-RestMethod -Uri "$baseUrl/releases/latest/download/$pairPointer" -UseBasicParsing).ToString().Trim().TrimStart('v')
+            if (-not $pairVersion) { Fail "could not resolve the latest $channelName version from $baseUrl/releases/latest/download/$pairPointer" }
+            $pairManifest = Invoke-RestMethod -Uri "$baseUrl/releases/latest/download/$pairManifestName" -UseBasicParsing
             $pairManifestVersion = ($pairManifest.version).ToString().TrimStart('v')
             if ($pairManifestVersion -eq $pairVersion) { break }
             $attempt += 1
@@ -341,7 +333,7 @@ if ($versionPin) {
 }
 
 # --- the tarball + SHA256SUMS from the versioned release prefix ----------------
-$releasePrefix = "releases/v$version"
+$releasePrefix = "releases/download/v$version"
 $download = Join-Path ([IO.Path]::GetTempPath()) ("prime-agent-download-{0}" -f [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $download | Out-Null
 $script:primeAgentInstallScratch = $download

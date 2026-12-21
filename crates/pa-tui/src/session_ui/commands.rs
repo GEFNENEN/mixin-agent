@@ -314,69 +314,6 @@ impl SessionUi {
             "traces" => {
                 self.handle_traces_command(resolved, view).await?;
             }
-            // `/nightly [on|off|status]` (TS `interactive-mode.ts`
-            // 5455-5484): status resolves the effective channel; on (or
-            // bare) and off/stable save the `updateChannel` setting that
-            // `/update` and `prime-agent update` follow.
-            "nightly" => {
-                let arg = resolved.args.trim().to_lowercase();
-                if arg == "status" {
-                    // The channel resolves through the client-settings seam; a surface
-                    // without it never claims a channel.
-                    let Some(settings) = &self.client_settings else {
-                        self.note("/nightly is not available in this client yet", view);
-                        return Ok(());
-                    };
-                    let preferred = settings.update_channel();
-                    let channel = settings.effective_update_channel(&view.chrome.version);
-                    let source = if preferred.is_some() {
-                        "set in settings"
-                    } else {
-                        "inferred from the running version"
-                    };
-                    self.note(
-                        &format!(
-                            "Updates follow the {channel} channel ({source}). v{} installed.",
-                            view.chrome.version
-                        ),
-                        view,
-                    );
-                    return Ok(());
-                }
-                if arg == "off" || arg == "stable" {
-                    // The pin persists through the client-settings seam; a surface without
-                    // it never claims the pin.
-                    let Some(settings) = &self.client_settings else {
-                        self.note("/nightly is not available in this client yet", view);
-                        return Ok(());
-                    };
-                    if let Err(error) = settings.set_update_channel("stable") {
-                        self.error_row(&format!("{error:#}"), view);
-                        return Ok(());
-                    }
-                    self.note(
-                        "Updates now follow the stable channel. Run /update to install the latest build.",
-                        view,
-                    );
-                    return Ok(());
-                }
-                if !arg.is_empty() && arg != "on" {
-                    self.error_row("Usage: /nightly [on|off|status]", view);
-                    return Ok(());
-                }
-                let Some(settings) = &self.client_settings else {
-                    self.note("/nightly is not available in this client yet", view);
-                    return Ok(());
-                };
-                if let Err(error) = settings.set_update_channel("nightly") {
-                    self.error_row(&format!("{error:#}"), view);
-                    return Ok(());
-                }
-                self.note(
-                    "Updates now follow the nightly channel. Run /update to install the latest nightly build.",
-                    view,
-                );
-            }
             // `/factory [on|off|status]`: the factory's opt-in gate (the
             // operator's directive: the factory is disabled until the
             // user turns it on). The toggle persists `factory.enabled` —

@@ -233,15 +233,6 @@ jobs:
         run: |
           pwsh -NoProfile -File scripts/release/test_windows_install.ps1 2>&1 | Tee-Object -FilePath win-install-e2e.log
           exit $LASTEXITCODE
-      # Production defaults stay on stable, including when its artifact is
-      # missing. Explicit beta installs remain supported independently.
-      - name: windows installer channel selection (stable default, explicit beta)
-        id: channel_fallback
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          pwsh -NoProfile -File scripts/release/test_windows_channel_fallback.ps1 2>&1 | Tee-Object -FilePath win-channel-fallback.log
-          exit $LASTEXITCODE
       # THE RAW ONE-LINER on the real channel, end to end: install.ps1
       # itself from raw.githubusercontent (the ref under test, before its
       # publication to the README's production endpoint), then the manifest,
@@ -262,7 +253,7 @@ jobs:
           Start-Transcript -Path win-raw-one-liner.log
           $installExit = 0
           try {
-            irm "https://raw.githubusercontent.com/PrimeIntellect-ai/prime-agent/$env:RAW_REF/install.ps1" | iex
+            irm "https://raw.githubusercontent.com/GEFNENEN/mixin-agent/$env:RAW_REF/install.ps1" | iex
           } catch {
             $installExit = 1
             Write-Output "RAW_ONE_LINER: the one-liner threw: $($_.Exception.Message)"
@@ -292,10 +283,10 @@ jobs:
       - name: Summary + the overall verdict
         shell: pwsh
         run: |
-          $summary = "WIN_BATTERY pa-types=${{ steps.pa_types.outcome }} pa-core=${{ steps.pa_core.outcome }} pa-daemon=${{ steps.pa_daemon.outcome }} pa-tui=${{ steps.pa_tui.outcome }} pa-cli=${{ steps.pa_cli.outcome }} install-e2e=${{ steps.install_e2e.outcome }} channel-fallback=${{ steps.channel_fallback.outcome }} raw-one-liner=${{ steps.raw_one_liner.outcome }}"
+          $summary = "WIN_BATTERY pa-types=${{ steps.pa_types.outcome }} pa-core=${{ steps.pa_core.outcome }} pa-daemon=${{ steps.pa_daemon.outcome }} pa-tui=${{ steps.pa_tui.outcome }} pa-cli=${{ steps.pa_cli.outcome }} install-e2e=${{ steps.install_e2e.outcome }} raw-one-liner=${{ steps.raw_one_liner.outcome }}"
           Add-Content -Path win_battery_summary.log -Value $summary
           Write-Output $summary
-          if (@("${{ steps.pa_types.outcome }}", "${{ steps.pa_core.outcome }}", "${{ steps.pa_daemon.outcome }}", "${{ steps.pa_tui.outcome }}", "${{ steps.pa_cli.outcome }}", "${{ steps.install_e2e.outcome }}", "${{ steps.channel_fallback.outcome }}", "${{ steps.raw_one_liner.outcome }}") -contains 'failure') { exit 1 }
+          if (@("${{ steps.pa_types.outcome }}", "${{ steps.pa_core.outcome }}", "${{ steps.pa_daemon.outcome }}", "${{ steps.pa_tui.outcome }}", "${{ steps.pa_cli.outcome }}", "${{ steps.install_e2e.outcome }}", "${{ steps.raw_one_liner.outcome }}") -contains 'failure') { exit 1 }
       - name: Upload the per-crate logs
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

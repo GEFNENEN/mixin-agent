@@ -13,7 +13,6 @@ use pa_core::update::install::{
 use pa_core::update::release::{artifact_for_platform, latest_release};
 use pa_core::update::version::{
     has_prerelease_tag, is_base_version_downgrade, is_release_update_candidate,
-    resolve_update_channel, UpdateChannel,
 };
 
 /// The manifest fetch timeout.
@@ -78,7 +77,6 @@ pub async fn plan(
     install_root: &Path,
     force: bool,
     rollback: bool,
-    channel: Option<UpdateChannel>,
     download_base_override: Option<&str>,
 ) -> Result<UpdatePlan> {
     let active = read_installation(install_root, CURRENT_LAUNCHER);
@@ -137,14 +135,9 @@ pub async fn plan(
             );
         }
     }
-    let Some(release) = latest_release(
-        running.version.as_str(),
-        channel,
-        &base_url,
-        MANIFEST_TIMEOUT,
-    )
-    .await
-    .with_context(|| "Could not resolve a compiled release. The installed version was kept.")?
+    let Some(release) = latest_release(running.version.as_str(), &base_url, MANIFEST_TIMEOUT)
+        .await
+        .with_context(|| "Could not resolve a compiled release. The installed version was kept.")?
     else {
         return Ok(UpdatePlan::Skipped {
             reason: "Could not resolve a compiled release; the installed version was kept."
@@ -161,10 +154,7 @@ pub async fn plan(
     }
     // A tagged build is a train that was never promoted: a tagged install over
     // newer code is the obsolete-train incident (`--force` overrides).
-    let effective_channel =
-        channel.unwrap_or_else(|| resolve_update_channel(running.version.as_str(), None));
-    if !force && effective_channel == UpdateChannel::Stable && has_prerelease_tag(&release.version)
-    {
+    if !force && has_prerelease_tag(&release.version) {
         return Ok(UpdatePlan::Skipped {
             reason: format!(
                 "The stable channel published a pre-release build ({}); the installed version was kept.",
@@ -180,7 +170,7 @@ pub async fn plan(
             ),
         });
     }
-    if !force && !is_release_update_candidate(&release.version, running.version.as_str(), channel) {
+    if !force && !is_release_update_candidate(&release.version, running.version.as_str()) {
         return Ok(UpdatePlan::Skipped {
             reason: format!(
                 "No update candidate: the installed version {} is current.",
@@ -194,9 +184,10 @@ pub async fn plan(
             current_platform_alias()
         )
     })?;
-    // Channel manifests carry a basename; immutable assets and checksums
-    // live under releases/v<version>, just as the shipped TS installer reads.
-    let archive_url = format!("{base_url}/releases/v{}/{}", release.version, artifact.file);
+    // Channel manifests carry a basename; the versioned archive lives as an
+    // asset on the v<version> GitHub release (releases/download/v<version>/).
+    let archive_url =
+        pa_core::update::versioned_release_asset_url(&base_url, &release.version, &artifact.file);
     let archive_sha256 = artifact.sha256.clone();
     Ok(UpdatePlan::Update {
         version: release.version,

@@ -1,226 +1,214 @@
-# Release pipeline for Prime Agent (Rust).
+# Release pipeline for mixin-agent — the fork's GitHub Releases channel (stable only).
 #
-# THE TWO BUILD ROUTES (one promote gate):
-#   - a plain vX.Y.Z tag (stable) BUILDS its own 5-target matrix: the stable
-#     cadence is rare, and its cut must not depend on a continuous run the
-#     staleness gate may have skipped (a superseded push builds nothing) or
-#     artifact retention may have evicted;
-#   - a vX.Y.Z-beta* tag (nightly) CONSUMES the continuous build's
-#     artifacts: continuous already built the exact parent commit the
-#     nightly tag names (nightly.yml waits out that run's green build
-#     matrix before cutting the tag), so rebuilding here would pay the
-#     full matrix twice per green merge for a tree that differs from its
-#     parent only by the version rows. The reuse-continuous job downloads
-#     that run's workflow artifacts (the download-by-run route the
-#     installer's old bootstrap used) and restamps them to the beta
-#     version — packaging only, no rebuild; the built bytes stay the
-#     continuous build's (the restamp re-proves what it can on the runner
-#     and asserts the continuous commit; the rest is continuous's own
-#     green gates on that commit). Both routes upload the same
-#     artifacts-<target> set into this run, so the promote gate consumes
-#     one shape from either route.
-#   - the Windows target (build-windows) BUILDS on both routes: continuous
-#     builds no Windows target, so a beta has no win32 artifact to consume.
+# Two acts, one workflow:
 #
+#   1. PREPARE (workflow_dispatch, input: the version) bumps the workspace
+#      version in Cargo.toml (plus the Cargo.lock member rows, via
+#      `cargo update --workspace`), pushes `release/vX.Y.Z` and opens the
+#      release PR (title `release: vX.Y.Z`, base main). The PR is the
+#      release's reviewed surface; merging it is shipping.
+#   2. PUBLISH (pull_request closed on a merged `release: vX.Y.Z` PR) verifies
+#      the merge commit's Cargo.toml version, builds the 5-target matrix,
+#      assembles the archives, emits the channel manifest (latest.json),
+#      the `stable` pointer, SHA256SUMS and the installer scripts, creates
+#      the annotated tag vX.Y.Z via the GitHub API and publishes the GitHub
+#      release (draft -> assets -> publish, so the `releases/latest` flip is
+#      atomic).
+#
+# THE CHANNEL LAYOUT (pa-core::update): base = this repository URL;
+#   {base}/releases/latest/download/latest.json
+#   {base}/releases/latest/download/stable
+#   {base}/releases/latest/download/install.sh
+#   {base}/releases/latest/download/install.ps1
+#   {base}/releases/download/v<version>/mixin-agent-<version>-<platform>.tar.gz
+#   {base}/releases/download/v<version>/SHA256SUMS
+#
+# Only the repository's own GITHUB_TOKEN is used (contents: write); no PAT
+# and no GitHub App. A GITHUB_TOKEN-opened PR does not trigger pull_request
+# workflows (GitHub's recursion guard), so the release PR runs no CI — the
+# version bump is a mechanical two-row change reviewed by the merge itself.
 
 name: release
 
 on:
-  push:
-    tags:
-      # A plain tag publishes the stable channel (latest.json); a -beta*
-      # prerelease tag publishes the nightly channel (beta.json) - the two
-      # channels pa-core::update::version::UpdateChannel reads.
-      - "v[0-9]+.[0-9]+.[0-9]+"
-      - "v[0-9]+.[0-9]+.[0-9]+-beta*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The release version (x.y.z, no v prefix)"
+        required: true
+        type: string
+  pull_request:
+    types: [closed]
+    branches: [main]
 
 permissions: {}
 
 concurrency:
-  # Every tag promotes under its own group: a queued promotion is never
-  # canceled by another tag (single-pending groups would drop a queued
-  # run), so every published tag gets its versioned artifacts. The rolling nightly
-  # refresh - the one piece of shared state - serializes in its own
-  # nightly-refresh job group instead.
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name }}
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  RELEASE_VERSION: ${{ github.ref_name }}
 
 jobs:
-  tag-check:
+  prepare:
+    if: github.event_name == 'workflow_dispatch'
+    name: open the release PR
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
-      contents: read
-    outputs:
-      beta-parent: ${{ steps.verify-beta.outputs.parent }}
+      contents: write
+      pull-requests: write
     steps:
-      - name: Verify beta tag commit matches nightly shape
-        id: verify-beta
-        if: ${{ contains(github.ref_name, '-') }}
+      - name: Validate the version input
         env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "${INPUT_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::version '${INPUT_VERSION}' must be plain x.y.z (no v prefix, no prerelease)"
+            exit 1
+          }
+      - name: Check out main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Guard the lineage (refuse an existing tag or an older version)
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Anchor verification on the immutable event commit GITHUB_SHA rather
-          # than the mutable refs/tags/<tag> pointer, so moving a tag after the
-          # push (or before a re-run) cannot make verification inspect a
-          # different commit than checkout, build-windows, and promote execute.
-          tag="${GITHUB_REF_NAME}"
-          [[ "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]] \
-            || { echo "::error::invalid beta tag format: ${tag}"; exit 1; }
-          commit_sha="${GITHUB_SHA}"
-          [[ "${commit_sha}" =~ ^[0-9a-f]{40}$ ]] \
-            || { echo "::error::invalid GITHUB_SHA: ${commit_sha}"; exit 1; }
-          # If GITHUB_SHA ever arrives as an annotated tag object rather than a
-          # peeled commit, peel it (bounded) while staying anchored on GITHUB_SHA.
-          if commit_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${commit_sha}" 2>/dev/null)"; then
-            :
-          else
-            obj_type="tag"
-            obj_sha="${commit_sha}"
-            for _ in 1 2 3 4; do
-              tag_obj="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${obj_sha}")"
-              obj_type="$(printf '%s' "${tag_obj}" | jq -r '.object.type')"
-              obj_sha="$(printf '%s' "${tag_obj}" | jq -r '.object.sha')"
-              [ "${obj_type}" = "commit" ] && break
-            done
-            if [ "${obj_type}" != "commit" ]; then
-              echo "::error::GITHUB_SHA ${GITHUB_SHA} did not peel to a commit (${obj_type})"
-              exit 1
-            fi
-            commit_sha="${obj_sha}"
-            commit_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${commit_sha}")"
-          fi
-          parent_count="$(printf '%s' "${commit_json}" | jq -r '.parents | length')"
-          if [ "${parent_count}" != "1" ]; then
-            echo "::error::beta tag commit ${commit_sha} has ${parent_count} parents (expected 1)"
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/v${INPUT_VERSION}" >/dev/null 2>&1; then
+            echo "::error::tag v${INPUT_VERSION} already exists; a release version is never reused"
             exit 1
           fi
-          parent="$(printf '%s' "${commit_json}" | jq -r '.parents[0].sha')"
-          tag_tree_sha="$(printf '%s' "${commit_json}" | jq -r '.tree.sha')"
-          parent_tree_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${parent}" --jq '.tree.sha')"
-          verify_dir="$(mktemp -d)"
-          trap 'rm -rf "${verify_dir}"' EXIT
-          gh api "repos/${GITHUB_REPOSITORY}/git/trees/${tag_tree_sha}" > "${verify_dir}/tag-tree.json"
-          gh api "repos/${GITHUB_REPOSITORY}/git/trees/${parent_tree_sha}" > "${verify_dir}/parent-tree.json"
-          # Validate the top-level trees and extract the exact blob SHAs for
-          # Cargo.toml and Cargo.lock so content checks bind cryptographically
-          # to the verified tree entries (and avoid the 1 MB Contents API cap).
-          blob_shas="$(
-            python3 - "${verify_dir}" <<'PY'
-          import json, sys
-          from pathlib import Path
-
-          verify_dir = Path(sys.argv[1])
-          tag_tree = json.loads((verify_dir / "tag-tree.json").read_text(encoding="utf-8"))
-          parent_tree = json.loads((verify_dir / "parent-tree.json").read_text(encoding="utf-8"))
-          if tag_tree.get("truncated") or parent_tree.get("truncated"):
-              sys.exit("::error::git tree listing truncated; refusing unverified beta tag")
-
-          tag_entries = {e["path"]: (e["mode"], e["type"], e["sha"]) for e in tag_tree["tree"]}
-          parent_entries = {e["path"]: (e["mode"], e["type"], e["sha"]) for e in parent_tree["tree"]}
-          allowed = ("Cargo.toml", "Cargo.lock")
-          changed = sorted(
-              path for path in (set(tag_entries) | set(parent_entries))
-              if tag_entries.get(path) != parent_entries.get(path)
-          )
-          disallowed = [path for path in changed if path not in allowed]
-          if disallowed:
-              sys.exit(
-                  f"::error::beta tag commit modifies paths outside Cargo.toml/Cargo.lock: {', '.join(disallowed)}"
-              )
-          shas = []
-          for path in allowed:
-              p_entry = parent_entries.get(path)
-              t_entry = tag_entries.get(path)
-              if p_entry is None or p_entry[:2] != ("100644", "blob"):
-                  sys.exit(f"::error::beta parent commit has unexpected entry for {path}: {p_entry!r}")
-              if t_entry is None or t_entry[:2] != ("100644", "blob"):
-                  sys.exit(f"::error::beta tag commit has unexpected entry for {path}: {t_entry!r}")
-              shas.extend((p_entry[2], t_entry[2]))
-          print("\t".join(shas))
+          latest="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name 2>/dev/null || true)"
+          if [ -n "${latest}" ]; then
+            python3 - "${latest#v}" "${INPUT_VERSION}" <<'PY'
+          import sys
+          current, wanted = (tuple(int(part) for part in value.split(".")) for value in sys.argv[1:3])
+          if wanted <= current:
+              sys.exit(f"::error::version {sys.argv[2]} must be greater than the latest release {sys.argv[1]}")
+          print(f"release {sys.argv[2]} > latest release {sys.argv[1]}")
           PY
-          )"
-          read -r parent_toml_sha tag_toml_sha parent_lock_sha tag_lock_sha <<< "${blob_shas}"
-          gh api -H "Accept: application/vnd.github.raw+json" "repos/${GITHUB_REPOSITORY}/git/blobs/${parent_toml_sha}" > "${verify_dir}/parent-Cargo.toml"
-          gh api -H "Accept: application/vnd.github.raw+json" "repos/${GITHUB_REPOSITORY}/git/blobs/${tag_toml_sha}" > "${verify_dir}/tag-Cargo.toml"
-          gh api -H "Accept: application/vnd.github.raw+json" "repos/${GITHUB_REPOSITORY}/git/blobs/${parent_lock_sha}" > "${verify_dir}/parent-Cargo.lock"
-          gh api -H "Accept: application/vnd.github.raw+json" "repos/${GITHUB_REPOSITORY}/git/blobs/${tag_lock_sha}" > "${verify_dir}/tag-Cargo.lock"
-          python3 - "${verify_dir}" "${tag#v}" <<'PY'
-          import re, sys
-          from pathlib import Path
-
-          verify_dir, version = Path(sys.argv[1]), sys.argv[2]
-          parent_toml = (verify_dir / "parent-Cargo.toml").read_text(encoding="utf-8")
-          tag_toml = (verify_dir / "tag-Cargo.toml").read_text(encoding="utf-8")
-          parent_lock = (verify_dir / "parent-Cargo.lock").read_text(encoding="utf-8")
-          tag_lock = (verify_dir / "tag-Cargo.lock").read_text(encoding="utf-8")
-
-          expected_toml = re.sub(
-              r'^version = "[^"]+"', lambda _: f'version = "{version}"',
-              parent_toml, count=1, flags=re.M,
-          )
-          if expected_toml == parent_toml or tag_toml != expected_toml:
-              sys.exit("::error::beta tag Cargo.toml differs from parent beyond the workspace version row")
-
-          members_match = re.search(r"members = \[([\s\S]*?)\]", parent_toml)
-          if not members_match:
-              sys.exit("::error::could not parse workspace members from parent Cargo.toml")
-          names = {
-              m.replace("crates/", "").strip(' ",')
-              for m in re.findall(r'"([^"]+)"', members_match.group(1))
-          }
-          expected_lock_lines, current = [], None
-          for line in parent_lock.splitlines(keepends=True):
-              if line.startswith('name = "') and line.count('"') >= 2:
-                  current = line.split('"')[1]
-              elif line.startswith('version = "') and line.count('"') >= 2 and current in names:
-                  line = f'version = "{version}"' + line[line.rindex('"') + 1:]
-              expected_lock_lines.append(line)
-          expected_lock = "".join(expected_lock_lines)
-          if tag_lock != expected_lock:
-              sys.exit("::error::beta tag Cargo.lock differs from parent beyond workspace member versions")
-          PY
-          # Confirm the parent commit is reachable on main (not a dangling commit).
-          main_compare="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${parent}...main" --jq '.status')"
-          if [ "${main_compare}" != "identical" ] && [ "${main_compare}" != "ahead" ]; then
-            echo "::error::beta tag parent ${parent} is not on main (compare status: ${main_compare})"
-            exit 1
           fi
-          echo "verified beta tag ${tag} (${commit_sha}) from main parent ${parent}"
-          echo "parent=${parent}" >> "${GITHUB_OUTPUT}"
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # The pinned SHA is the toolchain pin: this action version has no
-      # `toolchain` input, and its parse step hard-codes 1.98.1. Change the
-      # compiler by changing the SHA; a `toolchain:` input is ignored.
-      - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
-      - name: Validate tag matches workspace version
+      - name: Bump the workspace version (Cargo.toml + the Cargo.lock member rows)
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          [[ "${GITHUB_REF_TYPE}" == "tag" ]] || { echo "ref is not a tag"; exit 1; }
-          tag_ver="${GITHUB_REF_NAME#v}"
-          cargo_ver="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
-          [[ "${tag_ver}" == "${cargo_ver}" ]]             || { echo "tag v${tag_ver} does not match Cargo.toml ${cargo_ver}"; exit 1; }
-          # The channel the tag publishes (pa-core::update::version
-          # resolve_update_channel parity): plain = stable (latest.json),
-          # -beta* = nightly (beta.json); any other prerelease would be a
-          # stable-channel pre-release the update flow refuses to install.
-          case "${tag_ver}" in
-            *-beta*) echo "nightly channel: the release publishes beta.json" ;;
-            *-*) echo "tag v${tag_ver} carries a prerelease other than -beta*: publish vX.Y.Z (stable) or vX.Y.Z-beta.N (nightly)" >&2; exit 1 ;;
-            *) echo "stable channel: the release publishes latest.json" ;;
-          esac
+          python3 - "$INPUT_VERSION" <<'PY'
+          import sys
+          from pathlib import Path
+          version = sys.argv[1]
+          path = Path("Cargo.toml")
+          text = path.read_text()
+          old_row = next(line for line in text.splitlines() if line.startswith("version = "))
+          path.write_text(text.replace(old_row, f'version = "{version}"', 1))
+          print(f"Cargo.toml: {old_row} -> version = {version!r}")
+          PY
+          cargo update --workspace
+      - name: Commit the release branch (release/vX.Y.Z off the main tip)
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          base_sha="$(git rev-parse HEAD)"
+          git checkout -q -b "release/v${INPUT_VERSION}"
+          git commit -q -m "release: v${INPUT_VERSION}" -m "Version bump cut by the release workflow off the main tip ${base_sha}. Merging this PR publishes v${INPUT_VERSION} (publish job: 5-target build, GitHub release assets, latest.json, tag v${INPUT_VERSION})."
+          echo "release/v${INPUT_VERSION} at $(git rev-parse HEAD) (base ${base_sha})"
+      - name: Push the release branch
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git -c "credential.helper=!f(){ printf 'username=x-access-token\npassword=%s\n' \"${GH_TOKEN}\"; };f" \
+            push --force origin "release/v${INPUT_VERSION}"
+      - name: Open the release PR
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          body="Merging this PR publishes v${INPUT_VERSION}: the merged event runs the publish job (5-target build, GitHub release assets, latest.json, tag v${INPUT_VERSION})."
+          if gh pr create \
+            --base main \
+            --head "release/v${INPUT_VERSION}" \
+            --title "release: v${INPUT_VERSION}" \
+            --body "${body}"; then
+            exit 0
+          fi
+          existing="$(gh pr list --head "release/v${INPUT_VERSION}" --json number --jq '.[0].number')"
+          if [ -z "${existing}" ] || [ "${existing}" = "null" ]; then
+            echo "::error::the release PR could neither be created nor found on branch release/v${INPUT_VERSION}"
+            exit 1
+          fi
+          gh pr edit "${existing}" --title "release: v${INPUT_VERSION}" --body "${body}"
+          echo "the existing release PR #${existing} was refreshed by this re-dispatch"
 
-  # The prime-agent-catalog commit every build job bundles, resolved once
-  # per run so all targets ship the same catalog revision.
+  verify:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.base.ref == 'main' &&
+      startsWith(github.event.pull_request.title, 'release: v')
+    name: verify the release PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      merge_sha: ${{ steps.resolve.outputs.merge_sha }}
+    steps:
+      - name: Resolve the release version from the PR
+        id: resolve
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, sys
+          title = os.environ["TITLE"].strip()
+          match = re.fullmatch(r"release: v(\d+\.\d+\.\d+)", title)
+          if not match:
+              sys.exit(f"::error::not a release PR title: {title!r}")
+          version = match.group(1)
+          if os.environ["HEAD_REF"] != f"release/v{version}":
+              sys.exit(
+                  f"::error::the release PR head must be release/v{version}, not {os.environ['HEAD_REF']!r}"
+              )
+          merge_sha = os.environ["MERGE_SHA"]
+          if not re.fullmatch(r"[0-9a-f]{40}", merge_sha):
+              sys.exit(f"::error::unexpected merge commit sha: {merge_sha!r}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"version={version}\nmerge_sha={merge_sha}\n")
+          PY
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.resolve.outputs.merge_sha }}
+          persist-credentials: false
+      - name: Validate the merged Cargo.toml version
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo_ver="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
+          [[ "${cargo_ver}" == "${VERSION}" ]] || {
+            echo "::error::Cargo.toml ${cargo_ver} != release v${VERSION}"
+            exit 1
+          }
+
   catalog-ref:
-    needs: tag-check
+    needs: verify
     name: Resolve the bundled catalog commit
     runs-on: ubuntu-latest
     permissions:
@@ -230,11 +218,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.verify.outputs.merge_sha }}
           persist-credentials: false
       - name: Resolve prime-agent-catalog main
         id: resolve
         env:
-          # Authenticated lookups avoid the shared-runner anonymous API limit.
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
@@ -243,55 +231,31 @@ jobs:
           echo "bundling prime-agent-catalog ${sha}"
 
   build-gnu:
-    needs: [tag-check, catalog-ref]
-    # Stable-only: a -beta* tag consumes the continuous build instead (the
-    # reuse-continuous job); exactly one of the two routes runs per tag.
-    if: ${{ !contains(github.ref_name, '-') }}
+    needs: [verify, catalog-ref]
     name: build-${{ matrix.target }}
     runs-on: ${{ matrix.runs-on }}
-    # GLIBC 2.35 build baseline: artifacts built on the ubuntu-24.04 runner
-    # image required GLIBC_2.39 and did not start on Ubuntu 22.04 (verified
-    # 2026-09-24 on a deploy box). The host runner only supplies CPU; this
-    # container pins the build glibc. The image is multi-arch, so aarch64
-    # stays a native build on the arm runner. The livecheck below runs inside
-    # the container, so every release binary is proven to start on 22.04.
     container:
-      # Pinned by digest (review finding: the mutable tag could drift the
-      # release baseline under promote). Pin the multi-arch index so both
-      # matrix arches resolve from one reviewed image; update the digest
-      # only through reviewed changes.
-      # Google's Docker Hub mirror avoids anonymous Docker Hub pull limits;
-      # the identical index digest preserves both reviewed architecture images.
       image: mirror.gcr.io/library/ubuntu@sha256:b8b6ee6aa931ecd9d0d952abc34dc0e5f7c6a30c6bb71b079fe399fde0329c02
-    # Container jobs run `run:` steps with the image's /bin/sh (dash on
-    # ubuntu:22.04), which rejects `set -o pipefail`; pin the steps to bash.
     defaults:
       run:
         shell: bash
     permissions:
       contents: read
     timeout-minutes: 90
+    env:
+      PRIME_BUILD_VERSION: ${{ needs.verify.outputs.version }}
+      RELEASE_VERSION: ${{ needs.verify.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
-        # Windows cannot ride this matrix: the job-level `container:` pins the
-        # linux builds to the reviewed ubuntu:22.04 image (the digest-pinned
-        # glibc baseline), and a Windows runner cannot host that container.
-        # The MSVC target builds in its own `build-windows` job below (the
-        # build-darwin pattern).
         include:
           - target: x86_64-unknown-linux-gnu
             runs-on: ubuntu-24.04
+            platform: linux-x64
           - target: aarch64-unknown-linux-gnu
             runs-on: ubuntu-24.04-arm
-    env:
-      # AppleDouble resource forks must not leak into the archive; the
-      # assembler additionally enforces plain-file payloads.
-      COPYFILE_DISABLE: "1"
+            platform: linux-arm64
     steps:
-      # The base image is minimal: the checkout/toolchain/cache actions and
-      # the build need these (git before checkout so clones do not fall
-      # back to the REST-API download path).
       - name: Install build prerequisites (Ubuntu 22.04 container)
         run: |
           set -euo pipefail
@@ -300,14 +264,10 @@ jobs:
             build-essential curl ca-certificates python3 git binutils xz-utils
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.verify.outputs.merge_sha }}
           persist-credentials: false
       - name: Trust the mounted checkout for release packaging
-        # checkout scopes its safe.directory setting to a temporary HOME.
-        # Later container steps need the same exact path in their own config.
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      # The pinned SHA is the toolchain pin: this action version has no
-      # `toolchain` input, and its parse step hard-codes 1.98.1. Change the
-      # compiler by changing the SHA; a `toolchain:` input is ignored.
       - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
         with:
           targets: ${{ matrix.target }}
@@ -354,48 +314,23 @@ jobs:
           "${tools_dir}/${ZB_DIR}/cargo-zigbuild" --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # The glibc217 marker scopes the cache to the zigbuild GLIBC 2.17
-          # baseline so cached target/ trees from older glibc baselines are
-          # never reused.
           key: ${{ matrix.target }}-glibc217
-      # Only the shipped binary links here: the job packages `prime-agent`
-      # alone, so pa-daemon's [[bin]] would be a second thin-LTO link with
-      # no consumer (~26% of the build step, measured). Pass --build-id=sha1
-      # because zig cc omits GNU build IDs by default and assemble_artifacts.py
-      # requires matching build IDs between the shipped ELF and split decoder.
       - name: Build (release, locked, GLIBC 2.17 via cargo-zigbuild)
         run: >-
           cargo-zigbuild rustc --release --locked
           --target ${{ matrix.target }}.2.17 -j 4
           -p pa-cli --bin prime-agent
           -- -C link-arg=-Wl,--build-id=sha1
-      - name: Split the shipped binary + split-debug decoder (Option C posture)
-        # Linux only: the build emits line tables and does not strip at
-        # link; this step produces the SHIPPED binary (objcopy
-        # --strip-debug, in place) and the split-debug decoder (gzipped
-        # only-keep-debug) from the SAME linked image, so the decoder's
-        # addresses match the shipped binary exactly. macOS keeps line
-        # tables in the executable (dSYM extraction is a documented
-        # follow-up); the step is skipped on the darwin matrix.
-        if: matrix.target == 'x86_64-unknown-linux-gnu' || matrix.target == 'aarch64-unknown-linux-gnu'
+      - name: "Livecheck gate: --version prints the release version"
         run: |
           set -euo pipefail
-          python3 scripts/release/split_debug.py \
-            --binary "target/${{ matrix.target }}/release/prime-agent" \
-            --shipped "target/${{ matrix.target }}/dist/prime-agent" \
-            --out "target/${{ matrix.target }}/dist" \
-            --version "${RELEASE_VERSION#v}" \
-            --target "${{ matrix.target }}"
-      - name: "Livecheck gate: --version prints the tag version"
-        run: |
-          set -euo pipefail
-          bin="target/${{ matrix.target }}/dist/prime-agent"
+          bin="target/${{ matrix.target }}/release/prime-agent"
           out="$("${bin}" --version)"
-          [[ "${out}" == "${RELEASE_VERSION#v}" ]]             || { echo "binary reports '${out}', expected '${RELEASE_VERSION#v}'"; exit 1; }
+          [[ "${out}" == "${RELEASE_VERSION}" ]] || { echo "binary reports '${out}', expected '${RELEASE_VERSION}'"; exit 1; }
       - name: "GLIBC baseline gate: no symbols above GLIBC_2.17"
         run: |
           set -euo pipefail
-          bin="target/${{ matrix.target }}/dist/prime-agent"
+          bin="target/${{ matrix.target }}/release/prime-agent"
           syms="$(objdump -T "${bin}" | grep -o 'GLIBC_[0-9.]*' || true)"
           if [ -z "${syms}" ]; then
             echo "::error::could not inspect ${bin} with objdump (no GLIBC symbols found) - refusing to pass the gate without evidence"
@@ -408,157 +343,6 @@ jobs:
             echo "::error::binary requires ${max_glibc}, above the GLIBC_2.17 release baseline"
             exit 1
           fi
-      # The live catalog from prime-agent-catalog (public; no token needed)
-      # at the commit the catalog-ref job resolved: a fresh install's first
-      # model list comes from this snapshot, identical across targets.
-      - name: Generate bundled catalog assets (live catalog)
-        env:
-          CATALOG_REF: ${{ needs.catalog-ref.outputs.sha }}
-        run: |
-          set -euo pipefail
-          python3 scripts/release/bundle_catalog.py generate --network \
-            --catalog-ref "${CATALOG_REF}" --out "target/${{ matrix.target }}/catalog-assets"
-      - name: Install cargo-about (renders the archive's third-party notices)
-        uses: ./.github/actions/install-cargo-about
-      - name: Assemble tarball + checksums + manifest
-        # Assemble from the separate SHIPPED image; the Cargo binary stays
-        # unstripped. The decoder remains a separate release asset.
-        run: |
-          set -euo pipefail
-          python3 scripts/release/assemble_artifacts.py \
-            --repo-root . \
-            --version "${RELEASE_VERSION#v}" \
-            --target "${{ matrix.target }}" \
-            --binary "target/${{ matrix.target }}/dist/prime-agent" \
-            --decoder "target/${{ matrix.target }}/dist/prime-agent-${RELEASE_VERSION#v}-$(case "${{ matrix.target }}" in x86_64*) echo linux-x64;; aarch64*) echo linux-arm64;; esac).debug.gz" \
-            --catalog-assets "target/${{ matrix.target }}/catalog-assets" \
-            --out-dir "target/${{ matrix.target }}/dist"
-          cat "target/${{ matrix.target }}/dist/manifest.json"
-      - name: Verify fresh channel install and reinstall
-        # Host detection must match the packaged artifact. Intel macOS is
-        # cross-built; its existing Rosetta version probe remains separate.
-        if: matrix.target != 'x86_64-apple-darwin'
-        run: |
-          set -euo pipefail
-          archives=(target/${{ matrix.target }}/dist/prime-agent-*.tar.gz)
-          python3 scripts/release/test_channel_install.py \
-            --archive "${archives[0]}" --installer install-rust.sh \
-            --report "target/${{ matrix.target }}/dist/channel-install.json"
-      - name: Verify the shipped TypeScript update command
-        # The x64 Darwin artifact is cross-built on arm64. Its historical
-        # installer detects the host, so this gate runs on native hosts only.
-        if: matrix.target != 'x86_64-apple-darwin'
-        run: |
-          set -euo pipefail
-          archives=(target/${{ matrix.target }}/dist/prime-agent-*.tar.gz)
-          python3 scripts/release/verify_legacy_release.py \
-            --candidate "${archives[0]}" \
-            --report "target/${{ matrix.target }}/dist/legacy-upgrade.json"
-      # The homebrew-core submission candidate: the source tarball the
-      # formula pins (scripts/release/assemble_source.py — the git tree at
-      # the tag plus the validated catalog assets at the archive root). One
-      # cut per stable release: the job gate keeps this stable-only, and the
-      # step gate holds the matrix to a single leg so the artifact exists
-      # exactly once. The output goes to its own src-dist dir — the binary
-      # artifact's upload glob (dist/prime-agent-*) must not pick the src
-      # tarball up as a per-target artifact.
-      - name: Assemble the source tarball (homebrew-core candidate)
-        if: matrix.target == 'x86_64-unknown-linux-gnu' && !contains(github.ref_name, '-')
-        run: |
-          set -euo pipefail
-          python3 scripts/release/assemble_source.py \
-            --repo-root . \
-            --version "${RELEASE_VERSION#v}" \
-            --catalog-assets "target/${{ matrix.target }}/catalog-assets" \
-            --out-dir "target/${{ matrix.target }}/src-dist"
-          cat "target/${{ matrix.target }}/src-dist/manifest.json"
-      - name: Upload the source tarball artifacts
-        if: matrix.target == 'x86_64-unknown-linux-gnu' && !contains(github.ref_name, '-')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: artifacts-source
-          path: |
-            target/${{ matrix.target }}/src-dist/prime-agent-*
-            target/${{ matrix.target }}/src-dist/SHA256SUMS
-            target/${{ matrix.target }}/src-dist/manifest.json
-          if-no-files-found: error
-      - name: Upload artifacts
-        # The glob carries the decoder alongside the payload files — it is
-        # a workflow artifact, never a tarball member: assemble never stages
-        # it and hard-fails if one appears.
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: artifacts-${{ matrix.target }}
-          path: |
-            target/${{ matrix.target }}/dist/prime-agent-*
-            target/${{ matrix.target }}/dist/SHA256SUMS
-            target/${{ matrix.target }}/dist/manifest.json
-            target/${{ matrix.target }}/dist/legacy-upgrade.json
-            target/${{ matrix.target }}/dist/channel-install.json
-          if-no-files-found: error
-
-  build-darwin:
-    needs: [tag-check, catalog-ref]
-    # Stable-only: a -beta* tag consumes the continuous build instead (the
-    # reuse-continuous job); exactly one of the two routes runs per tag.
-    if: ${{ !contains(github.ref_name, '-') }}
-    name: build-${{ matrix.target }}
-    runs-on: ${{ matrix.runs-on }}
-    permissions:
-      contents: read
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: aarch64-apple-darwin
-            runs-on: macos-15
-          # The x86_64 leg cross-compiles on the Apple-silicon pool: rustc
-          # and the Xcode linker build either darwin arch from an M-series
-          # host, and the M-pool links this binary ~2.2x faster than the
-          # macos-15-intel pool with far tighter variance (484 s vs 1046 s
-          # same-commit link tail, 2026-09-30). The livecheck below runs
-          # the assembled x64 artifact under Rosetta 2 — the macos-15
-          # arm64 image installs it, and install-rust.sh ships the x64
-          # build to an Apple-Silicon Mac's Rosetta shell, so the gate
-          # still boots the binary on its delivery runtime.
-          - target: x86_64-apple-darwin
-            runs-on: macos-15
-    env:
-      # AppleDouble resource forks must not leak into the archive; the
-      # assembler additionally enforces plain-file payloads.
-      COPYFILE_DISABLE: "1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # The pinned SHA is the toolchain pin: this action version has no
-      # `toolchain` input, and its parse step hard-codes 1.98.1. Change the
-      # compiler by changing the SHA; a `toolchain:` input is ignored.
-      - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.target }}
-      # Only the shipped binary links here: the job packages `prime-agent`
-      # alone, so pa-daemon's [[bin]] would be a second thin-LTO link with
-      # no consumer (~26% of the build step, measured).
-      - name: Build (release, locked)
-        run: cargo build --release --locked --target ${{ matrix.target }} -j 4 -p pa-cli --bin prime-agent
-      # The aarch64 leg livechecks natively; the x86_64 leg,
-      # cross-compiled on the Apple-silicon pool, livechecks under
-      # Rosetta 2 — the runtime install-rust.sh gives the x64 payload on
-      # an Apple-Silicon Mac.
-      - name: "Livecheck gate: --version prints the tag version"
-        run: |
-          set -euo pipefail
-          bin="target/${{ matrix.target }}/release/prime-agent"
-          out="$("${bin}" --version)"
-          [[ "${out}" == "${RELEASE_VERSION#v}" ]]             || { echo "binary reports '${out}', expected '${RELEASE_VERSION#v}'"; exit 1; }
-      # The live catalog from prime-agent-catalog (public; no token needed)
-      # at the commit the catalog-ref job resolved: a fresh install's first
-      # model list comes from this snapshot, identical across targets.
       - name: Generate bundled catalog assets (live catalog)
         env:
           CATALOG_REF: ${{ needs.catalog-ref.outputs.sha }}
@@ -573,76 +357,131 @@ jobs:
           set -euo pipefail
           python3 scripts/release/assemble_artifacts.py \
             --repo-root . \
-            --version "${RELEASE_VERSION#v}" \
+            --version "${RELEASE_VERSION}" \
             --target "${{ matrix.target }}" \
             --binary "target/${{ matrix.target }}/release/prime-agent" \
             --catalog-assets "target/${{ matrix.target }}/catalog-assets" \
             --out-dir "target/${{ matrix.target }}/dist"
           cat "target/${{ matrix.target }}/dist/manifest.json"
       - name: Verify fresh channel install and reinstall
-        # Host detection must match the packaged artifact. Intel macOS is
-        # cross-built; its existing Rosetta version probe remains separate.
-        if: matrix.target != 'x86_64-apple-darwin'
         run: |
           set -euo pipefail
-          archives=(target/${{ matrix.target }}/dist/prime-agent-*.tar.gz)
+          archives=(target/${{ matrix.target }}/dist/mixin-agent-*.tar.gz)
           python3 scripts/release/test_channel_install.py \
             --archive "${archives[0]}" --installer install-rust.sh \
             --report "target/${{ matrix.target }}/dist/channel-install.json"
-      - name: Verify the shipped TypeScript update command
-        # The x64 Darwin artifact is cross-built on arm64. Its historical
-        # installer detects the host, so this gate runs on native hosts only.
-        if: matrix.target != 'x86_64-apple-darwin'
-        run: |
-          set -euo pipefail
-          archives=(target/${{ matrix.target }}/dist/prime-agent-*.tar.gz)
-          python3 scripts/release/verify_legacy_release.py \
-            --candidate "${archives[0]}" \
-            --report "target/${{ matrix.target }}/dist/legacy-upgrade.json"
       - name: Upload artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: artifacts-${{ matrix.target }}
           path: |
-            target/${{ matrix.target }}/dist/prime-agent-*
+            target/${{ matrix.target }}/dist/mixin-agent-*
             target/${{ matrix.target }}/dist/SHA256SUMS
             target/${{ matrix.target }}/dist/manifest.json
-            target/${{ matrix.target }}/dist/legacy-upgrade.json
             target/${{ matrix.target }}/dist/channel-install.json
           if-no-files-found: error
 
-  # The Windows build: its own job (the build-darwin pattern), because the
-  # GNU builds pin their glibc baseline inside the digest-reviewed ubuntu:22.04
-  # container - a runner-level image a windows runner cannot host. The runner
-  # label is pinned to windows-2022 (never the mutable windows-latest) for the
-  # same reviewed-baseline reason as the container digest: a label that
-  # drifts under promote would drift the release baseline; it moves only
-  # through reviewed changes.
-  #
-  # BOTH ROUTES build it: the continuous workflow builds no Windows target,
-  # so a -beta* tag has no continuous win32 artifact to consume - this job
-  # builds the tag commit itself on either route and uploads the same
-  # artifacts-<target> shape into this run.
-  build-windows:
-    needs: [tag-check, catalog-ref]
+  build-darwin:
+    needs: [verify, catalog-ref]
     name: build-${{ matrix.target }}
     runs-on: ${{ matrix.runs-on }}
     permissions:
       contents: read
     timeout-minutes: 90
+    env:
+      PRIME_BUILD_VERSION: ${{ needs.verify.outputs.version }}
+      RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+      COPYFILE_DISABLE: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runs-on: macos-15
+            platform: darwin-arm64
+          - target: x86_64-apple-darwin
+            runs-on: macos-15
+            platform: darwin-x64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.merge_sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+      - name: Build (release, locked)
+        run: cargo build --release --locked --target ${{ matrix.target }} -j 4 -p pa-cli --bin prime-agent
+      - name: "Livecheck gate: --version prints the release version"
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/prime-agent"
+          out="$("${bin}" --version)"
+          [[ "${out}" == "${RELEASE_VERSION}" ]] || { echo "binary reports '${out}', expected '${RELEASE_VERSION}'"; exit 1; }
+      - name: Generate bundled catalog assets (live catalog)
+        env:
+          CATALOG_REF: ${{ needs.catalog-ref.outputs.sha }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release/bundle_catalog.py generate --network \
+            --catalog-ref "${CATALOG_REF}" --out "target/${{ matrix.target }}/catalog-assets"
+      - name: Install cargo-about (renders the archive's third-party notices)
+        uses: ./.github/actions/install-cargo-about
+      - name: Assemble tarball + checksums + manifest
+        run: |
+          set -euo pipefail
+          python3 scripts/release/assemble_artifacts.py \
+            --repo-root . \
+            --version "${RELEASE_VERSION}" \
+            --target "${{ matrix.target }}" \
+            --binary "target/${{ matrix.target }}/release/prime-agent" \
+            --catalog-assets "target/${{ matrix.target }}/catalog-assets" \
+            --out-dir "target/${{ matrix.target }}/dist"
+          cat "target/${{ matrix.target }}/dist/manifest.json"
+      - name: Verify fresh channel install and reinstall
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: |
+          set -euo pipefail
+          archives=(target/${{ matrix.target }}/dist/mixin-agent-*.tar.gz)
+          python3 scripts/release/test_channel_install.py \
+            --archive "${archives[0]}" --installer install-rust.sh \
+            --report "target/${{ matrix.target }}/dist/channel-install.json"
+      - name: Upload artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: artifacts-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/dist/mixin-agent-*
+            target/${{ matrix.target }}/dist/SHA256SUMS
+            target/${{ matrix.target }}/dist/manifest.json
+            target/${{ matrix.target }}/dist/channel-install.json
+          if-no-files-found: error
+
+  build-windows:
+    needs: [verify, catalog-ref]
+    name: build-${{ matrix.target }}
+    runs-on: ${{ matrix.runs-on }}
+    permissions:
+      contents: read
+    timeout-minutes: 90
+    env:
+      PRIME_BUILD_VERSION: ${{ needs.verify.outputs.version }}
+      RELEASE_VERSION: ${{ needs.verify.outputs.version }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: x86_64-pc-windows-msvc
             runs-on: windows-2022
+            platform: win32-x64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.verify.outputs.merge_sha }}
           persist-credentials: false
-      # The pinned SHA is the toolchain pin: this action version has no
-      # `toolchain` input, and its parse step hard-codes 1.98.1. Change the
-      # compiler by changing the SHA; a `toolchain:` input is ignored.
       - uses: dtolnay/rust-toolchain@ce678459e9fc7500d337468f904b95f1b5c10b5e
         with:
           targets: ${{ matrix.target }}
@@ -650,39 +489,21 @@ jobs:
         with:
           key: ${{ matrix.target }}
           save-if: false
-      # The Windows runner images ship `python` (python3 is not a stable alias
-      # there); the release scripts run under whichever spelling exists.
       - name: Resolve the Python interpreter
         shell: bash
         run: echo "PY=$(command -v python3 || command -v python)" >> "$GITHUB_ENV"
-      # Only the shipped binary links here (the build-gnu/build-darwin rule).
-      # THE STATIC VC RUNTIME (the operator's real-machine report,
-      # 2026-10-06: the dynamically linked launcher died at process start -
-      # 0xC0000135, STATUS_DLL_NOT_FOUND, exit -1073741515 - on a stock
-      # Windows box, which carries no vcruntime140.dll; the windows-2022
-      # runner image has it, so the livecheck never sees the gap): the
-      # step-scoped RUSTFLAGS below links the shipped binary against the
-      # static CRT. The pin rides THIS STEP alone and never Cargo.toml,
-      # whose dev builds stay dynamic; cargo's unit fingerprints carry
-      # RUSTFLAGS, so a cache restored from the dynamic-link era rebuilds
-      # instead of reusing a dynamically linked tree.
       - name: Build (release, locked)
         env:
           RUSTFLAGS: -C target-feature=+crt-static
           CARGO_PROFILE_RELEASE_DEBUG: "0"
         run: cargo build --release --locked --target ${{ matrix.target }} -j 4 -p pa-cli --bin prime-agent
-      - name: "Livecheck gate: --version prints the tag version"
+      - name: "Livecheck gate: --version prints the release version"
         shell: bash
         run: |
           set -euo pipefail
-          # Cargo's MSVC linker emits prime-agent.exe; the payload name the
-          # assembler stages and the installer extracts.
           bin="target/${{ matrix.target }}/release/prime-agent.exe"
           out="$("${bin}" --version)"
-          [[ "${out}" == "${RELEASE_VERSION#v}" ]]             || { echo "binary reports '${out}', expected '${RELEASE_VERSION#v}'"; exit 1; }
-      # The live catalog from prime-agent-catalog (public; no token needed)
-      # at the commit the catalog-ref job resolved: a fresh install's first
-      # model list comes from this snapshot, identical across targets.
+          [[ "${out}" == "${RELEASE_VERSION}" ]] || { echo "binary reports '${out}', expected '${RELEASE_VERSION}'"; exit 1; }
       - name: Generate bundled catalog assets (live catalog)
         shell: bash
         env:
@@ -699,7 +520,7 @@ jobs:
           set -euo pipefail
           "${PY}" scripts/release/assemble_artifacts.py \
             --repo-root . \
-            --version "${RELEASE_VERSION#v}" \
+            --version "${RELEASE_VERSION}" \
             --target "${{ matrix.target }}" \
             --binary "target/${{ matrix.target }}/release/prime-agent.exe" \
             --catalog-assets "target/${{ matrix.target }}/catalog-assets" \
@@ -710,910 +531,123 @@ jobs:
         with:
           name: artifacts-${{ matrix.target }}
           path: |
-            target/${{ matrix.target }}/dist/prime-agent-*
+            target/${{ matrix.target }}/dist/mixin-agent-*
             target/${{ matrix.target }}/dist/SHA256SUMS
             target/${{ matrix.target }}/dist/manifest.json
           if-no-files-found: error
 
-  # THE BETA CHANNEL'S BUILD (the consume route): the continuous workflow
-  # already built the exact commit this beta names - nightly.yml waits out
-  # the pushed commit's continuous run (its whole build matrix green) before
-  # cutting the tag, so the tag-only commit's parent is a proven-built tip.
-  # This job resolves that parent, downloads ITS continuous run's workflow
-  # artifacts (the download-by-run route the installer's old bootstrap used),
-  # and restamps them to the beta version (scripts/release/restamp_continuous.py):
-  # the built bytes stay the continuous build's; the version-shaped facts move
-  # - the inner package.json (the runtime version manifest the shipped binary
-  # reports; the continuous stamp <version>-continuous.<sha> becomes the beta
-  # version), the archive/decoder names, and the manifest/SHA256SUMS rows (the
-  # manifest's `commit` provenance is KEPT). The result is re-uploaded as THIS
-  # run's artifacts-<target> set, so the promote gate consumes the same shape
-  # from either route. The gates the release build jobs ran on their own
-  # binaries (livecheck, GLIBC baseline) re-run here for the runner's own
-  # target; the other targets' evidence is the continuous run's own green
-  # build jobs on this exact commit (asserted via the manifest's commit row).
-  reuse-continuous:
-    needs: tag-check
-    if: ${{ contains(github.ref_name, '-') }}
-    name: consume the continuous build (no rebuild)
+  release:
+    needs: [verify, build-gnu, build-darwin, build-windows]
+    name: publish the GitHub release
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      # Cross-run workflow-artifact download: the continuous run's set.
-      actions: read
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Resolve the continuous run that built this beta's parent
-        id: resolve
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERIFIED_PARENT: ${{ needs.tag-check.outputs.beta-parent }}
-        run: |
-          set -euo pipefail
-          # tag-check already verified GITHUB_SHA's commit shape and tree diff
-          # against its single main parent before any checkout/build job ran.
-          parent="${VERIFIED_PARENT}"
-          [[ "${parent}" =~ ^[0-9a-f]{40}$ ]] \
-            || { echo "::error::missing verified beta parent from tag-check: ${parent}"; exit 1; }
-          # The run whose artifacts this beta consumes - the same query
-          # nightly.yml resolves the parent with. The cut is only created
-          # after that run concluded green with its whole build matrix,
-          # so the run must exist and be green here; anything else is a
-          # malformed tag (fail loudly, never fall back to a rebuild).
-          runs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/continuous.yml/runs?branch=main&per_page=1&head_sha=${parent}" 2>/dev/null || echo '{"workflow_runs":[]}')"
-          read -r status conclusion run_id < <(printf '%s\n' "${runs_json}" | jq -r \
-            '(.workflow_runs[0] // {}) | [(.status // "absent"), (.conclusion // "-"), (.id // "-")] | @tsv')
-          if [ "${status}" != "completed" ] || [ "${conclusion}" != "success" ]; then
-            echo "::error::no successful continuous run for ${parent} (${status}/${conclusion}): the beta cannot consume artifacts that do not exist - resolve the continuous run, then re-run this release"
-            exit 1
-          fi
-          echo "beta parent (the continuous-built commit): ${parent}"
-          echo "continuous run ${run_id} built ${parent}"
-          echo "parent=${parent}" >> "${GITHUB_OUTPUT}"
-          echo "run-id=${run_id}" >> "${GITHUB_OUTPUT}"
-      - name: Download the continuous build's artifacts (by run id)
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          run-id: ${{ steps.resolve.outputs.run-id }}
-          github-token: ${{ github.token }}
-          pattern: artifacts-*
-          path: incoming
-      - name: Restamp the continuous set to the beta version (no rebuild)
-        run: |
-          set -euo pipefail
-          # The promote gate consumes exactly the 4-target set; a partial
-          # download must fail here, not at the channel manifest.
-          expected="artifacts-aarch64-apple-darwin artifacts-aarch64-unknown-linux-gnu artifacts-x86_64-apple-darwin artifacts-x86_64-unknown-linux-gnu"
-          actual="$(find incoming -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort | tr '\n' ' ')"
-          if [ "${actual% }" != "${expected}" ]; then
-            echo "::error::the continuous run's artifact set is incomplete: ${actual% }"
-            exit 1
-          fi
-          python3 scripts/release/restamp_continuous.py \
-            --incoming incoming \
-            --version "${RELEASE_VERSION#v}" \
-            --expect-commit "${{ steps.resolve.outputs.parent }}" \
-            --out-dir restamped
-      - name: Upload the restamped set as this run's build artifacts
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: artifacts-aarch64-apple-darwin
-          path: restamped/artifacts-aarch64-apple-darwin/*
-          if-no-files-found: error
-      - name: Upload the restamped set as this run's build artifacts (aarch64-unknown-linux-gnu)
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: artifacts-aarch64-unknown-linux-gnu
-          path: restamped/artifacts-aarch64-unknown-linux-gnu/*
-          if-no-files-found: error
-      - name: Upload the restamped set as this run's build artifacts (x86_64-apple-darwin)
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: artifacts-x86_64-apple-darwin
-          path: restamped/artifacts-x86_64-apple-darwin/*
-          if-no-files-found: error
-      - name: Upload the restamped set as this run's build artifacts (x86_64-unknown-linux-gnu)
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: artifacts-x86_64-unknown-linux-gnu
-          path: restamped/artifacts-x86_64-unknown-linux-gnu/*
-          if-no-files-found: error
-
-  promote:
-    # One gate for both build routes: the stable build jobs (plain tags) or
-    # the reuse-continuous set (beta tags) upload the same artifacts-<target>
-    # set into this run. THE ROUTE GATE IS EXPLICIT: a job that needs a
-    # SKIPPED job is itself skipped unless its own `if` says otherwise (the
-    # GitHub documented default), so the default needs gate would strand
-    # promote on BOTH routes - each route deliberately skips the other two
-    # legs. The expression admits exactly the two healthy routes and nothing
-    # else: (stable) both build jobs succeeded, or (beta) the consume route
-    # succeeded - and on both, build-windows (it runs on either route)
-    # succeeded; a failed leg, a cancelled run, or a failed tag-check leaves
-    # promote skipped, matching the pre-consume failure semantics. The
-    # artifact completeness assertion inside the gate is the belt behind the
-    # routing: an incomplete set fails the promotion loudly either way.
-    if: ${{ !cancelled() && needs.build-windows.result == 'success' && (
-          (needs.build-gnu.result == 'success' && needs.build-darwin.result == 'success')
-          || needs.reuse-continuous.result == 'success') }}
-    needs: [build-gnu, build-darwin, build-windows, reuse-continuous]
-    name: promotion gate -> release attach
-    runs-on: ubuntu-latest
-    # The channel gates differ: the stable channel publishes from the protected
-    # `release` environment (the required-reviewer approval is the ship gate);
-    # the nightly/beta channel publishes from `release-beta` (no required
-    # reviewers - every green merge rolls the beta automatically, the rolling
-    # channel by design; the stable cut stays the human-approved act).
-    environment: ${{ contains(github.ref_name, '-beta') && 'release-beta' || 'release' }}
+    timeout-minutes: 20
     permissions:
       contents: write
-      id-token: write
-      attestations: write
-    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      MERGE_SHA: ${{ needs.verify.outputs.merge_sha }}
+      GH_TOKEN: ${{ github.token }}
     steps:
-      # Checkout is isolated under verification-source and is used ONLY for
-      # trusted promotion checks. The build input remains downloaded artifacts;
-      # there is no rebuild and no source in the artifact staging tree.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.verify.outputs.merge_sha }}
           persist-credentials: false
-          path: verification-source
-      - name: Download all build artifacts
+      - name: Download build artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: artifacts-*
           path: incoming
-      # actions/download-artifact@v8 places a single artifact's files directly
-      # in `path` and only nests one directory per artifact when the run
-      # uploaded more than one (src/download-artifact.ts: the
-      # `artifacts.length === 1` branch of the download-path ternary). The
-      # gates below iterate one directory per artifact, so a flat
-      # single-artifact layout (a one-target matrix) would silently verify
-      # zero archives - the release-side form of the TS #2265 artifact-layout
-      # bug fixed by TS PR #2319. Hoist the flat layout into the directory
-      # the build job's artifact name defines, and fail loudly when nothing
-      # downloaded at all.
-      - name: Normalize download layout (single-artifact runs land flat)
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, pathlib, shutil, sys
-          incoming = pathlib.Path("incoming")
-          if any(p.is_dir() for p in incoming.iterdir()):
-              sys.exit(0)
-          files = [p for p in incoming.iterdir() if p.is_file()]
-          if not files:
-              sys.exit("promote: no build artifacts downloaded")
-          manifest = json.loads((incoming / "manifest.json").read_text())
-          hoist = incoming / f"artifacts-{manifest['binaries'][0]['target']}"
-          hoist.mkdir()
-          for path in files:
-              shutil.move(str(path), str(hoist / path.name))
-          print(f"normalized the flat single-artifact layout into {hoist.name}/")
-          PY
-      - name: Verify hash continuity (artifacts match build-job manifests)
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, hashlib, pathlib, sys
-          incoming = pathlib.Path("incoming")
-          failures = []
-          for entry_dir in sorted(p for p in incoming.iterdir() if p.is_dir()):
-              manifest_path = entry_dir / "manifest.json"
-              manifest = json.loads(manifest_path.read_text())
-              for b in manifest["binaries"]:
-                  tar = entry_dir / b["file"]
-                  if not tar.is_file():
-                      failures.append(f"{b['file']}: missing")
-                      continue
-                  digest = hashlib.sha256(tar.read_bytes()).hexdigest()
-                  if digest != b["sha256"]:
-                      failures.append(f"{b['file']}: sha256 mismatch")
-          if failures:
-              sys.exit("hash continuity failed:\n" + "\n".join(failures))
-          print(f"hash continuity verified for all archives")
-          PY
-      # Existing TS updaters execute their retained installer. Verify the
-      # archive that installer activates, not merely the new curl installer.
-      - name: Verify historical native updater compatibility
-        run: |
-          set -euo pipefail
-          archives=()
-          for archive in incoming/*/prime-agent-*.tar.gz; do
-            # Source distributions are build inputs, not runnable payloads.
-            case "$archive" in *-src.tar.gz) continue ;; esac
-            archives+=("$archive")
-          done
-          python3 verification-source/scripts/release/native_compat.py "${archives[@]}"
-      - name: Verify Linux decoder integrity against installed tar ELF
-        run: |
-          set -euo pipefail
-          python3 verification-source/scripts/release/verify_decoders.py incoming
-      - name: Merge per-target manifests + SHA256SUMS
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json, pathlib, tarfile
-          incoming = pathlib.Path("incoming")
-          merged, decoders, sums, version = [], [], [], None
-          commits = set()
-          for entry_dir in sorted(p for p in incoming.iterdir() if p.is_dir()):
-              manifest = json.loads((entry_dir / "manifest.json").read_text())
-              version = manifest["version"]
-              merged.extend(manifest["binaries"])
-              decoders.extend(manifest.get("decoders", []))
-              if manifest.get("commit"):
-                  commits.add(manifest["commit"])
-              sums.extend(line for line in
-                          (entry_dir / "SHA256SUMS").read_text().splitlines()
-                          if line.strip())
-          # The consume route (beta) stamps every per-target manifest with the
-          # continuous commit it built; a set that names more than one commit
-          # is a broken restamp and must never merge into one release.
-          if len(commits) > 1:
-              raise SystemExit(f"per-target manifests name different commits: {sorted(commits)}")
-          merged.sort(key=lambda b: b["file"])
-          decoders.sort(key=lambda d: d["file"])
-          sums.sort(key=lambda line: line.split(None, 1)[1])
-          out = pathlib.Path("release-out")
-          out.mkdir()
-          result = {"version": version, "binaries": merged}
-          if commits:
-              # The build provenance rides the merged manifest (the stable
-              # rebuild route carries no commit row, as before).
-              result["commit"] = sorted(commits)[0]
-          if decoders:
-              result["decoders"] = decoders
-          (out / "manifest.json").write_text(
-              json.dumps(result, indent=2) + "\n")
-          (out / "SHA256SUMS").write_text("\n".join(sums) + "\n")
-          for entry_dir in (p for p in incoming.iterdir() if p.is_dir()):
-              for tar in sorted(entry_dir.glob("prime-agent-*.tar.gz")):
-                  (out / tar.name).hardlink_to(tar)
-              # The split-debug decoders ride their build artifacts as
-              # separate files; promote them to release-out too so the
-              # attach step ships them as their own release assets. They
-              # are never in a tarball (the assembler hard-fails on that)
-              # and never in a channel manifest (asserted below).
-              for decoder in sorted(entry_dir.glob("prime-agent-*.debug.gz")):
-                  (out / decoder.name).hardlink_to(decoder)
-          # Unpack each tarball so the SBOM covers the unpacked artifact tree
-          # (syft does not unpack tar.gz archives itself); keyed by the target
-          # triple from each build job's manifest.
-          for b in merged:
-              unpacked = pathlib.Path("release-unpacked") / b["target"]
-              unpacked.mkdir(parents=True)
-              with tarfile.open(out / b["file"]) as tar:
-                  tar.extractall(unpacked, filter="data")
-          PY
-          ls -la release-out release-unpacked
-      - name: Assemble the npm migration bridge
-        run: |
-          set -euo pipefail
-          channel=stable
-          case "$RELEASE_VERSION" in *-beta*) channel=beta ;; esac
-          # Keep a working TS fallback when an existing npm installation
-          # cannot run the native target. The packer verifies its pinned hash.
-          curl --fail --location --silent --show-error \
-            --retry 5 --retry-delay 2 --retry-all-errors \
-            https://pub-728493de92a943e2a9b2d17b4719f318.r2.dev/releases/v0.9.8/prime-agent-0.9.8.tgz \
-            --output /tmp/prime-agent-typescript-fallback.tgz
-          python3 verification-source/scripts/release/npm_bridge.py \
-            --repo-root verification-source --version "${RELEASE_VERSION#v}" --out-dir release-out --channel "$channel" \
-            --fallback-tarball /tmp/prime-agent-typescript-fallback.tgz
-          (cd release-out && sha256sum "prime-agent-${RELEASE_VERSION#v}.tgz" >> SHA256SUMS)
-      - name: Emit the channel manifest (latest.json stable / beta.json nightly)
+      - name: Assemble the channel assets (latest.json, stable, SHA256SUMS, installers)
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import json, os, pathlib, re, sys
-
-          # The producer half of the update flow's channel contract (TS
-          # getLatestPiRelease parity; the reader is
-          # pa-core::update::release::latest_release): <download-base>/
-          # latest.json (stable) or beta.json (nightly), carrying the
-          # version plus artifact rows the reader keeps only when the
-          # platform is known, `file` is exactly
-          # prime-agent-<version>-<platform>.tar.gz, and `sha256` is 64
-          # lowercase hex. A row the reader would reject fails the release
-          # here - a lying manifest is worse than none. The v1 `binaries`
-          # list stays limited to the original installer platforms
-          # (manifestV1Platforms, TS parity); `binaries_v2` carries every
-          # row (the reader skips platforms it does not know).
-          tag = os.environ["RELEASE_VERSION"]
-          bare = tag[1:] if tag.startswith("v") else tag
-          prerelease = bare.split("-", 1)[1] if "-" in bare else ""
-          if prerelease:
-              if not prerelease.startswith("beta"):
-                  sys.exit(
-                      f"tag {tag}: only vX.Y.Z (stable) and vX.Y.Z-beta* "
-                      "(nightly) releases publish; the update reader treats "
-                      "any other prerelease as a stable-channel pre-release "
-                      "and refuses to install it"
-                  )
-              manifest_name = "beta.json"
-          else:
-              manifest_name = "latest.json"
-          merged = json.loads(pathlib.Path("release-out/manifest.json").read_text())
-          version = merged["version"]
-          version = version[1:] if version.startswith("v") else version
-          if version != bare:
-              sys.exit(f"merged manifest version {merged['version']} != tag {tag}")
-          known = {
-              "darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64",
-          }
-          # Hard invariant (Option C posture): the update channels NEVER
-          # reference a split-debug decoder - it is a separate release
-          # asset, and a row pointing at one would make every update
-          # install download DWARF bytes. The rows come from the build
-          # manifests (which never carry decoders), so this assertion is
-          # the channel-side guard against a future manifest change.
-          for binary in merged["binaries"]:
-              if binary["file"].endswith((".debug", ".debug.gz")):
-                  sys.exit(
-                      f"channel manifest refuses to reference decoder asset {binary['file']} "
-                      "(split-debug decoders are separate release assets, never channel payloads)"
-                  )
-          v1_platforms = {"darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"}
-          rows, seen = [], set()
-          for binary in merged["binaries"]:
-              platform, file_name, sha = binary["platform"], binary["file"], binary["sha256"]
-              if platform in known:
-                  expected = f"prime-agent-{version}-{platform}.tar.gz"
-                  if file_name != expected or re.fullmatch(r"[0-9a-f]{64}", sha) is None:
-                      sys.exit(
-                          f"the update reader rejects artifact row {binary}: "
-                          f"file must be {expected} with a 64-hex sha256"
-                      )
-                  if platform in seen:
+          version = os.environ["VERSION"]
+          incoming = pathlib.Path("incoming")
+          out = pathlib.Path("release-out")
+          out.mkdir(parents=True, exist_ok=True)
+          known = {"darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64"}
+          rows = {}
+          for manifest_path in sorted(incoming.glob("artifacts-*/manifest.json")):
+              manifest = json.loads(manifest_path.read_text())
+              manifest_version = manifest.get("version", "").lstrip("v")
+              if manifest_version != version:
+                  sys.exit(f"{manifest_path}: version {manifest.get('version')!r} != v{version}")
+              for binary in manifest.get("binaries", []):
+                  platform = binary.get("platform", "")
+                  expected_file = f"mixin-agent-{version}-{platform}.tar.gz"
+                  if platform not in known:
+                      sys.exit(f"{manifest_path}: unknown platform {platform!r}")
+                  if binary.get("file") != expected_file:
+                      sys.exit(f"{manifest_path}: file {binary.get('file')!r} != {expected_file}")
+                  if re.fullmatch(r"[0-9a-f]{64}", binary.get("sha256", "")) is None:
+                      sys.exit(f"{manifest_path}: malformed sha256 for {expected_file}")
+                  if platform in rows:
                       sys.exit(f"duplicate artifact row for platform {platform}")
-                  seen.add(platform)
-              rows.append(
-                  {"platform": platform, "file": file_name, "sha256": sha}
-              )
-          # COMPLETENESS: the channel's platform list must match the built set.
-          # The reader serves every known platform; a manifest that silently
-          # dropped one (a skipped matrix leg, a build-job regression) would
-          # strand that platform's installs on the old channel version, so a
-          # missing row fails the release here instead of publishing a
-          # shrunken channel. `promote` needs every build job, so the merged
-          # manifest carries every known platform by construction; this gate
-          # turns that invariant into an enforced contract.
-          missing = known - seen
+                  rows[platform] = {
+                      "platform": platform,
+                      "file": expected_file,
+                      "sha256": binary["sha256"],
+                  }
+          missing = known - set(rows)
           if missing:
-              sys.exit(
-                  f"the release is missing artifact rows for {sorted(missing)}: "
-                  "the channel manifest must carry a row for every known "
-                  "platform (one build job per platform)"
-              )
-          # Prime Agent 0.6+ npm clients consume package/tarball; native
-          # clients consume binaries. Keep both routes in one manifest.
-          document = {
-              "version": f"v{version}",
-              "package": "prime-agent",
-              "tarball": f"releases/v{version}/prime-agent-{version}.tgz",
-          }
-          v1_rows = [row for row in rows if row["platform"] in v1_platforms]
-          if v1_rows:
-              document["binaries"] = v1_rows
-          if rows:
-              document["binaries_v2"] = rows
-          out = pathlib.Path("release-out") / manifest_name
-          out.write_text(json.dumps(document, indent=2) + "\n")
-          print(f"channel manifest {out.name}: {document['version']}, {len(rows)} artifacts")
+              sys.exit(f"the release is missing artifact rows for: {sorted(missing)}")
+          for platform, row in rows.items():
+              matches = list(incoming.glob(f"artifacts-*/{row['file']}"))
+              if len(matches) != 1:
+                  sys.exit(f"expected exactly one archive for {platform}, found {len(matches)}")
+          document = {"version": f"v{version}", "binaries_v2": [rows[p] for p in sorted(rows)]}
+          (out / "latest.json").write_text(json.dumps(document, indent=2) + "\n")
+          (out / "stable").write_text(version + "\n")
+          sums = []
+          for sums_path in sorted(incoming.glob("artifacts-*/SHA256SUMS")):
+              sums.extend(line for line in sums_path.read_text().splitlines() if line.strip())
+          (out / "SHA256SUMS").write_text("\n".join(sorted(set(sums))) + "\n")
+          print(f"channel manifest v{version}: {len(rows)} platform rows")
           PY
-      - name: Install syft
-        uses: ./verification-source/.github/actions/install-syft
-      - name: Generate SPDX SBOM per target (unpacked artifact tree)
-        run: |
-          set -euo pipefail
-          for dir in release-unpacked/*/; do
-            target="$(basename "${dir}")"
-            syft "dir:${dir}" -o "spdx-json=release-out/sbom-spdx-${RELEASE_VERSION#v}-${target}.json"
+          cp install-rust.sh release-out/install.sh
+          cp install.ps1 release-out/install.ps1
+          for archive in incoming/artifacts-*/mixin-agent-*.tar.gz; do
+            cp "${archive}" release-out/
           done
-          ls -la release-out/sbom-spdx-*
-      # THE R2 PUBLISH PHASE (the operator's distribution-model ruling: the
-      # channel — pointers, manifests, payloads, checksums — lives on the
-      # R2-backed base alone. The sh one-liner's route carries no GitHub
-      # URL; the Windows one-liner's entry script comes from the repo's raw
-      # copy, and that fetch is the only GitHub touch on any user path —
-      # everything either installer reads is R2-backed).
-      #
-      # THE SECURITY MODEL, in one block for every future reader:
-      #   - SEPARATION: the build jobs (build-gnu/build-darwin/build-windows)
-      #     produce and attest the artifacts and never reference the R2
-      #     secrets; this promote job is the only job that does. Stable tags
-      #     run in the 'release' environment (required-reviewer approval gate);
-      #     beta tags run in 'release-beta' (automatic rolling publish). Keep
-      #     the R2 credentials scoped as environment secrets (never repo-level)
-      #     and restrict `v*` tag creation via a GitHub tag ruleset to the
-      #     release-bot App so arbitrary commits cannot trigger release.yml or
-      #     reach either publish environment.
-      #   - CHECKSUM FIRST: sha256sum --check SHA256SUMS passes before any
-      #     upload — a corrupt or mismatched artifact never reaches the
-      #     bucket.
-      #   - HEADER FORM (TS parity): the version-prefixed artifacts
-      #     (releases/v<version>/) are immutable (1y) with their content
-      #     types; the root pointers (latest.json, stable, beta, beta.json,
-      #     install.sh, install-beta.sh, install.ps1, install-beta.ps1) are
-      #     no-cache — the user path is always fresh.
-      #   - NO PATS, NO LEAKS: the GitHub side uses the workflow's own
-      #     identity (github.token); the R2 keys are read only by this
-      #     promote job; nothing is echoed.
-      #   - BETA SUPERSEDE: only the LATEST green commit gets a beta cut;
-      #     a newer main push landing while this beta built means a newer
-      #     cut is coming — this publish keeps its versioned artifacts but
-      #     skips the beta channel pointers (beta.json/beta/install-beta.sh),
-      #     so the channel only ever advances forward.
-      #   - AUDIT SURFACE: beta archives retain every release asset on R2;
-      #     stable releases and the rolling nightly attach them on GitHub.
-      - name: Publish the R2 channel (the channel serves no GitHub URL)
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: auto
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
-          R2_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT_URL }}
-          R2_PUBLIC_BASE_URL: ${{ vars.R2_PUBLIC_BASE_URL }}
-          GH_TOKEN: ${{ github.token }}
+          ls -la release-out
+      - name: Create the annotated tag v<version> (GitHub API)
         run: |
           set -euo pipefail
-          test -n "$R2_BUCKET"
-          test -n "$R2_ENDPOINT_URL"
-          test -n "$R2_PUBLIC_BASE_URL"
-          INSTALL_BASE_URL="${R2_PUBLIC_BASE_URL%/}"
-          test -n "$INSTALL_BASE_URL"
-
-          # THE CHECKSUM GATE FIRST: the merged SHA256SUMS covers every
-          # tarball the build jobs produced; a mismatch never uploads.
-          (cd release-out && sha256sum --check SHA256SUMS)
-
-          RELEASE_PREFIX="releases/${RELEASE_VERSION}"
-          # The R2 channel serves the installers: the platform tarballs
-          # the channel manifests reference. The homebrew-core source
-          # tarball rides the GitHub release only (packagers pin it
-          # there; the R2 pointers never name it).
-          for artifact in release-out/prime-agent-*.tar.gz release-out/prime-agent-*.tgz; do
-            case "$artifact" in *-src.tar.gz) continue ;; esac
-            aws s3 cp "$artifact" "s3://${R2_BUCKET}/${RELEASE_PREFIX}/$(basename "$artifact")" \
-              --endpoint-url "$R2_ENDPOINT_URL" \
-              --content-type application/gzip \
-              --cache-control 'public, max-age=31536000, immutable'
-          done
-          aws s3 cp release-out/SHA256SUMS "s3://${R2_BUCKET}/${RELEASE_PREFIX}/SHA256SUMS" \
-            --endpoint-url "$R2_ENDPOINT_URL" \
-            --content-type text/plain \
-            --cache-control 'public, max-age=31536000, immutable'
-
-          # Beta tags no longer have individual GitHub release objects. Archive
-          # their audit assets before advancing any pointer, including superseded
-          # builds. The existing versioned tarballs + sums complete this payload.
-          if [[ "$RELEASE_VERSION" == *-beta* ]]; then
-            for artifact in release-out/*.debug.gz release-out/*.json; do
-              content_type=application/json
-              case "$artifact" in *.gz) content_type=application/gzip ;; esac
-              aws s3 cp "$artifact" "s3://${R2_BUCKET}/${RELEASE_PREFIX}/$(basename "$artifact")" \
-                --endpoint-url "$R2_ENDPOINT_URL" \
-                --content-type "$content_type" \
-                --cache-control 'public, max-age=31536000, immutable'
-            done
-          fi
-
-          # The rendered installer pairs: the repo files' defaults ARE the
-          # official domain, so the publish render only stamps the build's
-          # R2 base + channel default into the served copies. Production
-          # install.sh and install.ps1 publish only on stable cuts. Explicit
-          # install-beta.sh and install-beta.ps1 remain the beta entry points.
-          render_installer() {
-            channel="$1"
-            sed -e "s|^DOWNLOAD_BASE_URL_DEFAULT=.*|DOWNLOAD_BASE_URL_DEFAULT=\"${INSTALL_BASE_URL}\"|" \
-                -e "s|^RELEASE_CHANNEL_DEFAULT=.*|RELEASE_CHANNEL_DEFAULT=${channel}|" \
-                "verification-source/install-rust.sh" > "/tmp/install-${channel}.sh"
-            grep -q "^DOWNLOAD_BASE_URL_DEFAULT=\"${INSTALL_BASE_URL}\"" "/tmp/install-${channel}.sh"
-            grep -q "^RELEASE_CHANNEL_DEFAULT=${channel}$" "/tmp/install-${channel}.sh"
-          }
-
-          # The Windows-native render of the same installer (install.ps1):
-          # the same base + channel stamps and channel publication rules.
-          # The Windows-idiomatic entry is
-          #   irm <base>/install.ps1 | iex
-          # while Git-Bash users run the install-rust.sh form above.
-          render_installer_ps1() {
-            channel="$1"
-            sed -e "s|^\$DownloadBaseUrlDefault = '.*'|\$DownloadBaseUrlDefault = '${INSTALL_BASE_URL}'|" \
-                -e "s|^\$ReleaseChannelDefault = '.*'|\$ReleaseChannelDefault = '${channel}'|" \
-                "verification-source/install.ps1" > "/tmp/install-${channel}.ps1"
-            grep -qF "\$DownloadBaseUrlDefault = '${INSTALL_BASE_URL}'" "/tmp/install-${channel}.ps1"
-            grep -qF "\$ReleaseChannelDefault = '${channel}'" "/tmp/install-${channel}.ps1"
-          }
-
-          # Resolve the event commit (and its parent) anchored on the immutable
-          # GITHUB_SHA rather than the mutable refs/tags/<tag> ref, peeling only
-          # if GITHUB_SHA itself is an annotated tag object.
-          resolve_commit_sha() {
-            obj_sha="${GITHUB_SHA}"
-            if gh api "repos/${GITHUB_REPOSITORY}/git/commits/${obj_sha}" >/dev/null 2>&1; then
-              printf '%s' "${obj_sha}"
-              return 0
-            fi
-            obj_type="tag"
-            for _ in 1 2 3 4; do
-              tag_obj="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${obj_sha}")"
-              obj_type="$(printf '%s' "${tag_obj}" | jq -r '.object.type')"
-              obj_sha="$(printf '%s' "${tag_obj}" | jq -r '.object.sha')"
-              [ "${obj_type}" = "commit" ] && break
-            done
-            [ "${obj_type}" = "commit" ] || { echo "::error::GITHUB_SHA ${GITHUB_SHA} did not peel to a commit (${obj_type})" >&2; return 1; }
-            printf '%s' "${obj_sha}"
-          }
-          tag_commit="$(resolve_commit_sha)"
-          built_parent="$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${tag_commit}" --jq '.parents[0].sha')"
-
-          # THE CHANNEL-ADVANCE GUARD: the channel pointers only ever move
-          # FORWARD. The publish's writes are not atomic, so two tag
-          # promotions can interleave — the guard reads the channel's
-          # current version, refuses to write an OLDER one (an interleaved
-          # older promotion never regresses the channel), and heals a
-          # lost write race with a bounded re-read + rewrite.
-          version_gt() {
-            # semver-ish compare: v-prefix stripped, numeric dot fields.
-            a="${1#v}"; b="${2#v}"
-            [ "$a" = "$b" ] && return 1
-            a_n="${a%%-*}"; b_n="${b%%-*}"
-            if [ "$a_n" != "$b_n" ]; then
-              # A lower numeric version must not fall through to beta.N ordering.
-              awk -v an="$a_n" -v bn="$b_n" 'BEGIN {
-                split(an, A, "."); split(bn, B, ".")
-                for (i = 1; i <= 3; i++) { if (A[i] + 0 > B[i] + 0) exit 0; if (A[i] + 0 < B[i] + 0) exit 1 }
-                exit 1
-              }'
-              return $?
-            fi
-            # Same numeric base: stable sorts after prereleases, then compare beta.N.
-            a_pre="${a#*-}"; b_pre="${b#*-}"
-            [ "$a_pre" = "$a" ] && return 0
-            [ "$b_pre" = "$b" ] && return 1
-            [ "$(printf '%s\n' "$a_pre" "$b_pre" | sort -V | tail -1)" = "$a_pre" ]
-          }
-          publish_pointer_pair() {
-            # $1 = the manifest name (latest.json | beta.json), $2 = the
-            # pointer name (stable | beta), $3 = the manifest source file,
-            # $4 = the channel label. THE ORDER: the manifest first, then
-            # the version pointer — the pointer flip is the channel's
-            # commit act, and a reader landing between the writes re-reads
-            # the pair (the installer's consistency retry).
-            manifest_name="$1"; pointer_name="$2"; manifest_src="$3"; channel_label="$4"
-            aws s3 cp "$manifest_src" "s3://${R2_BUCKET}/${manifest_name}" \
-              --endpoint-url "$R2_ENDPOINT_URL" \
-              --content-type application/json \
-              --cache-control no-cache
-            printf '%s\n' "${RELEASE_VERSION#v}" > "/tmp/${pointer_name}-pointer"
-            aws s3 cp "/tmp/${pointer_name}-pointer" "s3://${R2_BUCKET}/${pointer_name}" \
-              --endpoint-url "$R2_ENDPOINT_URL" \
-              --content-type text/plain \
-              --cache-control no-cache
-            # THE HEAL: read the PAIR back (the manifest AND the pointer —
-            # an older job can lose the manifest race and still write its
-            # pointer after ours, leaving the pointer naming a version the
-            # manifest no longer carries); if either is behind, rewrite
-            # ours forward. A FAILED read is NEVER an empty channel: the
-            # heal rewrites only on reads that SUCCEEDED (a confirmed
-            # empty or below-version value); the aws error path skips the
-            # heal entirely — treating a transient read failure as an
-            # empty channel would let an older promotion overwrite a newer
-            # pair it could not even observe.
-            attempt=1
-            while [ "$attempt" -le 3 ]; do
-              if manifest_raw="$(aws s3 cp "s3://${R2_BUCKET}/${manifest_name}" - --endpoint-url "$R2_ENDPOINT_URL" 2>/dev/null)" \
-                 && pointer_raw="$(aws s3 cp "s3://${R2_BUCKET}/${pointer_name}" - --endpoint-url "$R2_ENDPOINT_URL" 2>/dev/null)"; then
-                readback="$(printf '%s' "${manifest_raw}" | jq -r '.version // empty' || true)"
-                pointer_readback="$(printf '%s' "${pointer_raw}" | tr -d '[:space:]')"
-              else
-                echo "heal: a read failed (a transient read error is never an empty channel) — skipping the heal; the advance guard above already published"
-                break
-              fi
-              if [ -z "${readback:-}" ] || [ -z "${pointer_readback:-}" ] \
-                 || version_gt "$RELEASE_VERSION" "$readback" \
-                 || version_gt "$RELEASE_VERSION" "$pointer_readback"; then
-                aws s3 cp "$manifest_src" "s3://${R2_BUCKET}/${manifest_name}" \
-                  --endpoint-url "$R2_ENDPOINT_URL" \
-                  --content-type application/json \
-                  --cache-control no-cache
-                aws s3 cp "/tmp/${pointer_name}-pointer" "s3://${R2_BUCKET}/${pointer_name}" \
-                  --endpoint-url "$R2_ENDPOINT_URL" \
-                  --content-type text/plain \
-                  --cache-control no-cache
-                attempt=$((attempt + 1))
-              else
-                break
-              fi
-            done
-            echo "${channel_label} channel pointers at ${RELEASE_VERSION}"
-          }
-
-          if [[ "$RELEASE_VERSION" == *-beta* ]]; then
-            # THE BETA CHANNEL: the rolling per-push cut. The supersede
-            # rule — only the newest proven commit advances the channel: a
-            # newer main push landing while this beta built means a newer
-            # cut is already coming; this one keeps its versioned
-            # artifacts (immutable, still served to pinned installs) but
-            # leaves the channel pointers alone.
-            branch_head="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq '.sha')"
-            if [ "$built_parent" != "$branch_head" ]; then
-              echo "superseded: this beta built ${built_parent} but main is at ${branch_head}; a newer cut is coming — the versioned artifacts publish, the beta channel pointers do not"
+          tag="v${VERSION}"
+          if existing="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" --jq .object.sha 2>/dev/null)"; then
+            if [ "$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" --jq .object.type)" = "tag" ]; then
+              pointed="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${existing}" --jq .object.sha)"
             else
-              current_beta="$(aws s3 cp "s3://${R2_BUCKET}/beta.json" - --endpoint-url "$R2_ENDPOINT_URL" 2>/dev/null | jq -r '.version // empty' || true)"
-              if [ -n "$current_beta" ] && version_gt "$current_beta" "$RELEASE_VERSION"; then
-                echo "beta channel already at ${current_beta} (>= ${RELEASE_VERSION}); the channel never regresses — the versioned artifacts publish, the pointers stay"
-              else
-                render_installer beta
-                publish_pointer_pair beta.json beta release-out/beta.json beta
-                aws s3 cp /tmp/install-beta.sh "s3://${R2_BUCKET}/install-beta.sh" \
-                  --endpoint-url "$R2_ENDPOINT_URL" \
-                  --content-type text/x-shellscript \
-                  --cache-control no-cache
-                render_installer_ps1 beta
-                aws s3 cp /tmp/install-beta.ps1 "s3://${R2_BUCKET}/install-beta.ps1" \
-                  --endpoint-url "$R2_ENDPOINT_URL" \
-                  --content-type text/plain \
-                  --cache-control no-cache
-                echo "beta channel advanced to ${RELEASE_VERSION} at ${INSTALL_BASE_URL}"
-              fi
+              pointed="${existing}"
             fi
-          else
-            # THE STABLE CHANNEL: the operator's release act is the
-            # approval click that opened this job; the publish is
-            # unconditional (a re-publish of the same version proceeds).
-            current_stable="$(aws s3 cp "s3://${R2_BUCKET}/latest.json" - --endpoint-url "$R2_ENDPOINT_URL" 2>/dev/null | jq -r '.version // empty' || true)"
-            if [ -n "$current_stable" ] && version_gt "$current_stable" "$RELEASE_VERSION"; then
-              echo "stable channel already at ${current_stable} (> ${RELEASE_VERSION}); the stable channel never regresses"
-            else
-              render_installer stable
-              publish_pointer_pair latest.json stable release-out/latest.json stable
-              aws s3 cp /tmp/install-stable.sh "s3://${R2_BUCKET}/install.sh" \
-                --endpoint-url "$R2_ENDPOINT_URL" \
-                --content-type text/x-shellscript \
-                --cache-control no-cache
-              render_installer_ps1 stable
-              aws s3 cp /tmp/install-stable.ps1 "s3://${R2_BUCKET}/install.ps1" \
-                --endpoint-url "$R2_ENDPOINT_URL" \
-                --content-type text/plain \
-                --cache-control no-cache
-              render_installer beta
-              aws s3 cp /tmp/install-beta.sh "s3://${R2_BUCKET}/install-beta.sh" \
-                --endpoint-url "$R2_ENDPOINT_URL" \
-                --content-type text/x-shellscript \
-                --cache-control no-cache
-              render_installer_ps1 beta
-              aws s3 cp /tmp/install-beta.ps1 "s3://${R2_BUCKET}/install-beta.ps1" \
-                --endpoint-url "$R2_ENDPOINT_URL" \
-                --content-type text/plain \
-                --cache-control no-cache
-              echo "stable channel advanced to ${RELEASE_VERSION} at ${INSTALL_BASE_URL}"
+            if [ "${pointed}" = "${MERGE_SHA}" ]; then
+              echo "tag ${tag} already points at ${MERGE_SHA}; nothing to do"
+              exit 0
             fi
+            echo "::error::tag ${tag} already exists at ${pointed}, not ${MERGE_SHA}; a release version is never reused"
+            exit 1
           fi
-      # [reserved] Apple notarization step goes here once certificates land:
-      # sign + notarize each darwin tarball's inner binary before attach.
-      - name: Attest build provenance (SLSA)
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            release-out/prime-agent-*.tar.gz
-            release-out/prime-agent-*.tgz
-            release-out/*.debug.gz
-      - name: Attach to GitHub release
-        if: ${{ !contains(github.ref_name, '-') }}
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: ${{ github.ref_name }}
-          prerelease: false
-          fail_on_unmatched_files: true
-          files: |
-            release-out/prime-agent-*.tar.gz
-            release-out/prime-agent-*.tgz
-            release-out/*.debug.gz
-            release-out/SHA256SUMS
-            release-out/*.json
-      - name: Upload the nightly refresh payload (the rolling release step consumes it)
-        if: contains(github.ref_name, '-')
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: nightly-refresh-payload
-          path: |
-            release-out/prime-agent-*.tar.gz
-            release-out/prime-agent-*.tgz
-            release-out/*.debug.gz
-            release-out/SHA256SUMS
-            release-out/*.json
-          if-no-files-found: error
-
-  # The rolling `nightly` release is the nightly channel's discoverable base:
-  # GitHub's latest/download/ alias serves only the latest NON-prerelease
-  # release, so beta.json has no address there. Every -beta* tag refreshes
-  # the fixed `nightly` release's assets (.../releases/download/nightly/),
-  # for direct GitHub downloads; installers use the R2 base. This job carries
-  # the workflow's only shared mutable state, so it - and it alone -
-  # serializes: the group lets one refresh run at a time (a queued refresh
-  # superseded by a newer tag is harmless: the newest beta's refresh wins,
-  # and no per-tag promotion is ever canceled), and the newest-wins guard
-  # refuses to clobber a newer rolling beta.json (re-runs of older tags).
-  nightly-refresh:
-    needs: promote
-    # THE GATE IS EXPLICIT (the promote precedent: an `if` without a status
-    # function is auto-prefixed with success(), and GitHub's default needs
-    # gate skips every job downstream of a skipped job in the dependency
-    # chain). On a -beta* tag the two stable-route build jobs skip themselves
-    # by their own gates; they are promote's needs and therefore this job's
-    # TRANSITIVE needs, so the bare `if: contains(github.ref_name, '-')` that
-    # lived here skipped the refresh on every
-    # green beta promote since the flow went live - the rolling `nightly`
-    # release never materialized (releases/tags/nightly 404s) while the
-    # per-tag prereleases and the R2 beta.json published and the payload
-    # uploaded inside the same green promote. The explicit form admits
-    # exactly the one healthy state: a green promote - the only producer of
-    # the nightly-refresh-payload artifact - on a -beta* tag. A failed,
-    # skipped, or cancelled promote leaves the refresh skipped.
-    if: ${{ !cancelled() && needs.promote.result == 'success' && contains(github.ref_name, '-') }}
-    name: rolling nightly release refresh (the nightly channel's discoverable base)
-    concurrency:
-      group: rolling-nightly-refresh
-      cancel-in-progress: false
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: scripts/release
-      - name: Download the nightly refresh payload
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: nightly-refresh-payload
-          path: release-out
-      - name: Refresh the rolling nightly release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          # Keep GH_REPO explicit so gh calls never depend on git remote
-          # discovery (and local workflow tests can run this step outside a git
-          # checkout).
-          GH_REPO: ${{ github.repository }}
+          tag_obj="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/git/tags" \
+            -f "tag=${tag}" \
+            -f "message=Release ${tag}" \
+            -f "object=${MERGE_SHA}" \
+            -f "type=commit" \
+            --jq .sha)"
+          gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+            -f "ref=refs/tags/${tag}" \
+            -f "sha=${tag_obj}"
+          echo "tag ${tag} cut at ${MERGE_SHA}"
+      - name: Create or update the draft GitHub release
         run: |
           set -euo pipefail
-          (cd release-out && sha256sum --check SHA256SUMS)
-          # RELEASE_VERSION feeds every refresh path (guarded clobber, heal,
-          # bootstrap), so it is validated up front: a tag the strict nightly
-          # regex rejects fails closed here instead of publishing a nightly
-          # that later refreshes refuse to parse.
-          built_commit="$(python3 <<'PY_RELEASE'
-          import json, os, re
-          version = os.environ["RELEASE_VERSION"]
-          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+", version):
-              raise SystemExit(f"invalid nightly version: {version!r}")
-          manifest = json.load(open("release-out/manifest.json"))
-          channel = json.load(open("release-out/beta.json"))
-          if manifest.get("version") != version or channel.get("version") != version:
-              raise SystemExit("nightly payload manifests do not match the release version")
-          commit = manifest.get("commit")
-          if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
-              raise SystemExit(f"invalid nightly build commit: {commit!r}")
-          print(commit)
-          PY_RELEASE
-          )"
-          # Only an explicit API 404 permits bootstrap. Authentication, network,
-          # rate-limit, and malformed-response errors must not bypass the guard.
-          state="$(mktemp -d)"
-          trap 'rm -rf "$state"' EXIT
-          if gh release view nightly --json assets > "$state/release.json"; then
-            jq -e '.assets | type == "array" and all(.[]; .name | type == "string")' "$state/release.json" >/dev/null
-            jq -r '.assets[].name' "$state/release.json" > "$state/assets"
-            current=""
-            # The newest-wins guard protects the CURRENT beta.json, and it
-            # fails CLOSED: a release that carries a beta.json we cannot read
-            # is never clobbered (Bugbot: a discarded download failure fell
-            # through to --clobber, so a re-run of an older tag could replace
-            # a newer nightly). A release with NO beta.json asset (a partial
-            # earlier refresh) lost its version witness, but its tarball names
-            # still name versions: the heal clobbers only when this refresh is
-            # the newest version the release serves, fails closed when a
-            # tarball's name cannot be read, and an empty release (a bootstrap
-            # interrupted before any upload) heals unconditionally.
-            if grep -qx "beta.json" "$state/assets"; then
-              guard="$state"
-              ok=0
-              for attempt in 1 2 3; do
-                if gh release download nightly --pattern beta.json \
-                     --dir "$guard" >/dev/null 2>&1 \
-                   && [ -s "$guard/beta.json" ]; then
-                  ok=1
-                  break
-                fi
-                echo "guard beta.json download attempt $attempt failed; retrying"
-                sleep 5
-              done
-              if [ "$ok" -ne 1 ]; then
-                echo "could not read the rolling nightly's beta.json; refusing to clobber it (re-run this refresh once the release is readable)" >&2
-                exit 1
-              fi
-              current="$(python3 - "$guard/beta.json" <<'PY_VERSION'
-          import json, os, re, sys
-          current = json.load(open(sys.argv[1]))["version"]
-          for version in (current, os.environ["RELEASE_VERSION"]):
-              if not isinstance(version, str) or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+", version):
-                  raise SystemExit(f"invalid nightly version: {version!r}")
-          print(current)
-          PY_VERSION
-              )"
-              newest="$(printf '%s\n%s\n' "$current" "$RELEASE_VERSION" | sort -V | tail -1)"
-              if [ "$newest" != "$RELEASE_VERSION" ]; then
-                echo "the rolling nightly release already serves $current >= $RELEASE_VERSION; skipping the refresh"
-                exit 0
-              fi
-            else
-              served="$(python3 - "$state/assets" <<'PY_ASSETS'
-          import re, sys
-          versions = []
-          for name in open(sys.argv[1]).read().split():
-              if not name.endswith(('.tar.gz', '.tgz')):
-                  continue
-              body = name[: -len('.tar.gz')] if name.endswith('.tar.gz') else name[: -len('.tgz')]
-              match = re.fullmatch(r'prime-agent-([0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+)(?:-.+)?', body)
-              if match is None:
-                  raise SystemExit(f"cannot read a version from the nightly asset name: {name!r}")
-              versions.append('v' + match.group(1))
-          print('\n'.join(versions))
-          PY_ASSETS
-              )"
-              newest="$(printf '%s\n%s\n' "$served" "$RELEASE_VERSION" | sort -V | tail -1)"
-              if [ "$newest" != "$RELEASE_VERSION" ]; then
-                echo "the rolling nightly release already serves $newest >= $RELEASE_VERSION; skipping the refresh"
-                exit 0
-              fi
-            fi
-            # Prune old versioned beta assets BEFORE uploading so the rolling
-            # release stays well below GitHub's hard 1,000-asset cap and
-            # self-heals even if it is already at the cap.
-            python3 scripts/release/prune_nightly_assets.py \
-              --repo "$GH_REPO" \
-              --target-version "$RELEASE_VERSION" \
-              --current-version "$current"
-            gh release upload nightly \
-              release-out/prime-agent-*.tar.gz \
-              release-out/prime-agent-*.tgz \
-              release-out/*.debug.gz \
-              release-out/SHA256SUMS \
-              release-out/*.json \
-              --clobber
+          tag="v${VERSION}"
+          notes="mixin-agent ${tag}"
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            echo "release ${tag} exists; refreshing its assets"
           else
-            if gh api --include "repos/${GH_REPO}/releases/tags/nightly" > "$state/response"; then
-              echo "nightly exists but could not be inspected; refusing to overwrite" >&2
-              exit 1
-            fi
-            if ! grep -Eq '^HTTP/[0-9.]+ 404([[:space:]]|$)' "$state/response"; then
-              echo "could not establish that nightly is absent; refusing to publish" >&2
-              exit 1
-            fi
-            gh release create nightly \
-              --target "$built_commit" \
-              --title "nightly" \
-              --notes "The rolling nightly channel (beta builds). Assets are overwritten per -beta* tag; beta.json names the current build." \
-              --prerelease \
-              release-out/prime-agent-*.tar.gz \
-              release-out/prime-agent-*.tgz \
-              release-out/*.debug.gz \
-              release-out/SHA256SUMS \
-              release-out/*.json
+            gh release create "${tag}" --draft --verify-tag --title "${tag}" --notes "${notes}"
           fi
-          # Publish first: a failed or partial asset upload must not advance
-          # the source tag. This stays inside the serialized newest-wins guard.
-          # The manifest records the verified build source, which can differ
-          # from both the version-only tag commit and today's main HEAD.
-          gh api "repos/${GH_REPO}/git/refs/tags/nightly" --method PATCH \
-            -f sha="$built_commit" -F force=true >/dev/null
-          printf 'Current build: %s\n\nSource commit: https://github.com/%s/commit/%s\n\nUpdated: %s\n\nThe rolling nightly channel. beta.json names the current build; older versioned assets may remain.\n' \
-            "$RELEASE_VERSION" "$GH_REPO" "$built_commit" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$state/notes.md"
-          gh release edit nightly --title "nightly ($RELEASE_VERSION)" \
-            --notes-file "$state/notes.md" --prerelease --latest=false
+          gh release upload "${tag}" release-out/* --clobber
+          gh release edit "${tag}" --draft=false --title "${tag}" --notes "${notes}"
+          echo "published ${tag}"

@@ -1,6 +1,6 @@
 # 本 fork 的维护与迭代指南
 
-本文件说明 `GEFNENEN/prime-agent` 与上游仓库的关系、分支模型，以及同步上游、
+本文件说明 `GEFNENEN/mixin-agent` 与上游仓库的关系、分支模型，以及同步上游、
 验证和部署的标准操作流程。补丁内容本身见 [PATCHES.md](PATCHES.md)。
 
 文中的 `<repo>` 指本仓库根目录，`<install-dir>` 指 prime-agent 的安装目录，
@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | 上游（原版） | `PrimeIntellect-ai/prime-agent` | 只读参考；所有补丁都在它之上 |
 | `upstream` remote | 同上 | `git fetch upstream --tags` |
-| `origin` remote | `GEFNENEN/prime-agent` | 本 fork，推送目标 |
+| `origin` remote | `GEFNENEN/mixin-agent` | 本 fork，推送目标 |
 
 上游不接受未经邀请的 PR（见 `CONTRIBUTING.md`：agent-generated 贡献洪流）。
 发现上游 bug 时先开 Discussion 等 maintainer 邀请，不要直接提 PR。

@@ -8,7 +8,7 @@ Development rules for Prime Agent (Rust) on PrimeIntellect-ai/prime-agent, branc
 - **Never add `Co-authored-by` trailers** — not in commit messages, not in squash suggestions, not as attribution for work merged from branches. A PR's commits carry one identity: the ambient git config's. Fabricated or hand-written trailers (including noreply forms) misattribute commits to unrelated GitHub accounts.
 - The repo is PrimeIntellect-ai/prime-agent; the Rust implementation lives on the `main` branch.
 - PRs go to the org repo with base `main`: `gh pr create --repo PrimeIntellect-ai/prime-agent --base main`.
-- CI runs on the org's billing: `.github/workflows/continuous.yml` on `main` pushes and `release.yml` on version tags.
+- CI: `.github/workflows/ci.yml` on `main` pushes and pull requests (fmt, clippy, test shards, runtime, windows-cross, deny, trust), `.github/workflows/windows-runtime-triage.yml` for the Windows gates, and `.github/workflows/release.yml` for the fork's two-step release (a dispatched version opens a `release/vX.Y.Z` PR; merging it publishes the GitHub release).
 
 ## Style and structure
 
@@ -68,8 +68,7 @@ Example (the #3288 regression this rule exists to prevent): the telemetry startu
 
 ## Merge gates
 
-- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` must pass before every merge. Run `make check` — the local mirror of the same gates; CI runs on the org's billing (`.github/workflows/continuous.yml` on `main` pushes; `release.yml` on version tags). The PR-only codebase-health check reports growth past 2,000 lines as review guidance; it never blocks a merge.
-- PRs that change shipped paths need a `.changes/<branch-slug>.md` fragment (one user-facing bullet; see `.changes/README.md`) or the `no-changelog` label; the changelog-fragment check enforces it.
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` must pass before every merge. Run `make check` — the local mirror of the same gates; CI runs the same gates in `.github/workflows/ci.yml` (on `main` pushes and pull requests).
 - PRs must state ownership compliance (crate README scope/non-goals/public API, dependency direction) and classify the change: internals, new `pub` surface, or a new dependency/cross-crate re-export. The latter two are architectural changes — an innocent-looking `pub use` is a very simple way to break encapsulation.
 - The compiled fallback model catalog `crates/pa-ai/src/models_generated.rs` is hand-maintained Rust — edit it by hand (there is no generator). The catalog fixture `crates/pa-models/tests/fixtures/catalog.v1.json` refreshes with `scripts/generate-catalog-fixture.py`. Bulk data files are exempt from the size guidance.
 

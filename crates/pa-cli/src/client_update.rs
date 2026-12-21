@@ -72,12 +72,7 @@ impl pa_tui::update_command::UpdateCommands for ClientUpdate {
                 .map(|installed| installed.version().to_string())
                 .map_err(|error| error.to_string());
             }
-            match installer::run_installer(
-                Some(crate::installer_update::requested_installer_channel(None)),
-                InstallerOutput::Capture,
-            )
-            .await
-            {
+            match installer::run_installer(InstallerOutput::Capture).await {
                 Ok(installed) => Ok(installed
                     .version
                     .unwrap_or_else(|| "the latest build".to_string())),

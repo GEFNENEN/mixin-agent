@@ -804,7 +804,7 @@ impl SessionUi {
         }
     }
 
-    /// Whether user work is in flight for the busy guards (`/update`, `/nightly`, `/reload`): a
+    /// Whether user work is in flight for the busy guards (`/update`, `/reload`): a
     /// live turn OR a prompt round trip still traveling — a package update landing in the pre-ack
     /// window would interrupt work the user just submitted.
     pub(super) fn work_in_flight(&self) -> bool {

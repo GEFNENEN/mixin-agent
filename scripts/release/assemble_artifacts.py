@@ -36,12 +36,12 @@ given, that manifest's `version` is
 was built from via `--version`; the manifest records the commit too. The
 archive name keeps the bare `<version>` so rolling releases overwrite assets.
 
-Archive naming: `prime-agent-<version>-<platform-alias>.tar.gz` (TS
+Archive naming: `mixin-agent-<version>-<platform-alias>.tar.gz` (TS
 `assemble-release-archives.mjs` parity, e.g.
-`prime-agent-0.1.0-linux-x64.tar.gz`) — the name the update flow's channel
+`mixin-agent-0.1.0-linux-x64.tar.gz`) — the name the update flow's channel
 manifest requires: `pa-core::update::release` keeps a row only when its `file`
-is exactly `prime-agent-<version>-<platform>.tar.gz`, and the promoted
-latest.json/beta.json reference these assets verbatim. The target triple stays
+is exactly `mixin-agent-<version>-<platform>.tar.gz`, and the emitted
+latest.json references these assets verbatim. The target triple stays
 in the manifest entry's `target` field (provenance, SBOM keying).
 """
 
@@ -534,7 +534,7 @@ def main() -> int:
     try:
         facts = stage_tree(staging, args, stamped_version)
         archive_name = (
-            f"prime-agent-{args.version}-{TARGET_ALIASES[args.target]}.tar.gz"
+            f"mixin-agent-{args.version}-{TARGET_ALIASES[args.target]}.tar.gz"
         )
         archive_path = out_dir / archive_name
         pack_tarball(staging, archive_path, facts["payload"])

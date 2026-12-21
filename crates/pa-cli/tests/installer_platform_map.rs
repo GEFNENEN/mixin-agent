@@ -150,7 +150,7 @@ fn install_ps1_carries_the_windows_contract() {
         "the ps1 serves win32-x64"
     );
     assert!(
-        text.contains("prime-agent-$version-$platform.tar.gz"),
+        text.contains("mixin-agent-$version-$platform.tar.gz"),
         "the ps1 validates the channel-named artifact row"
     );
     // The arch refusal: an ARM64 Windows machine fails loudly.
@@ -832,10 +832,7 @@ fn windows_install_e2e_builds_the_shipped_link_mode() {
 /// again; a Path untouched by the test is not rewritten at all.
 #[test]
 fn windows_e2e_harnesses_strip_only_their_own_path_entries() {
-    for harness_name in [
-        "test_windows_install.ps1",
-        "test_windows_channel_fallback.ps1",
-    ] {
+    for harness_name in ["test_windows_install.ps1"] {
         let harness = std::fs::read_to_string(
             repo_root()
                 .join("scripts")
@@ -1022,10 +1019,7 @@ fn install_ps1_passes_the_uv_installer_path_as_process_data() {
 /// check.
 #[test]
 fn windows_e2e_harnesses_isolate_the_uv_install() {
-    for harness_name in [
-        "test_windows_install.ps1",
-        "test_windows_channel_fallback.ps1",
-    ] {
+    for harness_name in ["test_windows_install.ps1"] {
         let harness = std::fs::read_to_string(
             repo_root()
                 .join("scripts")
@@ -1120,10 +1114,7 @@ fn windows_install_e2e_gates_the_uv_install_on_a_fresh_runner() {
 /// snapshotted and restored).
 #[test]
 fn windows_e2e_harnesses_keep_the_kernel_prewarm_writes_in_scratch() {
-    for harness_name in [
-        "test_windows_install.ps1",
-        "test_windows_channel_fallback.ps1",
-    ] {
+    for harness_name in ["test_windows_install.ps1"] {
         let harness = std::fs::read_to_string(
             repo_root()
                 .join("scripts")

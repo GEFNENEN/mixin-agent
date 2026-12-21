@@ -26,7 +26,6 @@ const TAIL_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 pub struct UpdateCommandOptions {
     pub force: bool,
     pub rollback: bool,
-    pub channel: Option<pa_core::update::version::UpdateChannel>,
     /// The manual/direct install: stage this local payload (a release
     /// archive or a payload directory) instead of resolving the channel.
     pub archive: Option<std::path::PathBuf>,
@@ -81,7 +80,6 @@ pub async fn run_update_command(options: &UpdateCommandOptions) -> Result<i32> {
             &install_root,
             options.force,
             options.rollback,
-            options.channel,
             download_base.as_deref(),
         )
         .await
