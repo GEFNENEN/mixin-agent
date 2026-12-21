@@ -7,6 +7,7 @@ use super::{
     fs, info_sidecar, list_sessions, normalize_state_status, Cow, Deserialize, HashMap, Path,
     PathBuf, Serialize, SessionHeader, Usage, Value,
 };
+#[cfg(windows)]
 use pa_core::platform::{file_change_time, file_identity};
 
 /// The durable metadata the daemon list surfaces for one session file.
@@ -128,7 +129,7 @@ impl SessionInfoGeneration {
         }
         #[cfg(unix)]
         {
-            Self::from_metadata(&fs::metadata(path)?)
+            Ok(Self::from_metadata(&fs::metadata(path)?))
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -149,6 +150,8 @@ impl SessionInfoGeneration {
     /// Whether this generation carries a strong file identity. Unix uses its
     /// inode metadata; Windows uses the `FILE_ID_INFO` pair. Without one the
     /// scan still runs, but its state is never cached or persisted.
+    // unix certifies on its inode metadata alone (no `self` field gate).
+    #[cfg_attr(unix, allow(clippy::unused_self))]
     pub(super) fn certifies(&self) -> bool {
         #[cfg(unix)]
         {

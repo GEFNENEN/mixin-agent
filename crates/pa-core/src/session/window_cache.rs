@@ -1,5 +1,6 @@
 //! Disposable, generation-certified session window snapshots.
 use super::window::{WindowReadStats, WindowStats};
+#[cfg(windows)]
 use crate::platform::file_identity;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -108,6 +109,8 @@ impl Generation {
     /// Whether this generation carries a strong file identity. Unix uses its
     /// inode metadata; Windows uses the `FILE_ID_INFO` pair. A platform (or a
     /// Windows filesystem) without one still gets the tail walk, never a cache.
+    // unix certifies on its inode metadata alone (no `self` field gate).
+    #[cfg_attr(unix, allow(clippy::unused_self))]
     pub(super) fn certifies(&self) -> bool {
         #[cfg(unix)]
         {
