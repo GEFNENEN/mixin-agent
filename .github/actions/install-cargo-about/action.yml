@@ -31,6 +31,15 @@ runs:
             asset=aarch64-apple-darwin
             sha256=45520df8680978a6e7c4023ace0e3f311c73efc208cd68e5a7f4ed4822fa0349
             hash_check="shasum -a 256 --check --strict" ;;
+          Darwin-x86_64)
+            # cargo-about 0.9.3 publishes no x86_64-apple-darwin prebuilt:
+            # build the same pinned version from the crates.io source.
+            if [ "${CACHE_HIT}" != "true" ] || [ ! -x "${install_dir}/bin/${bin_name}" ]; then
+              cargo install cargo-about --version "${version}" --locked --root "${install_dir}"
+            fi
+            "${install_dir}/bin/${bin_name}" --version
+            echo "${install_dir}/bin" >> "${GITHUB_PATH}"
+            exit 0 ;;
           MINGW*-x86_64)
             asset=x86_64-pc-windows-msvc
             sha256=9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02
