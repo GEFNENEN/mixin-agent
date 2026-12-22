@@ -268,6 +268,14 @@ pub struct AssistantMessage {
         skip_serializing_if = "Option::is_none"
     )]
     pub response_id: Option<String>,
+    /// Provider response headers worth keeping (the pa-types field's
+    /// allowlist, lowercased names).
+    #[serde(
+        rename = "responseHeaders",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub response_headers: Option<std::collections::BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<Vec<AssistantMessageDiagnostic>>,
     pub usage: Usage,

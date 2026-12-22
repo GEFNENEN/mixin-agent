@@ -54,6 +54,7 @@ pub fn stream_mistral(
             provider: model.provider.clone(),
             model: model.id.clone(),
             response_model: None,
+            response_headers: None,
             response_id: None,
             diagnostics: None,
             usage: Usage::default(),

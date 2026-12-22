@@ -140,6 +140,7 @@ async fn a_late_abort_records_the_discarded_summary_call() {
             provider: "faux".to_string(),
             model: "compact-m".to_string(),
             response_model: None,
+            response_headers: None,
             response_id: None,
             diagnostics: None,
             usage: pa_types::ai::Usage::default(),

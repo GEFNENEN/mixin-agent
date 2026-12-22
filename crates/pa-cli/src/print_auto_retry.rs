@@ -495,6 +495,7 @@ mod tests {
                     provider: requested.provider.clone(),
                     model: requested.id.clone(),
                     response_model: None,
+                    response_headers: None,
                     response_id: None,
                     usage: Usage::zero(),
                     stop_reason: StopReason::Stop,
