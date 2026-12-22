@@ -1,0 +1,1 @@
+- Fixed switching the model or thinking level in one session changing the model or thinking level another open session reports and runs.

@@ -925,6 +925,11 @@ fn append_creation_prefix(
     if fresh {
         if let Some((provider, model_id)) = engine.creation_model() {
             store.append_model_change(&provider, &model_id);
+            // The written row is this session's own selection: pin the pair
+            // (and the defaulted thinking level) so a later switch in another
+            // session, which rewrites the global defaults, never re-resolves
+            // this session's model.
+            engine.pin_creation_selection(&provider, &model_id);
         }
         store.append_thinking_level_change(&thinking_level);
     } else if !has_thinking_entry {

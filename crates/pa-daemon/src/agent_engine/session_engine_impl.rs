@@ -264,6 +264,44 @@ impl SessionEngine for AgentSessionEngine {
         Some((model.provider.clone(), model.id))
     }
 
+    fn pin_creation_selection(&self, provider: &str, model_id: &str) {
+        // A scripted faux provider fixes the session's model: the mutable
+        // registry default never resolves it, so nothing drifts and there is
+        // nothing to pin.
+        if self.config.faux_script.is_some() {
+            return;
+        }
+        // The fresh create resolved its startup model and default thinking
+        // level with no explicit selection; freeze both as this session's own
+        // selection, so a later global default change (`set_model` /
+        // `set_thinking_level` in another session) repaints future creates
+        // only. An explicit create flag already pins its field.
+        let defaulted_thinking = self
+            .current_selection()
+            .thinking
+            .is_none()
+            .then(|| self.requested_thinking());
+        {
+            let mut current = self.selection.write().expect("model selection lock");
+            if current.model.is_none() {
+                current.provider = Some(provider.to_string());
+                current.model = Some(model_id.to_string());
+                self.creation_model_pinned
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(level) = defaulted_thinking {
+                current.thinking = Some(level);
+            }
+        }
+        // The selection moved: drop the cached level and warm it against the
+        // pinned selection.
+        *self
+            .effective_thinking
+            .write()
+            .expect("effective thinking lock") = None;
+        let _ = self.effective_thinking();
+    }
+
     fn set_session_file(&self, path: std::path::PathBuf) {
         *self
             .session_file
@@ -320,8 +358,14 @@ impl SessionEngine for AgentSessionEngine {
     /// The non-silent record of a revived session's model falling back.
     fn model_fallback_message(&self) -> Option<String> {
         // An explicit model selection (a /model switch or a create flag)
-        // supersedes the startup fallback: the user has moved on.
-        if self.current_selection().model.is_some() {
+        // supersedes the startup fallback: the user has moved on. The pinned
+        // create-time resolution is not such a choice: the fallback that
+        // produced it stays on the record.
+        if self.current_selection().model.is_some()
+            && !self
+                .creation_model_pinned
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
             return None;
         }
         let decision = self
@@ -435,6 +479,7 @@ impl SessionEngine for AgentSessionEngine {
     fn configure_model(&self, selection: EngineModelSelection) {
         // Merge like the TS runtime config: explicit wire flags replace; absent fields keep.
         let replaces_key = selection.api_key.is_some();
+        let replaces_model = selection.model.is_some();
         {
             let mut current = self.selection.write().expect("model selection lock");
             if selection.provider.is_some() {
@@ -452,6 +497,12 @@ impl SessionEngine for AgentSessionEngine {
         }
         if replaces_key {
             self.bind_selection_api_key();
+        }
+        if replaces_model {
+            // An explicit selection supersedes the pinned creation resolution
+            // (and with it the startup fallback warning).
+            self.creation_model_pinned
+                .store(false, std::sync::atomic::Ordering::Relaxed);
         }
         // The merge may have changed the selection: drop the cached level;
         // later summary/state calls stay side-effect-free.

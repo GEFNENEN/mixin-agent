@@ -175,6 +175,7 @@ impl AgentSessionEngine {
             session_file,
             board_path: std::sync::Mutex::new(None),
             selection: std::sync::RwLock::new(selection.clone()),
+            creation_model_pinned: std::sync::atomic::AtomicBool::new(false),
             request_max_tokens: std::sync::RwLock::new(None),
             restored_model: std::sync::Mutex::new(None),
             model_resolution_warning: std::sync::Mutex::default(),
