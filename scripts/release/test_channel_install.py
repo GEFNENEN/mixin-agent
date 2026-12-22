@@ -46,7 +46,8 @@ def main() -> int:
                     path = state / name
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_text(content)
-                command = ["bash", "-o", "pipefail", "-c", 'curl -fsSL "$PRIME_AGENT_DOWNLOAD_BASE_URL/install.sh" | sh']
+                command = ["bash", "-o", "pipefail", "-c",
+                       'curl -fsSL "$PRIME_AGENT_DOWNLOAD_BASE_URL/releases/latest/download/install.sh" | sh']
                 for _ in range(2):
                     report["steps"].append(execute(command, env))
                     probe = execute([str(prefix / "bin/mixin-agent"), "--version"], env)
