@@ -86,6 +86,11 @@ jobs:
             exit 1
           fi
           latest="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name 2>/dev/null || true)"
+          # A missing release (first release ever) prints the API error body on stdout; only a
+          # real vX.Y.Z tag counts as the latest release.
+          if ! [[ "${latest}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            latest=""
+          fi
           if [ -n "${latest}" ]; then
             python3 - "${latest#v}" "${INPUT_VERSION}" <<'PY'
           import sys
