@@ -1,5 +1,6 @@
 //! The TS log-message regexes (src/cli/incident.ts) the classifier
-//! matches against, kept 1:1 with their TypeScript sources.
+//! matches against, kept 1:1 with their TypeScript sources (the worker-socket
+//! pattern also accepts the fork's `mixin-agent` prefix).
 
 use regex::Regex;
 use std::sync::LazyLock;

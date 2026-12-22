@@ -280,7 +280,7 @@ fn resume_registers_once_and_clears_on_explicit_exit() {
         .collect();
     assert_eq!(reports.len(), 2);
     assert!(reports[0].contains(
-        ":argv=cHJpbWUtYWdlbnQ=,LS1yZXN1bWU=,L3RtcC9zZXNzLTEuanNvbmw=:cwd=L3RtcA==:mac="
+        ":argv=bWl4aW4tYWdlbnQ=,LS1yZXN1bWU=,L3RtcC9zZXNzLTEuanNvbmw=:cwd=L3RtcA==:mac="
     ));
     assert!(reports[1].contains(":clear=1:mac="));
     assert!(!text.contains("dummy-token-replace-me"));

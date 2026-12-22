@@ -892,7 +892,7 @@ fn server_error(id: &Value, reason: &str, message: &str) -> Value {
         Some(json!([{
             "@type": "type.googleapis.com/google.rpc.ErrorInfo",
             "reason": reason,
-            "domain": "mixin-agent",
+            "domain": "prime-agent",
         }])),
     )
 }
