@@ -31,6 +31,7 @@ fn assistant_node(id: &str, parent: Option<&str>, timestamp: &str) -> TreeNodeDa
                 provider: "openai".to_string(),
                 model: "m".to_string(),
                 response_model: None,
+                response_headers: None,
                 response_id: None,
                 diagnostics: None,
                 usage: pa_types::ai::Usage::default(),

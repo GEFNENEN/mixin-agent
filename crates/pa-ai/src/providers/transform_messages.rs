@@ -406,6 +406,7 @@ mod tests {
             provider: "test".into(),
             model: "m".into(),
             response_model: None,
+            response_headers: None,
             response_id: None,
             diagnostics: None,
             usage: Usage::default(),

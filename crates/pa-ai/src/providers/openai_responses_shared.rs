@@ -16,6 +16,27 @@ pub use crate::providers::openai_responses_stream::{
     apply_service_tier_pricing, ResponsesStreamHooks, ResponsesStreamProcessor,
 };
 
+/// Whether a provider response header belongs on the assistant message's
+/// `responseHeaders`: the OpenAI/Codex routing metadata (`x-codex-*`,
+/// `openai-model`, `x-openai-model`). Cookies, auth, and request ids stay out
+/// of the session log.
+pub fn is_kept_response_header(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("x-codex-") || lower == "openai-model" || lower == "x-openai-model"
+}
+
+/// Filter provider response headers through the allowlist, lowercasing the
+/// names; `None` when nothing survives.
+pub fn kept_response_headers<'a>(
+    pairs: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    let headers: std::collections::BTreeMap<String, String> = pairs
+        .filter(|(name, _)| is_kept_response_header(name))
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.to_string()))
+        .collect();
+    (!headers.is_empty()).then_some(headers)
+}
+
 pub(crate) fn join_responses_message_parts(parts: &[Value]) -> String {
     parts
         .iter()
@@ -533,6 +554,7 @@ mod tests {
             provider: "openai-codex".into(),
             model: model_id.into(),
             response_model: None,
+            response_headers: None,
             response_id: None,
             diagnostics: None,
             usage: Usage::default(),
@@ -753,6 +775,7 @@ mod tests {
             provider: model.provider.clone(),
             model: model.id.clone(),
             response_model: None,
+            response_headers: None,
             response_id: None,
             diagnostics: None,
             usage: Usage::default(),
@@ -1004,6 +1027,7 @@ mod tests {
             provider: origin_model.provider.clone(),
             model: origin_model.id.clone(),
             response_model: None,
+            response_headers: None,
             response_id: None,
             diagnostics: None,
             usage: Usage::default(),
@@ -1039,6 +1063,7 @@ mod tests {
             provider: origin_model.provider.clone(),
             model: origin_model.id.clone(),
             response_model: None,
+            response_headers: None,
             response_id: None,
             diagnostics: None,
             usage: Usage::default(),

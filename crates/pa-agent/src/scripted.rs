@@ -269,6 +269,7 @@ fn empty_partial(model: &Model) -> AssistantMessage {
         provider: model.provider.clone(),
         model: model.id.clone(),
         response_model: None,
+        response_headers: None,
         response_id: None,
         diagnostics: None,
         usage: Usage::zero(),

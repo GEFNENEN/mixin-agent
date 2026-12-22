@@ -573,6 +573,11 @@ pub struct AssistantMessage {
     /// Provider-specific response identifier, when exposed upstream.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_id: Option<String>,
+    /// Provider response headers worth keeping: lowercased names from the
+    /// allowlist (`x-codex-*`, `openai-model`, `x-openai-model`). Absent when
+    /// the response exposed none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_headers: Option<std::collections::BTreeMap<String, String>>,
     /// Redacted provider/runtime diagnostics for failures and recoveries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<Vec<AssistantMessageDiagnostic>>,

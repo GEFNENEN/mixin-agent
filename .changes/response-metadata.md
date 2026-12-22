@@ -1,0 +1,1 @@
+- Assistant messages now carry the allowlisted provider response headers (`responseHeaders`: `x-codex-*`, `openai-model`, `x-openai-model`) and the served `responseModel` from OpenAI Responses / Codex events.

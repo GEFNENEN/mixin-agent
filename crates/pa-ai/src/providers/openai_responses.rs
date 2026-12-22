@@ -128,6 +128,7 @@ pub fn stream_openai_responses(
             provider: model.provider.clone(),
             model: model.id.clone(),
             response_model: None,
+            response_headers: None,
             response_id: None,
             diagnostics: None,
             usage: Usage::default(),
@@ -344,6 +345,13 @@ async fn run_stream(
             model,
         );
     }
+    // The routing metadata headers stay on the message (allowlisted, lowercased names).
+    output.response_headers = crate::providers::openai_responses_shared::kept_response_headers(
+        response
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+    );
     let request_id = response.headers.get("x-request-id").cloned();
 
     if response.status >= 400 {
@@ -451,6 +459,7 @@ pub fn stream_simple_openai_responses(
             provider: model.provider.clone(),
             model: model.id.clone(),
             response_model: None,
+            response_headers: None,
             response_id: None,
             diagnostics: None,
             usage: Usage::default(),

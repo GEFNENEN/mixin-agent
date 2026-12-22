@@ -606,6 +606,7 @@ mod tests {
                 provider: "test".to_string(),
                 model: "m".to_string(),
                 response_model: None,
+                response_headers: None,
                 response_id: None,
                 diagnostics: Some(vec![pa_types::ai::AssistantMessageDiagnostic {
                     type_: "provider_stream_failure".to_string(),
@@ -673,6 +674,7 @@ mod tests {
                 provider: "test".to_string(),
                 model: "m".to_string(),
                 response_model: None,
+                response_headers: None,
                 response_id: None,
                 diagnostics: None,
                 usage: pa_types::ai::Usage::default(),

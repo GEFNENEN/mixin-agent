@@ -448,6 +448,7 @@ pub(crate) fn write_session_file(
                     provider: provider.to_string(),
                     model: model.to_string(),
                     response_model: None,
+                    response_headers: None,
                     response_id: None,
                     diagnostics: None,
                     usage: usage(rng),

@@ -1845,6 +1845,7 @@ pub(super) mod exit_capture_tests {
             provider: "faux".to_string(),
             model: "faux-1".to_string(),
             response_model: None,
+            response_headers: None,
             response_id: None,
             diagnostics: None,
             usage: pa_types::ai::Usage::default(),

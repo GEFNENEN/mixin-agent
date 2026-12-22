@@ -133,6 +133,7 @@ fn assistant_message() -> AssistantMessage {
         provider: "openai".to_string(),
         model: "gpt-test".to_string(),
         response_model: None,
+        response_headers: None,
         response_id: None,
         diagnostics: None,
         usage: Usage {

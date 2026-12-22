@@ -534,6 +534,7 @@ impl AgentInner {
                 provider: model.provider.clone(),
                 model: model.id,
                 response_model: None,
+                response_headers: None,
                 response_id: None,
                 diagnostics: if aborted {
                     None
@@ -1568,6 +1569,7 @@ mod tests {
                         provider: requested.provider,
                         model: requested.id,
                         response_model: None,
+                        response_headers: None,
                         response_id: None,
                         diagnostics: None,
                         usage: Usage::zero(),
@@ -1829,6 +1831,7 @@ mod tests {
                                 provider: requested.provider,
                                 model: requested.id,
                                 response_model: None,
+                                response_headers: None,
                                 response_id: None,
                                 diagnostics: None,
                                 usage: Usage::zero(),

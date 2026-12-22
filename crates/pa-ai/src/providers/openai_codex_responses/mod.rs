@@ -2,6 +2,8 @@
 //! Codex endpoint over WebSocket (session-cached connections with connection-anchored continuation
 //! deltas, SSE fallback on transport failures) and plain SSE.
 
+use std::collections::BTreeMap;
+
 use serde_json::{json, Map, Value};
 
 use crate::env_api_keys::get_env_api_key;
@@ -27,9 +29,9 @@ use crate::providers::openai_codex_responses::websocket::{
     acquire_websocket, build_cached_websocket_request_body, release_connection, ContinuationState,
 };
 use crate::providers::openai_responses_shared::{
-    convert_responses_messages, convert_responses_tools, ConvertResponsesMessagesOptions,
-    ConvertResponsesToolsOptions, ReasoningSummary, ResponsesStreamHooks, ResponsesStreamProcessor,
-    OPENAI_TOOL_CALL_PROVIDERS,
+    convert_responses_messages, convert_responses_tools, kept_response_headers,
+    ConvertResponsesMessagesOptions, ConvertResponsesToolsOptions, ReasoningSummary,
+    ResponsesStreamHooks, ResponsesStreamProcessor, OPENAI_TOOL_CALL_PROVIDERS,
 };
 use crate::providers::simple_options::build_base_options;
 use crate::registry::Provider;
@@ -128,6 +130,7 @@ pub fn stream_openai_codex_responses(
             provider: model.provider.clone(),
             model: model.id.clone(),
             response_model: None,
+            response_headers: None,
             response_id: None,
             diagnostics: None,
             usage: Usage::default(),
@@ -280,8 +283,11 @@ async fn run_stream(
                     {
                         chain_reset_retried = true;
                         // A failed attempt may have supplied response metadata before rejecting the
-                        // continuation; do not retain that dead anchor (TS #2374).
+                        // continuation; do not retain that dead anchor (TS #2374) or its response
+                        // model / headers.
                         output.response_id = None;
+                        output.response_model = None;
+                        output.response_headers = None;
                         continue;
                     }
                     if aborted || error.is_non_transport_error() {
@@ -308,6 +314,11 @@ async fn run_stream(
                         return Err(error.into_provider_error());
                     }
                     record_websocket_sse_fallback(session_id.as_deref());
+                    // The SSE response is the one that produces the message: the failed
+                    // WebSocket attempt's metadata does not ride along.
+                    output.response_id = None;
+                    output.response_model = None;
+                    output.response_headers = None;
                     break;
                 }
             }
@@ -347,6 +358,15 @@ async fn run_stream(
             model,
         );
     }
+    // The Codex routing metadata (`x-codex-*`, `openai-model`) rides the response headers; keep
+    // the allowlisted names on the message, before the Start event clones it, so every partial
+    // and the final message carry them into the session log.
+    output.response_headers = kept_response_headers(
+        response
+            .headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str())),
+    );
 
     if response.status >= 400 {
         let api_error = parse_error_response(&mut response).await;
@@ -387,6 +407,24 @@ fn is_codex_visible_response_event(event: &Value) -> bool {
         || event_type.starts_with("response.content_")
         || event_type.starts_with("response.refusal.")
         || event_type.starts_with("response.function_")
+}
+
+/// The response headers a Codex metadata frame carries (`codex.response.metadata`
+/// and its `response.metadata` alias): the `headers` object's allowlisted
+/// entries, lowercased names. `None` for any other frame or no kept header.
+fn codex_metadata_response_headers(event: &Value) -> Option<BTreeMap<String, String>> {
+    if !matches!(
+        event.get("type").and_then(Value::as_str),
+        Some("codex.response.metadata" | "response.metadata")
+    ) {
+        return None;
+    }
+    let headers = event.get("headers")?.as_object()?;
+    kept_response_headers(
+        headers
+            .iter()
+            .filter_map(|(name, value)| value.as_str().map(|value| (name.as_str(), value))),
+    )
 }
 
 /// One WebSocket attempt.
@@ -446,7 +484,7 @@ async fn run_websocket_attempt(
         .await;
 
     let mut keep_connection = true;
-    let start_partial = output.clone();
+    let mut start_partial = output.clone();
     let process = async {
         // A failed send releases the connection through the error arm below, like a failed stream.
         let mut events = sent?;
@@ -465,6 +503,18 @@ async fn run_websocket_attempt(
             while let Some(event) = events.recv().await {
                 match event {
                     websocket::WorkerEvent::Event(event) => {
+                        // The Codex metadata frames carry the provider response headers
+                        // (`x-codex-*`, `openai-model`): fold the allowlisted ones into the
+                        // message before the Start partial is cloned.
+                        if let Some(headers) = codex_metadata_response_headers(&event) {
+                            if !start_emitted {
+                                start_partial
+                                    .response_headers
+                                    .get_or_insert_with(BTreeMap::new)
+                                    .extend(headers.clone());
+                            }
+                            processor.extend_response_headers(headers);
+                        }
                         // Codex can emit lifecycle, telemetry, or vendor metadata before rejecting
                         // a stale continuation; keep the attempt retryable until a visible event
                         // arrives.
@@ -863,6 +913,7 @@ pub fn stream_simple_openai_codex_responses(
             provider: model.provider.clone(),
             model: model.id.clone(),
             response_model: None,
+            response_headers: None,
             response_id: None,
             diagnostics: None,
             usage: Usage::default(),
@@ -1045,6 +1096,7 @@ mod tests {
             provider: "openai-codex".into(),
             model: model.id.clone(),
             response_model: None,
+            response_headers: None,
             response_id: None,
             diagnostics: None,
             usage: Usage::default(),
@@ -2070,6 +2122,7 @@ mod tests {
             provider: "openai-codex".into(),
             model: model.id.clone(),
             response_model: None,
+            response_headers: None,
             response_id: None,
             diagnostics: None,
             usage: Usage::default(),
@@ -2193,6 +2246,251 @@ mod tests {
                 },
             ),
             None
+        );
+    }
+
+    /// Serve one Codex HTTP SSE response on a loopback listener, returning the
+    /// bound port. Reads the whole request (head + content-length body) before
+    /// answering so the client's body write never races the close.
+    async fn spawn_codex_sse_server(response_headers: Vec<(&str, &str)>, body: String) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock bind");
+        let port = listener.local_addr().unwrap().port();
+        let mut header_lines = String::new();
+        for (name, value) in &response_headers {
+            let _ =
+                std::fmt::Write::write_fmt(&mut header_lines, format_args!("{name}: {value}\r\n"));
+        }
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("mock accept");
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).await.expect("mock read head");
+                head.push(byte[0]);
+            }
+            let head_text = String::from_utf8_lossy(&head).to_string();
+            let content_length = head_text
+                .lines()
+                .find_map(|line| {
+                    line.split_once(':').and_then(|(name, value)| {
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                })
+                .unwrap_or(0);
+            let mut request_body = vec![0u8; content_length];
+            if content_length > 0 {
+                socket
+                    .read_exact(&mut request_body)
+                    .await
+                    .expect("mock read body");
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{header_lines}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("mock write");
+        });
+        port
+    }
+
+    /// The SSE wire body for a list of Codex events.
+    fn codex_sse_body(events: &[Value]) -> String {
+        let mut body = String::new();
+        for event in events {
+            let _ = std::fmt::Write::write_fmt(&mut body, format_args!("data: {event}\n\n"));
+        }
+        body
+    }
+
+    /// The HTTP SSE path keeps the allowlisted response headers on the message
+    /// (`x-codex-*`, `openai-model`), drops cookies and request ids, and records
+    /// `response.model` when it differs from the requested model.
+    #[tokio::test]
+    async fn codex_sse_keeps_allowlisted_response_headers_and_response_model() {
+        let mut response_events = codex_response_events("resp_sse", "msg_sse", "Hello");
+        response_events[0]["response"]["model"] = json!("gpt-5.1-codex-served");
+        let port = spawn_codex_sse_server(
+            vec![
+                ("x-codex-primary-used-percent", "42"),
+                ("openai-model", "gpt-5.1-codex-mini"),
+                ("x-request-id", "req_1"),
+                ("set-cookie", "session=secret"),
+            ],
+            codex_sse_body(&response_events),
+        )
+        .await;
+        let model = codex_test_model(port);
+        let options = OpenAICodexResponsesOptions {
+            base: StreamOptions {
+                api_key: Some(mock_codex_token()),
+                transport: Some(Transport::Sse),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let events =
+            stream_openai_codex_responses(&model, &codex_test_context("Say hello"), Some(&options))
+                .collect()
+                .await;
+        let expected_headers = std::collections::BTreeMap::from([
+            ("openai-model".to_string(), "gpt-5.1-codex-mini".to_string()),
+            ("x-codex-primary-used-percent".to_string(), "42".to_string()),
+        ]);
+        let start = events
+            .iter()
+            .find_map(|event| match event {
+                AssistantMessageEvent::Start { partial } => Some(partial),
+                _ => None,
+            })
+            .expect("start event");
+        assert_eq!(
+            start.response_headers.as_ref(),
+            Some(&expected_headers),
+            "the Start partial carries the headers (captured before Start)"
+        );
+        let message = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                AssistantMessageEvent::Done { message, .. } => Some(message),
+                _ => None,
+            })
+            .expect("done event");
+        assert_eq!(message.response_headers.as_ref(), Some(&expected_headers));
+        assert_eq!(
+            message.response_model.as_deref(),
+            Some("gpt-5.1-codex-served")
+        );
+    }
+
+    /// The Codex WebSocket metadata frames (`codex.response.metadata` and the
+    /// `response.metadata` alias) carry the provider response headers in a
+    /// `headers` object: the allowlisted, lowercased names merge into the
+    /// surfaced message (a later frame wins), cookies and request ids stay out,
+    /// and `response.model` lands in `responseModel`.
+    #[tokio::test]
+    async fn codex_websocket_metadata_frames_merge_headers_and_response_model() {
+        let mut events = vec![
+            json!({
+                "type": "codex.response.metadata",
+                "headers": {
+                    "X-Codex-Primary-Used-Percent": "7",
+                    "x-request-id": "req_1",
+                    "set-cookie": "session=secret",
+                },
+            }),
+            json!({
+                "type": "response.metadata",
+                "headers": {
+                    "x-codex-primary-used-percent": "8",
+                    "X-OpenAI-Model": "gpt-5.1-codex-mini",
+                    "x-codex-secondary-used-percent": "9",
+                },
+            }),
+        ];
+        events.extend(codex_response_events("resp_meta", "msg_meta", "Hello"));
+        events[2]["response"]["model"] = json!("gpt-5.1-codex-served");
+        let server = spawn_scripted_codex_server(vec![vec![events]]).await;
+        let model = codex_test_model(server.port);
+        let session_id = format!("session-metadata-headers-{}", std::process::id());
+        let options = codex_test_options(&server, &session_id);
+        let message =
+            stream_openai_codex_responses(&model, &codex_test_context("Say hello"), Some(&options))
+                .result()
+                .await;
+        assert_eq!(message.stop_reason, StopReason::Stop);
+        assert_eq!(
+            message.response_headers,
+            Some(std::collections::BTreeMap::from([
+                ("x-codex-primary-used-percent".to_string(), "8".to_string(),),
+                (
+                    "x-codex-secondary-used-percent".to_string(),
+                    "9".to_string(),
+                ),
+                (
+                    "x-openai-model".to_string(),
+                    "gpt-5.1-codex-mini".to_string(),
+                ),
+            ]))
+        );
+        assert_eq!(
+            message.response_model.as_deref(),
+            Some("gpt-5.1-codex-served")
+        );
+    }
+
+    /// A failed stale-chain attempt that delivered metadata frames must not
+    /// leak its headers or response model into the surfaced retry message.
+    #[tokio::test]
+    async fn stale_chain_retry_drops_the_failed_attempts_metadata() {
+        let retry_events: Vec<Value> = vec![json!({
+            "type": "codex.response.metadata",
+            "headers": { "x-codex-primary-used-percent": "1" },
+        })]
+        .into_iter()
+        .chain(codex_response_events("resp_2", "msg_2", "Done"))
+        .collect();
+        let server = spawn_scripted_codex_server(vec![
+            vec![
+                codex_response_events("resp_1", "msg_1", "Hello"),
+                vec![
+                    json!({
+                        "type": "codex.response.metadata",
+                        "headers": {
+                            "x-codex-primary-used-percent": "99",
+                            "x-codex-secondary-used-percent": "98",
+                        },
+                    }),
+                    json!({
+                        "type": "response.created",
+                        "response": { "id": "resp_stale", "model": "gpt-5.1-codex-stale" },
+                    }),
+                    codex_error_events(
+                        "previous_response_not_found",
+                        "Previous response with id 'resp_1' not found.",
+                    )
+                    .remove(0),
+                ],
+            ],
+            vec![retry_events],
+        ])
+        .await;
+        let model = codex_test_model(server.port);
+        let session_id = format!("session-stale-metadata-{}", std::process::id());
+        let options = codex_test_options(&server, &session_id);
+        let first =
+            stream_openai_codex_responses(&model, &codex_test_context("Say hello"), Some(&options))
+                .result()
+                .await;
+        assert_eq!(first.response_id.as_deref(), Some("resp_1"));
+        let second = stream_openai_codex_responses(
+            &model,
+            &codex_followup_context(&first, "Now finish"),
+            Some(&options),
+        )
+        .result()
+        .await;
+        assert_eq!(second.stop_reason, StopReason::Stop);
+        assert_eq!(second.response_id.as_deref(), Some("resp_2"));
+        assert_eq!(
+            second.response_headers,
+            Some(std::collections::BTreeMap::from([(
+                "x-codex-primary-used-percent".to_string(),
+                "1".to_string(),
+            )])),
+            "only the retry attempt's metadata headers surface"
+        );
+        assert_eq!(
+            second.response_model, None,
+            "the failed attempt's response.model must not leak into the retry message"
         );
     }
 }

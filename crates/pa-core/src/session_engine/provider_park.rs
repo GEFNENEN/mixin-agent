@@ -319,6 +319,7 @@ mod tests {
             provider: "test".to_string(),
             model: "m".to_string(),
             response_model: None,
+            response_headers: None,
             response_id: None,
             diagnostics: Some(vec![AssistantMessageDiagnostic {
                 kind: "provider_stream_failure".to_string(),

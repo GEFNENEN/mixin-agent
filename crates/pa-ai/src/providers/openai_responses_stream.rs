@@ -4,7 +4,7 @@
 //! `handle_event` stays one large function: a 1:1 port of the TS event match, kept whole for
 //! traceability to the TS source.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{json, Map, Value};
 
@@ -64,6 +64,31 @@ impl<'a> ResponsesStreamProcessor<'a> {
         }
     }
 
+    /// Merge provider response headers into the message (the Codex metadata
+    /// frames): existing names are replaced, others kept.
+    pub fn extend_response_headers(&mut self, headers: BTreeMap<String, String>) {
+        self.output
+            .response_headers
+            .get_or_insert_with(BTreeMap::new)
+            .extend(headers);
+    }
+
+    /// Record `response.model` off a `response.created` / `response.completed`
+    /// payload when it names a different model than the requested one (the
+    /// same rule as openai-completions' `chunk.model`). The comparison is
+    /// exact; case and date-suffix normalization is the reader's business.
+    fn record_response_model(&mut self, response: &Value) {
+        let Some(response_model) = response.get("model").and_then(Value::as_str) else {
+            return;
+        };
+        if !response_model.is_empty()
+            && response_model != self.model.id
+            && self.output.response_model.is_none()
+        {
+            self.output.response_model = Some(response_model.to_string());
+        }
+    }
+
     fn block_kind(&self, content_index: usize) -> Option<&'static str> {
         match self.output.content.get(content_index)? {
             AssistantContent::Text(_) => Some("text"),
@@ -96,12 +121,11 @@ impl<'a> ResponsesStreamProcessor<'a> {
 
         match event_type {
             "response.created" => {
-                if let Some(id) = event
-                    .get("response")
-                    .and_then(|response| response.get("id"))
-                    .and_then(|value| value.as_str())
-                {
-                    self.output.response_id = Some(id.to_string());
+                if let Some(response) = event.get("response") {
+                    if let Some(id) = response.get("id").and_then(|value| value.as_str()) {
+                        self.output.response_id = Some(id.to_string());
+                    }
+                    self.record_response_model(response);
                 }
             }
             "response.output_item.added" => {
@@ -757,6 +781,7 @@ impl<'a> ResponsesStreamProcessor<'a> {
                 if let Some(id) = response.get("id").and_then(|value| value.as_str()) {
                     self.output.response_id = Some(id.to_string());
                 }
+                self.record_response_model(&response);
                 self.record_response_usage(&response);
                 let status = response.get("status").and_then(|value| value.as_str());
                 self.output.stop_reason = map_responses_stop_reason(status);
@@ -1701,5 +1726,71 @@ mod tests {
             );
             assert_eq!(output.usage, Usage::default(), "no usage must be invented");
         }
+    }
+
+    /// `response.model` off `response.created` / `response.completed` lands in
+    /// `responseModel` only when it differs from the requested model; the first
+    /// recorded difference wins (the openai-completions `chunk.model` rule).
+    #[test]
+    fn response_model_records_the_served_model_when_it_differs() {
+        let model: Model = serde_json::from_value(json!({
+            "id": "gpt-5", "name": "GPT-5", "provider": "openai", "api": "openai-responses",
+            "baseUrl": "https://unused.invalid", "reasoning": true, "input": ["text"],
+            "contextWindow": 10000, "maxTokens": 100,
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}
+        }))
+        .unwrap();
+
+        // The created event names the requested model: nothing recorded; the
+        // completed event's model differs and is kept.
+        let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+        let (writer, _stream) = create_assistant_message_event_stream();
+        {
+            let mut processor = ResponsesStreamProcessor::new(
+                &model,
+                &mut output,
+                &writer,
+                ResponsesStreamHooks::default(),
+            );
+            processor
+                .handle_event(&json!({
+                    "type": "response.created",
+                    "response": { "id": "resp_1", "model": "gpt-5" }
+                }))
+                .unwrap();
+            processor
+                .handle_event(&json!({
+                    "type": "response.completed",
+                    "response": { "id": "resp_1", "status": "completed", "model": "gpt-5-served" }
+                }))
+                .unwrap();
+        }
+        assert_eq!(output.response_model.as_deref(), Some("gpt-5-served"));
+
+        // A differing created model is recorded there; a later completed model
+        // does not overwrite it.
+        let mut output = initial_assistant_message(&model.api, &model.provider, &model.id);
+        let (writer, _stream) = create_assistant_message_event_stream();
+        {
+            let mut processor = ResponsesStreamProcessor::new(
+                &model,
+                &mut output,
+                &writer,
+                ResponsesStreamHooks::default(),
+            );
+            processor
+                .handle_event(&json!({
+                    "type": "response.created",
+                    "response": { "id": "resp_2", "model": "gpt-5-first" }
+                }))
+                .unwrap();
+            processor
+                .handle_event(&json!({
+                    "type": "response.completed",
+                    "response": { "id": "resp_2", "status": "completed", "model": "gpt-5-second" }
+                }))
+                .unwrap();
+        }
+        assert_eq!(output.response_model.as_deref(), Some("gpt-5-first"));
     }
 }
