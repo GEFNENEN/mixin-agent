@@ -35,7 +35,11 @@ REPO = SCRIPTS_DIR.parent.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import bundle_catalog  # noqa: E402  (same release-scripts directory)
-from assemble_artifacts import TARGET_ALIASES  # noqa: E402  (same directory)
+from assemble_artifacts import (  # noqa: E402  (same directory)
+    TARGET_ALIASES,
+    deny_allowed_licenses,
+    write_third_party_notices,
+)
 
 BUNDLER = SCRIPTS_DIR / "bundle_catalog.py"
 ASSEMBLER = SCRIPTS_DIR / "assemble_artifacts.py"
@@ -852,6 +856,30 @@ class PackerGates(unittest.TestCase):
         verify = run_cli(VERIFIER, ["--dist-dir", str(out), "--version", "9.9.9",
                                    "--target", HOST_TARGET])
         self.assertEqual(verify.returncode, 0, verify.stderr)
+
+
+
+class ThirdPartyNoticesTests(unittest.TestCase):
+    """The licence-notices render is part of the assemble release path."""
+
+    def test_accepted_licenses_are_deny_toml_allow_list(self):
+        import tomllib  # the release build hosts lack it (Python 3.9/3.10); CI runs 3.12
+
+        deny = REPO / "deny.toml"
+        self.assertEqual(deny_allowed_licenses(deny),
+                         tomllib.loads(deny.read_text())["licenses"]["allow"])
+
+    def test_notices_drop_terminal_control_characters(self):
+        def cargo_about(command, **_):
+            output = Path(command[command.index("--output-file") + 1])
+            output.write_bytes("a\x1b[31mb\x07\tc\x9b\r\nd\x7f\n".encode())
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "notices.txt"
+            with mock.patch("assemble_artifacts.subprocess.run", side_effect=cargo_about):
+                write_third_party_notices(REPO, "x86_64-unknown-linux-gnu", out)
+            self.assertEqual(out.read_bytes(), b"a[31mb\tc\nd\n")
 
 
 if __name__ == "__main__":
