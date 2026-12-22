@@ -206,7 +206,7 @@ jobs:
       - run: cargo fmt --all --check
 
   migration-packaging:
-    name: npm bridge packaging
+    name: release packaging
     needs: trust
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -218,6 +218,9 @@ jobs:
       - name: Verify npm bridge packaging
         run: |
           python3 scripts/release/test_npm_bridge.py
+      - name: Verify release packaging tests
+        run: |
+          python3 scripts/release/test_catalog_assets.py
 
   clippy-test:
     name: check + clippy (workspace)
