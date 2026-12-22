@@ -12,7 +12,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from test_legacy_upgrade import archive_identity, digest, execute, isolated_environment, publish_archive, release_server
+from channel_fixtures import archive_identity, digest, execute, isolated_environment, publish_archive, release_server
 
 
 def main() -> int:
@@ -25,7 +25,7 @@ def main() -> int:
     report = {"version": version, "platform": platform, "archive_sha256": digest(args.archive),
               "installer_sha256": digest(args.installer), "steps": []}
     try:
-        with tempfile.TemporaryDirectory(prefix="prime-channel-install-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="mixin-channel-install-") as temporary:
             root = Path(temporary)
             feed = root / "feed"
             publish_archive(feed, args.archive)
