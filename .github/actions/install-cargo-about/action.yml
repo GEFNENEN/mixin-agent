@@ -35,7 +35,7 @@ runs:
             # cargo-about 0.9.3 publishes no x86_64-apple-darwin prebuilt:
             # build the same pinned version from the crates.io source.
             if [ "${CACHE_HIT}" != "true" ] || [ ! -x "${install_dir}/bin/${bin_name}" ]; then
-              cargo install cargo-about --version "${version}" --locked --root "${install_dir}"
+              cargo install cargo-about --version "${version}" --locked --features cli --root "${install_dir}"
             fi
             "${install_dir}/bin/${bin_name}" --version
             echo "${install_dir}/bin" >> "${GITHUB_PATH}"
