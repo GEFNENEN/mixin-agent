@@ -251,6 +251,9 @@ jobs:
     env:
       PRIME_BUILD_VERSION: ${{ needs.verify.outputs.version }}
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+      # No split-debug decoder in the fork pipeline: the shipped Linux ELF
+      # carries no DWARF at all (assemble_artifacts fails on debug sections).
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
