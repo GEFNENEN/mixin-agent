@@ -102,31 +102,36 @@ fn attributes_provider_failures_to_the_worker_owning_the_pid_at_that_time() {
 }
 
 #[test]
-fn classifies_worker_events_for_windows_named_pipe_sockets() {
-    let socket_path = r"\\.\pipe\prime-agent-worker-98ed5cb228d2-5b1d3aeb91ee";
-    let entries = vec![
-        worker_start_line("2026-09-10T20:00:00.000Z", socket_path, 53615),
-        // The worker's own crash line: the daemon component with the named-pipe path.
-        log_line(&[
-            ("ts", serde_json::json!("2026-09-10T20:23:24.945Z")),
-            ("component", serde_json::json!("coding-agent.daemon")),
-            ("socketPath", serde_json::json!(socket_path)),
-            ("pid", serde_json::json!(53615)),
-            (
-                "msg",
-                serde_json::json!("uncaught exception: Error: write EPIPE"),
-            ),
-        ]),
-    ];
-    let events = collect_incident_events(&entries, &collect_worker_pid_map(&entries));
-    let classes: Vec<&str> = events
-        .iter()
-        .map(|event| event.event_class.as_str())
-        .collect();
-    assert_eq!(classes, vec!["worker-start", "worker-crash"]);
-    assert!(events
-        .iter()
-        .all(|event| event.subject == "worker 5b1d3aeb91ee"));
+fn classifies_worker_events_for_named_pipe_sockets() {
+    for prefix in ["prime-agent", "mixin-agent"] {
+        let socket_path = format!(r"\\.\pipe\{prefix}-worker-98ed5cb228d2-5b1d3aeb91ee");
+        let entries = vec![
+            worker_start_line("2026-09-10T20:00:00.000Z", &socket_path, 53615),
+            // The worker's own crash line: the daemon component with the named-pipe path.
+            log_line(&[
+                ("ts", serde_json::json!("2026-09-10T20:23:24.945Z")),
+                ("component", serde_json::json!("coding-agent.daemon")),
+                ("socketPath", serde_json::json!(socket_path)),
+                ("pid", serde_json::json!(53615)),
+                (
+                    "msg",
+                    serde_json::json!("uncaught exception: Error: write EPIPE"),
+                ),
+            ]),
+        ];
+        let events = collect_incident_events(&entries, &collect_worker_pid_map(&entries));
+        let classes: Vec<&str> = events
+            .iter()
+            .map(|event| event.event_class.as_str())
+            .collect();
+        assert_eq!(classes, vec!["worker-start", "worker-crash"], "{prefix}");
+        assert!(
+            events
+                .iter()
+                .all(|event| event.subject == "worker 5b1d3aeb91ee"),
+            "{prefix}"
+        );
+    }
 }
 
 #[test]

@@ -41,7 +41,7 @@ impl Drop for Daemon {
 
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_prime-agent"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mixin-agent"));
     command
         .args(["--mode", "daemon", "--daemon-socket"])
         .arg(socket)
@@ -70,7 +70,7 @@ fn spawn_daemon(socket: &Path, agent_dir: &Path) -> Daemon {
         pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
         "15000",
     );
-    let child = command.spawn().expect("spawn prime-agent --mode daemon");
+    let child = command.spawn().expect("spawn mixin-agent --mode daemon");
     daemon_socket::wait_until_listening(socket, Duration::from_secs(15));
     Daemon {
         child,
@@ -131,7 +131,7 @@ fn make_session_active(socket: &Path, session_path: &Path, cwd: &Path) -> String
 }
 
 fn run_print(args: &[&str], env: &[(String, String)]) -> (String, String, i32) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_prime-agent"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mixin-agent"));
     command.args(args);
     for (key, value) in env {
         command.env(key, value);
@@ -237,7 +237,7 @@ fn print_continue_refuses_an_active_daemon_session() {
     );
     assert!(
         stderr.contains(&format!(
-            "Attach to it instead: prime-agent --resume '{active_session_id}'\n"
+            "Attach to it instead: mixin-agent --resume '{active_session_id}'\n"
         )),
         "the refusal suggests attaching to the live session (the holder id rides shell-quoted): {stderr}"
     );
@@ -318,12 +318,12 @@ fn print_resume_refuses_a_foreign_lease_holder() {
         .unwrap_or_default();
     let expected = format!(
         concat!(
-            "Error: This session is currently open in another Rust build of Prime Agent ",
+            "Error: This session is currently open in another Rust build of Mixin Agent ",
             "(active in foreign01ab3c) — another daemon or window of this product holds the file's ",
             "runtime lease.\n",
             "\n",
             "• Continue where you left off:\n",
-            "  prime-agent --daemon-socket <socket> --resume 'foreign01ab3c'\n",
+            "  mixin-agent --daemon-socket <socket> --resume 'foreign01ab3c'\n",
             "  (<socket> is that instance's daemon socket, from the shell where you started ",
             "it — that daemon owns this session)\n",
             "\n",

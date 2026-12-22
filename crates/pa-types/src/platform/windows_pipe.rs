@@ -697,10 +697,8 @@ mod tests {
     /// Unique pipe name per test process (parallel binaries must not
     /// collide in the global `\.\pipe\` namespace).
     fn test_pipe(tag: &str) -> PathBuf {
-        PathBuf::from(format!(
-            r"\\.\pipe\prime-agent-pa-types-test-{}-{tag}",
-            std::process::id()
-        ))
+        let pid = std::process::id();
+        PathBuf::from(format!(r"\\.\pipe\mixin-agent-pa-types-test-{pid}-{tag}"))
     }
 
     fn pipe_name(tag: &str) -> String {
@@ -793,29 +791,29 @@ mod tests {
         let error = ensure_owned_by(
             "S-1-5-21-1004336348-1177238915-682003330-1002",
             user,
-            r"\\.\pipe\prime-agent-daemon",
+            r"\\.\pipe\mixin-agent-daemon",
         )
         .expect_err("another user's pipe");
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-        let error = ensure_owned_by("S-1-5-32-544", user, r"\\.\pipe\prime-agent-daemon")
+        let error = ensure_owned_by("S-1-5-32-544", user, r"\\.\pipe\mixin-agent-daemon")
             .expect_err("an Administrators-owned pipe");
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
-        ensure_owned_by(user, user, r"\\.\pipe\prime-agent-daemon").expect("own pipe");
+        ensure_owned_by(user, user, r"\\.\pipe\mixin-agent-daemon").expect("own pipe");
     }
 
     #[test]
     fn non_local_pipe_names_are_refused_before_dialing() {
         for name in [
-            r"\\other-host\pipe\prime-agent-daemon",
-            r"\\.\UNC\other-host\pipe\prime-agent-daemon",
-            r"\\.\pipe\..\UNC\other-host\pipe\prime-agent-daemon",
+            r"\\other-host\pipe\mixin-agent-daemon",
+            r"\\.\UNC\other-host\pipe\mixin-agent-daemon",
+            r"\\.\pipe\..\UNC\other-host\pipe\mixin-agent-daemon",
             r"\\.\pipe\",
         ] {
             let error = BlockingPipeClient::connect(name).expect_err(name);
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{name}");
         }
         let error = connect_blocking(std::path::Path::new(
-            r"\\other-host\pipe\prime-agent-daemon",
+            r"\\other-host\pipe\mixin-agent-daemon",
         ))
         .expect_err("remote pipe");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);

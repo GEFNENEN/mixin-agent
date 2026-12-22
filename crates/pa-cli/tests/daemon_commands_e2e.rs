@@ -10,32 +10,32 @@
 )]
 
 //! End-to-end daemon-command tests: spawn the real `pa-daemon` supervisor on a
-//! temp socket, drive `prime-agent` list/stop/rename against it, and diff the
+//! temp socket, drive `mixin-agent` list/stop/rename against it, and diff the
 //! output against goldens captured from the installed TS `prime-agent` binary.
 //!
 //! Goldens (captured from the live TS binary, protocol 7):
 //!
 //! ```text
-//! $ prime-agent list            # one live session named "research"
+//! $ mixin-agent list            # one live session named "research"
 //! name      id            status  age  model                         messages  clients
 //! research  b72ad7009b11  idle    3s   prime-inference/z-ai/glm-5.3  0         0
 //!
-//! $ prime-agent list           # no live sessions
+//! $ mixin-agent list           # no live sessions
 //! No active agents.
 //!
-//! $ prime-agent list --all     # no saved sessions
+//! $ mixin-agent list --all     # no saved sessions
 //! No agents.
 //!
-//! $ prime-agent stop <id>
+//! $ mixin-agent stop <id>
 //! ok
 //!
-//! $ prime-agent rename <id> gamma
+//! $ mixin-agent rename <id> gamma
 //! Renamed 0f04b31cb2b6 to gamma
 //!
-//! $ prime-agent schedule add gamma "every 5 minutes" -- "do the thing"
+//! $ mixin-agent schedule add gamma "every 5 minutes" -- "do the thing"
 //! Scheduled 0451e5a9-951c-457b-ae76-ea3142ea5d25 next=2026-09-16T18:36:59.287Z
 //!
-//! $ prime-agent schedule list
+//! $ mixin-agent schedule list
 //! 0451e5a9-951c-457b-ae76-ea3142ea5d25 active next=9/16/2026, 6:36:59 PM last=- runs=0 schedule="every 5 minutes" prompt="do the thing"
 //! ```
 #![cfg(unix)]
@@ -66,12 +66,12 @@ const SCRUB_ENV: [&str; 10] = [
     "PI_PACKAGE_DIR",
 ];
 
-/// Locate the built `pa-daemon` binary next to this crate's `prime-agent`
+/// Locate the built `pa-daemon` binary next to this crate's `mixin-agent`
 /// binary (cargo builds the tested crate's bins only).
 fn daemon_binary() -> PathBuf {
-    let profile_dir = Path::new(env!("CARGO_BIN_EXE_prime-agent"))
+    let profile_dir = Path::new(env!("CARGO_BIN_EXE_mixin-agent"))
         .parent()
-        .expect("profile directory of the prime-agent binary")
+        .expect("profile directory of the mixin-agent binary")
         .to_path_buf();
     let daemon = profile_dir.join("pa-daemon");
     assert!(
@@ -85,7 +85,7 @@ fn daemon_binary() -> PathBuf {
 
 /// A canonical fixture root short enough for every socket the product makes
 /// under it. macOS's `$TMPDIR` is too long: the product socket dir then falls
-/// back to the shared `/tmp/prime-agent-<uid>`, where the user's real daemon
+/// back to the shared `/tmp/mixin-agent-<uid>`, where the user's real daemon
 /// listens. Canonical so the paths the product reports compare equal.
 fn fixture_dir() -> tempfile::TempDir {
     tempfile::tempdir_in(Path::new("/tmp").canonicalize().expect("canonical /tmp"))
@@ -343,7 +343,7 @@ fn list_args<'a>(socket: &'a str, rest: &[&'a str]) -> Vec<&'a str> {
     args
 }
 
-// Rust end-to-end: pa-daemon + prime-agent
+// Rust end-to-end: pa-daemon + mixin-agent
 
 #[test]
 fn rust_daemon_cli_commands_end_to_end() {
@@ -352,7 +352,7 @@ fn rust_daemon_cli_commands_end_to_end() {
     let sessions = agent_dir.join("sessions");
     std::fs::create_dir_all(&sessions).expect("sessions dir");
     let socket = dir.path().join("daemon.sock");
-    let cli = PathBuf::from(env!("CARGO_BIN_EXE_prime-agent"));
+    let cli = PathBuf::from(env!("CARGO_BIN_EXE_mixin-agent"));
     let daemon = spawn_daemon(&daemon_binary(), &socket, &agent_dir);
     let socket_str = socket.to_string_lossy().to_string();
 
@@ -572,7 +572,7 @@ fn cli_connect_error_matches_ts_golden() {
     let dir = fixture_dir();
     let agent_dir = dir.path().join("agent");
     let missing = dir.path().join("missing.sock");
-    let cli = PathBuf::from(env!("CARGO_BIN_EXE_prime-agent"));
+    let cli = PathBuf::from(env!("CARGO_BIN_EXE_mixin-agent"));
     let output = run_cli(
         &cli,
         dir.path(),
@@ -587,7 +587,7 @@ fn cli_connect_error_matches_ts_golden() {
 
     let text = stderr(&output).trim_end().to_string();
     let expected_prefix = format!(
-        "Error: Failed to connect to the Prime Agent daemon: connect ENOENT {missing}. Socket: {missing}. Daemon log: ",
+        "Error: Failed to connect to the Mixin Agent daemon: connect ENOENT {missing}. Socket: {missing}. Daemon log: ",
         missing = missing.display()
     );
     assert!(
@@ -627,26 +627,26 @@ fn schedule_usage_errors_and_valid_invocations() {
     let dir = fixture_dir();
     let agent_dir = dir.path().join("agent");
     std::fs::create_dir_all(agent_dir.join("sessions")).expect("sessions dir");
-    let cli = PathBuf::from(env!("CARGO_BIN_EXE_prime-agent"));
+    let cli = PathBuf::from(env!("CARGO_BIN_EXE_mixin-agent"));
     let rotated_socket = dir.path().join("bogus.sock");
     let rotated_socket = rotated_socket.to_str().expect("socket path");
 
     let usage_shapes = [
         (
             vec!["schedule", "cancel"],
-            "Error: Usage: prime-agent schedule cancel <job-id>\n",
+            "Error: Usage: mixin-agent schedule cancel <job-id>\n",
         ),
         (
             vec!["schedule", "cancel", "a", "b"],
-            "Error: Usage: prime-agent schedule cancel <job-id>\n",
+            "Error: Usage: mixin-agent schedule cancel <job-id>\n",
         ),
         (
             vec!["schedule", "list", "--bogus-flag"],
-            "Error: Usage: prime-agent schedule list [--all] [agent] [--json]\n",
+            "Error: Usage: mixin-agent schedule list [--all] [agent] [--json]\n",
         ),
         (
             vec!["--daemon-socket", rotated_socket, "schedule", "list"],
-            "Error: Usage: prime-agent schedule list [--all] [agent] [--json]\n",
+            "Error: Usage: mixin-agent schedule list [--all] [agent] [--json]\n",
         ),
         (
             vec![
@@ -656,7 +656,7 @@ fn schedule_usage_errors_and_valid_invocations() {
                 "cancel",
                 "id",
             ],
-            "Error: Usage: prime-agent schedule cancel <job-id>\n",
+            "Error: Usage: mixin-agent schedule cancel <job-id>\n",
         ),
     ];
     for (args, golden) in usage_shapes {
@@ -681,7 +681,7 @@ fn schedule_usage_errors_and_valid_invocations() {
         assert_eq!(out.status.code(), Some(1), "{args:?}");
         let err = stderr(&out);
         assert!(
-            err.starts_with("Error: Failed to connect to the Prime Agent daemon:"),
+            err.starts_with("Error: Failed to connect to the Mixin Agent daemon:"),
             "{args:?}: {err}"
         );
     }

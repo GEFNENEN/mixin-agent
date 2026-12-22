@@ -47,9 +47,9 @@ def launch_daemon(command, expected, root, env):
 
 def install_launcher(binary, root, env):
     prefix = root / 'prefix'
-    payload = prefix / 'share/prime-agent'
+    payload = prefix / 'share/mixin-agent'
     payload.mkdir(parents=True)
-    (payload / 'prime-agent').symlink_to(binary)
+    (payload / 'mixin-agent').symlink_to(binary)
     installer = Path(__file__).resolve().parents[1].joinpath('install-rust.sh').read_text()
     marker = '# --- the launcher (the takeover lives here)'
     section = marker + installer.split(marker, 1)[1]
@@ -57,7 +57,7 @@ def install_launcher(binary, root, env):
     script = '''PREFIX="$PRIME_AGENT_RUST_PREFIX"
 bin_dir="$PREFIX/bin"
 mkdir -p "$bin_dir"
-launcher="$bin_dir/prime-agent"
+launcher="$bin_dir/mixin-agent"
 WINDOWS=no
 say() { :; }; note() { :; }; die() { echo "$*" >&2; exit 1; }
 trap '[ -z "${launcher_tmp:-}" ] || rm -f "$launcher_tmp"' EXIT
@@ -67,7 +67,7 @@ trap '[ -z "${launcher_tmp:-}" ] || rm -f "$launcher_tmp"' EXIT
                                cwd=root, text=True, capture_output=True, timeout=15)
     if installed.returncode:
         raise RuntimeError('launcher extraction failed: ' + installed.stderr)
-    return prefix / 'bin/prime-agent'
+    return prefix / 'bin/mixin-agent'
 
 
 def main():
@@ -103,9 +103,9 @@ def main():
                 path.write_text(f'#!/bin/sh\nprintf "%s\\n" "{text}"\n')
                 path.chmod(0o755)
             long_tmp = str(owned / ('é' * 25))
-            long_pin = f'{long_tmp}/prime-agent-rust-{fixture_uid}/daemon.sock'
+            long_pin = f'{long_tmp}/mixin-agent-{fixture_uid}/daemon.sock'
             assert len(long_pin) <= 103 and len(long_pin.encode()) > 103, long_pin
-            candidate = Path(f'/tmp/prime-agent-rust-{fixture_uid}')
+            candidate = Path(f'/tmp/mixin-agent-{fixture_uid}')
             # Atomic reservation: a collision never authorizes cleanup.
             candidate.mkdir(mode=0o700, exist_ok=False)
             fallback_dir = candidate
@@ -115,7 +115,8 @@ def main():
                         'LC_ALL': 'C.UTF-8'}
             receipt['runs']['utf8_fallback'] = launch_daemon([str(command)], fallback, owned, long_env)
             source = Path(__file__).resolve().parents[1].joinpath('install-rust.sh').read_text()
-            probe = 'rust_socket="${TMPDIR:-/tmp}' + source.split('rust_socket="${TMPDIR:-/tmp}', 1)[1].split('env_socket=', 1)[0]
+            probe = ('pinned_daemon_socket() {'
+                     + source.split('pinned_daemon_socket() {', 1)[1].split('env_socket=', 1)[0])
             observed = subprocess.run(['sh', '-eu'], input=probe + '\nprintf "%s" "$rust_socket"',
                 env=long_env, text=True, capture_output=True, timeout=10, check=True).stdout
             assert observed == str(fallback), (observed, fallback)

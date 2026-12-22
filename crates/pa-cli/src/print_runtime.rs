@@ -105,7 +105,7 @@ async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {
     // to the client; the Rust stderr surface prints it here).
     crate::telemetry_notice::print_if_due(&options.config);
     // Flag > env > default: the same `PRIME_AGENT_DAEMON_SOCKET` contract
-    // as every other mode (the `prime-agent` launcher written by
+    // as every other mode (the `mixin-agent` launcher written by
     // install-rust.sh pins that env, so the ACP path must honor it or it
     // would target the TypeScript default socket and treat the schema
     // mismatch as a stale daemon).
@@ -1650,7 +1650,8 @@ fn lease_fresh_manager(
             ) {
                 Ok(lease) => Some(lease),
                 Err(error) => {
-                    eprintln!("prime-agent: could not lease the fresh session file: {error:#}");
+                    let app = crate::config::APP_NAME;
+                    eprintln!("{app}: could not lease the fresh session file: {error:#}");
                     None
                 }
             }
@@ -1773,11 +1774,10 @@ fn stored_session_cwd(
 }
 
 pub(crate) fn render_selector_error(error: &SessionSelectorError) -> String {
-    format!(
-        "{}.{}\nOpen prime-agent and press left-arrow to browse sessions.",
-        error.message(),
-        error.suggestion().unwrap_or_default()
-    )
+    let message = error.message();
+    let suggestion = error.suggestion().unwrap_or_default();
+    let app = crate::config::APP_NAME;
+    format!("{message}.{suggestion}\nOpen {app} and press left-arrow to browse sessions.")
 }
 
 /// Model tools for the print runtime: `python_repl` only — the engine adds the kernel-backed tool

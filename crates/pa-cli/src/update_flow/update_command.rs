@@ -1,4 +1,4 @@
-//! The `prime-agent update` driver: the invoking CLI's phases (spec §4
+//! The `mixin-agent update` driver: the invoking CLI's phases (spec §4
 //! `Acquire`..`Staged`) plus the spawn of the detached coordinator and the
 //! status tail. The terminal status drives the printed report and the exit
 //! code.
@@ -34,7 +34,7 @@ pub struct UpdateCommandOptions {
     pub source: Option<String>,
 }
 
-/// `prime-agent update`: plan, stage, spawn the coordinator, and relay its
+/// `mixin-agent update`: plan, stage, spawn the coordinator, and relay its
 /// terminal status. Returns the process exit code.
 ///
 /// # Errors
@@ -45,7 +45,7 @@ pub async fn run_update_command(options: &UpdateCommandOptions) -> Result<i32> {
     let socket_path = pa_daemon::socket::default_daemon_socket_path();
     let install_root = super::activation_root().map_err(|_| {
         anyhow::anyhow!(
-            "This compiled application is not owned by the Prime Agent installer. Update it using its original installer."
+            "This compiled application is not owned by the Mixin Agent installer. Update it using its original installer."
         )
     })?;
     let update_id = pa_types::daemon::update_flow::UpdateId::from(uuid::Uuid::now_v7().to_string());
@@ -121,8 +121,7 @@ pub async fn run_update_command(options: &UpdateCommandOptions) -> Result<i32> {
                 base_url.as_str(),
             )?;
             let _ = std::fs::remove_file(&archive);
-            super::swap::validate_candidate(&release_dir.join("prime-agent"), &version).await?;
-            (release_dir.join("prime-agent"), release_dir)
+            validate_staged_candidate(&release_dir, &version).await?
         }
         Ok(UpdatePlan::Direct {
             version,
@@ -132,8 +131,7 @@ pub async fn run_update_command(options: &UpdateCommandOptions) -> Result<i32> {
             // the probe below re-checks the binary's `--version`.
             writer.set_state(UpdateState::Staged)?;
             phases.phase(writer.current());
-            super::swap::validate_candidate(&candidate_dir.join("prime-agent"), &version).await?;
-            (candidate_dir.join("prime-agent"), candidate_dir)
+            validate_staged_candidate(&candidate_dir, &version).await?
         }
         Ok(UpdatePlan::Rollback {
             coordinator_exe,
@@ -221,6 +219,17 @@ pub async fn run_update_command(options: &UpdateCommandOptions) -> Result<i32> {
     track_update_completed(&status).await;
     print_terminal(&status);
     Ok(i32::from(status.state != UpdateState::Complete))
+}
+
+/// Join a staged candidate's launcher path and probe its `--version`: the
+/// payload's own binary must answer the plan's version before the switch.
+async fn validate_staged_candidate(
+    directory: &std::path::Path,
+    version: &str,
+) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    let executable = directory.join(pa_core::update::install::CURRENT_LAUNCHER);
+    super::swap::validate_candidate(&executable, version).await?;
+    Ok((executable, directory.to_path_buf()))
 }
 
 /// The manual/direct install (`--archive <payload>`): the version comes from the

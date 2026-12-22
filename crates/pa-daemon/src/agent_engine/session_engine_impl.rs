@@ -2112,7 +2112,7 @@ mod semantic_edges_export_tests {
         let artifacts_root = tmp.path().join("session-artifacts");
         // In `--no-session` mode, a direct child lives outside `session-artifacts/<root>`
         // (e.g. a temp dir) and is only reachable via `child_roots` (live + deleted).
-        let deleted_temp_child_dir = tmp.path().join("prime-agent-rlm-sub-temp");
+        let deleted_temp_child_dir = tmp.path().join("mixin-agent-rlm-sub-temp");
         let grandchild_dir = artifacts_root.join("temp-child-sess").join("sub-gc");
 
         let root_events = vec![

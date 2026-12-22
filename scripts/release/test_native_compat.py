@@ -61,7 +61,7 @@ class NativeCompatibilityTests(unittest.TestCase):
         staging, archive, _ = self.assemble()
         validate_compatibility_archive(archive)
         self.assertEqual(json.loads((staging / "package.json").read_text())["version"], "1.0.0")
-        self.assertEqual((staging / "prime-agent").read_bytes(), self.binary.read_bytes())
+        self.assertEqual((staging / "mixin-agent").read_bytes(), self.binary.read_bytes())
         repo = Path(__file__).resolve().parents[2]
         self.assertEqual((staging / "install.sh").read_bytes(), (repo / "install-rust.sh").read_bytes())
 
@@ -88,7 +88,7 @@ class NativeCompatibilityTests(unittest.TestCase):
     def test_windows_retains_common_metadata_without_posix_legacy_assets(self):
         staging, archive, _ = self.assemble(target="x86_64-pc-windows-msvc")
         validate_compatibility_archive(archive)
-        self.assertTrue((staging / "prime-agent.exe").is_file())
+        self.assertTrue((staging / "mixin-agent.exe").is_file())
         self.assertFalse((staging / "photon_rs_bg.wasm").exists())
 
 

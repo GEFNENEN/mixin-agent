@@ -2,18 +2,17 @@
 
 use std::path::PathBuf;
 
-pub const APP_NAME: &str = "prime-agent";
+use pa_types::platform::dirs::CONFIG_DIR_NAME;
 
-pub const CONFIG_DIR_NAME: &str = ".prime/agent";
+pub const APP_NAME: &str = "mixin-agent";
 
 pub const ENV_AGENT_DIR: &str = "PRIME_AGENT_CODING_AGENT_DIR";
 
 pub const ENV_SESSION_DIR: &str = "PRIME_AGENT_SESSION_DIR";
 
 /// `PRIME_AGENT_DAEMON_SOCKET`: overrides the daemon socket path when no explicit
-/// `--daemon-socket` flag is given. The launcher pins it so the Rust daemon runs
-/// beside — never replacing — the TS daemon (a Rust CLI that found the TS daemon
-/// on the default socket would treat the schema-id mismatch as staleness).
+/// `--daemon-socket` flag is given. The launcher pins this product's own socket
+/// so the daemon runs beside — never replacing — another product's daemon.
 pub const ENV_DAEMON_SOCKET: &str = "PRIME_AGENT_DAEMON_SOCKET";
 
 /// `PRIME_AGENT_A2A_TOKEN`: the `--mode a2a` bearer token (minted per run

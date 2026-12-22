@@ -231,7 +231,7 @@ fn parse_machine(source: FileSource<'_>, text: &str) -> Result<Machine, Vec<Diag
                 MACHINE_FILE,
                 "format",
                 format!(
-                    "format {newer} is newer than this Prime Agent reads (format {FORMAT_VERSION}); update Prime Agent"
+                    "format {newer} is newer than this Mixin Agent reads (format {FORMAT_VERSION}); update Mixin Agent"
                 ),
             )]);
         }

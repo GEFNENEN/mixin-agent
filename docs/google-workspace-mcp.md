@@ -5,7 +5,7 @@ Google hosts official remote MCP servers for Drive and Sheets:
 - Drive: `https://drivemcp.googleapis.com/mcp/v1`
 - Sheets: `https://sheetsmcp.googleapis.com/mcp/v1`
 
-They are in the [Google Workspace Developer Preview Program](https://developers.google.com/workspace/preview). Google offers no dynamic client registration and requires a client secret, so there is no one-click login. You create your own OAuth client in Google Cloud and add it to Prime Agent's `mcpServers` setting. Google's own setup guide is [Configure the Google Workspace MCP servers](https://developers.google.com/workspace/guides/configure-mcp-servers).
+They are in the [Google Workspace Developer Preview Program](https://developers.google.com/workspace/preview). Google offers no dynamic client registration and requires a client secret, so there is no one-click login. You create your own OAuth client in Google Cloud and add it to Mixin Agent's `mcpServers` setting. Google's own setup guide is [Configure the Google Workspace MCP servers](https://developers.google.com/workspace/guides/configure-mcp-servers).
 
 ## 1. Google Cloud project
 
@@ -29,9 +29,9 @@ In **Google Auth Platform > Clients > Create Client**:
 3. Select **Use this client for an AI-powered agent**. Google rejects MCP requests from clients without this flag.
 4. Create the client and copy the client ID and client secret.
 
-## 3. Prime Agent settings
+## 3. Mixin Agent settings
 
-Add the servers to `mcpServers` in the user-level settings file `~/.prime/agent/settings.json`. MCP servers are read only from user settings; a project's `.prime/agent/settings.json` cannot add them.
+Add the servers to `mcpServers` in the user-level settings file `~/.mixin-agent/settings.json`. MCP servers are read only from user settings; a project's `.mixin-agent/settings.json` cannot add them.
 
 ```json
 {
@@ -60,10 +60,10 @@ Add the servers to `mcpServers` in the user-level settings file `~/.prime/agent/
 ```
 
 - `callbackPort` must match the redirect URI registered on the client.
-- `scopes` is space-separated. Without it, Prime Agent requests every scope the server advertises, which includes full `drive` access.
+- `scopes` is space-separated. Without it, Mixin Agent requests every scope the server advertises, which includes full `drive` access.
 - `callTimeoutMs` raises the default 60 s tool-call timeout for large writes.
 
-Then open `/mcp`, select Google Drive and Google Sheets, and finish Google's consent screen in the browser. Prime Agent asks Google for offline access, so the stored grant includes a refresh token and renews itself. The client secret stays in settings (it is not copied into the stored login grant) and is sent to Google only on token requests. For SSH sessions, forward the callback port or paste the final redirect URL into the auth panel.
+Then open `/mcp`, select Google Drive and Google Sheets, and finish Google's consent screen in the browser. Mixin Agent asks Google for offline access, so the stored grant includes a refresh token and renews itself. The client secret stays in settings (it is not copied into the stored login grant) and is sent to Google only on token requests. For SSH sessions, forward the callback port or paste the final redirect URL into the auth panel.
 
 ## Tools
 

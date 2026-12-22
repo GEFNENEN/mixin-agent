@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use super::diagnostics::{ResourceCollision, ResourceDiagnostic};
 use super::discovery::{load_skill_from_file, load_skills_from_dir};
 use super::Skill;
+use crate::settings::CONFIG_DIR_NAME;
 
 pub struct LoadSkillsOptions {
     /// Working directory for project-local skills.
@@ -22,9 +23,6 @@ pub struct LoadSkillsResult {
     pub skills: Vec<Skill>,
     pub diagnostics: Vec<ResourceDiagnostic>,
 }
-
-/// Agent-side config dir name.
-pub const CONFIG_DIR_NAME: &str = ".prime/agent";
 
 fn normalize_path(input: &str) -> PathBuf {
     let trimmed = input.trim();
@@ -253,11 +251,11 @@ mod tests {
         let agent_dir = tmp.path().join("agent");
         let project = tmp.path().join("project");
         fs::create_dir_all(agent_dir.join("skills")).unwrap();
-        fs::create_dir_all(project.join(".prime").join("skills")).unwrap();
+        fs::create_dir_all(project.join(".mixin-agent").join("skills")).unwrap();
         write_skill(&agent_dir.join("skills"), "alpha", "user alpha");
         write_skill(&agent_dir.join("skills"), "beta", "user beta");
         write_skill(
-            &project.join(".prime").join("agent").join("skills"),
+            &project.join(".mixin-agent").join("skills"),
             "beta",
             "project beta",
         );
@@ -287,12 +285,12 @@ mod tests {
         let agent_dir = tmp.path().join("agent");
         let project = tmp.path().join("project");
         fs::create_dir_all(agent_dir.join("skills")).unwrap();
-        fs::create_dir_all(project.join(".prime").join("agent").join("skills")).unwrap();
+        fs::create_dir_all(project.join(".mixin-agent").join("skills")).unwrap();
         // One skill per source: the cross-source order is the contract
         // (intra-directory order is readdir order on both sides).
         write_skill(&agent_dir.join("skills"), "zeta", "user zeta");
         write_skill(
-            &project.join(".prime").join("agent").join("skills"),
+            &project.join(".mixin-agent").join("skills"),
             "alpha",
             "project alpha",
         );

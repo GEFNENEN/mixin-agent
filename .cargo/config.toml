@@ -4,7 +4,7 @@
 [env]
 DO_NOT_TRACK = "1"
 # No cargo test or cargo run bootstraps the account's own kernel venv
-# (~/.prime/agent/kernel-venv): it serves the user's live sessions, and a
+# (~/.mixin-agent/kernel-venv): it serves the user's live sessions, and a
 # locally built binary's runtime differs from the installed one. Set
 # PRIME_AGENT_KERNEL_VENV to a scratch dir instead, or set this to 0 to use the
 # account venv deliberately.

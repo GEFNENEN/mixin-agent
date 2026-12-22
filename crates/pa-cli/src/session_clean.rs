@@ -1,7 +1,7 @@
-//! `prime-agent session clean`: delete saved sessions that carry no
+//! `mixin-agent session clean`: delete saved sessions that carry no
 //! conversational payload.
 //!
-//! Every `prime-agent` launch creates a session file, so a launch that is
+//! Every `mixin-agent` launch creates a session file, so a launch that is
 //! closed before the first prompt leaves a bootstrap-only file behind. They
 //! accumulate silently: 82 of 136 sessions in one install, all under 1.3 KB.
 //!
@@ -310,7 +310,7 @@ fn print_json(report: &Report, options: &Options) {
     }
 }
 
-/// `prime-agent session clean [--dry-run] [--include-named] [--min-age-hours N] [--json]`
+/// `mixin-agent session clean [--dry-run] [--include-named] [--min-age-hours N] [--json]`
 pub fn run(args: &[String], agent_dir: &Path) -> Result<i32, String> {
     let options = parse_options(args)?;
     let dir = agent_dir.join("sessions");

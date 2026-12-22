@@ -316,6 +316,7 @@ impl Supervisor {
         .await
         .map_err(|error| anyhow::anyhow!("the factory settings read failed: {error:#}"))?;
         factory_capabilities.push("fork_prepare".to_string());
+        let runtime_version = pa_types::BUILD_VERSION;
         let hello = DaemonOutbound::DaemonHello {
             socket_path: self.options.socket_path.to_string_lossy().to_string(),
             protocol: current_protocol_info(),
@@ -323,7 +324,7 @@ impl Supervisor {
             schema_revision: Some(DAEMON_SCHEMA_REVISION),
             app_version: Some(app_version().to_string()),
             runtime: Some(DaemonRuntimeIdentity {
-                build_id: format!("pa-daemon-rs-{}", pa_types::BUILD_VERSION),
+                build_id: format!("mixin-daemon-rs-{runtime_version}"),
                 executable_path: std::env::current_exe()
                     .map(|p| p.to_string_lossy().to_string())
                     .unwrap_or_default(),

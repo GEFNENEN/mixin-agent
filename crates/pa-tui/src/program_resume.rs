@@ -62,7 +62,7 @@ impl Target<'_> {
             let _ = write!(
                 body,
                 ":argv={},{}",
-                STANDARD.encode("prime-agent"),
+                STANDARD.encode("mixin-agent"),
                 STANDARD.encode("--resume")
             );
             if let Some(file) = file {
@@ -110,7 +110,7 @@ mod tests {
         let file = cwd.join("a b,ç.jsonl");
         let argv = format!(
             ":argv={},{}",
-            STANDARD.encode("prime-agent"),
+            STANDARD.encode("mixin-agent"),
             STANDARD.encode("--resume")
         );
         let suffix = format!(":cwd={}:mac=", STANDARD.encode(cwd.to_str().unwrap()));

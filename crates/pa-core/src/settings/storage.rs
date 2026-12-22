@@ -9,7 +9,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use anyhow::{anyhow, bail, Result};
 
-pub const CONFIG_DIR_NAME: &str = ".prime/agent";
+use pa_types::platform::dirs::CONFIG_DIR_NAME;
 
 /// Upper bound on a project settings document, which comes from the checkout.
 const MAX_PROJECT_SETTINGS_BYTES: usize = 4 * 1024 * 1024;
@@ -405,7 +405,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
         let settings = project.join(CONFIG_DIR_NAME).join("settings.json");
-        let shared = project.join(".prime/shared.json");
+        let shared = project.join("shared.json");
         fs::create_dir_all(settings.parent().unwrap()).unwrap();
         fs::write(&shared, r#"{"theme":"prime"}"#).unwrap();
         std::os::unix::fs::symlink("../shared.json", &settings).unwrap();

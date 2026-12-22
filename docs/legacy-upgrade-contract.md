@@ -73,7 +73,7 @@ The v0.9.5–v0.9.8 updater executes the installer bundled in the **old** releas
 - `export-html/template.html`
 - `photon_rs_bg.wasm`
 
-It requires `prime-agent --version` to print the bare target version and `prime-agent --help` to succeed. It then installs to `releases/VERSION-PLATFORM-SHA256[.SUFFIX]/`, writes `.archive-sha256` and `.install-source`, and atomically changes `bin/prime-agent`. The managed-root marker is `prime-agent-native-v1`.
+It requires `prime-agent --version` to print the bare target version and `prime-agent --help` to succeed. It then installs to `releases/VERSION-PLATFORM-SHA256[.SUFFIX]/`, writes `.archive-sha256` and `.install-source`, and atomically changes `bin/prime-agent`. The managed-root marker is `prime-agent-native-v1`. (This describes the historical TypeScript-era installers; this fork's own managed layout writes `mixin-agent-native-v1` and a `bin/mixin-agent` launcher.)
 
 These same legacy files are revalidated by the still-running TS client before it can find the new launcher for restart. They must remain present after activation, including the two metadata files written by the old installer. The next Rust update must recognize this managed installation layout.
 

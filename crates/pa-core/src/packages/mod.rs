@@ -28,9 +28,6 @@ pub use source::{parse_git_url, GitSource, LocalSource, NpmSource, ParsedSource,
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-/// The TS `CONFIG_DIR_NAME` (project-local settings/packages root).
-pub use crate::settings::CONFIG_DIR_NAME;
-
 /// Network probe timeout for npm/git operations (10s).
 pub(crate) use npm::NETWORK_TIMEOUT_MS;
 

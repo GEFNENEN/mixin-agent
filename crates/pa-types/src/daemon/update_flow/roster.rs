@@ -202,7 +202,7 @@ mod tests {
             {
                 "session_id": "01a0b4f6-0000-7000-8000-000000000001",
                 "active_session_id": "a-1",
-                "session_file": "~/.prime/agent/sessions/01a0b4f6-0000-7000-8000-000000000001.jsonl",
+                "session_file": "~/.mixin-agent/sessions/01a0b4f6-0000-7000-8000-000000000001.jsonl",
                 "name": "worker-1",
                 "kind": "top-level",
                 "rlm_depth": 0,
@@ -218,7 +218,7 @@ mod tests {
             {
                 "session_id": "01a0b4f6-0000-7000-8000-000000000002",
                 "active_session_id": "a-2",
-                "session_file": "~/.prime/agent/sessions/01a0b4f6-0000-7000-8000-000000000002.jsonl",
+                "session_file": "~/.mixin-agent/sessions/01a0b4f6-0000-7000-8000-000000000002.jsonl",
                 "kind": "subagent",
                 "parent_session_id": "01a0b4f6-0000-7000-8000-000000000001",
                 "rlm_depth": 1,
@@ -248,8 +248,8 @@ mod tests {
                 "name": "api-reviewer",
                 "status": "completed",
                 "depth": 2,
-                "session_file": "~/.prime/agent/sessions/01a0b4f6-0000-7000-8000-000000000002.jsonl",
-                "display_file": "~/.prime/agent/session-artifacts/01a0b4f6-0000-7000-8000-000000000002/rlm-subagent.json"
+                "session_file": "~/.mixin-agent/sessions/01a0b4f6-0000-7000-8000-000000000002.jsonl",
+                "display_file": "~/.mixin-agent/session-artifacts/01a0b4f6-0000-7000-8000-000000000002/rlm-subagent.json"
             }
         ],
         "heartbeats": [

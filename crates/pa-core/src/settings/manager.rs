@@ -1172,13 +1172,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let project = root.path().join("project");
         let agent_dir = root.path().join("global");
-        let project_settings = project.join(".prime/agent/settings.json");
+        let project_settings = project.join(".mixin-agent").join("settings.json");
         let auth = agent_dir.join("auth.json");
         std::fs::create_dir_all(project_settings.parent().unwrap()).unwrap();
         std::fs::create_dir_all(&agent_dir).unwrap();
         let secret = r#"{"prime-inference":{"type":"api_key","key":"sensitive-key"}}"#;
         std::fs::write(&auth, secret).unwrap();
-        std::os::unix::fs::symlink("../../../global/auth.json", &project_settings).unwrap();
+        std::os::unix::fs::symlink("../../global/auth.json", &project_settings).unwrap();
 
         let mut manager = SettingsManager::create(&project, &agent_dir);
         manager.set_project_packages(vec![serde_json::json!({"source": "example"})]);
@@ -1270,10 +1270,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("cwd");
         let agent_dir = dir.path().join("agent");
-        std::fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
+        std::fs::create_dir_all(cwd.join(".mixin-agent")).unwrap();
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::fs::write(
-            cwd.join(".prime/agent/settings.json"),
+            cwd.join(".mixin-agent").join("settings.json"),
             r#"{"agentInbox": {"enabled": false, "reminderIntervalMs": 1, "mode": "pull", "swarmAgentThreshold": 2}}"#,
         )
         .unwrap();
@@ -1297,7 +1297,7 @@ mod tests {
     /// `factory.enabled` reads the GLOBAL scope only (the agent-dir
     /// document the kernel's factory gate and `set_factory_enabled` use):
     /// a project-scope override can never flip the gate out from under the
-    /// kernel — a project `.prime/agent/settings.json` with `enabled: true`
+    /// kernel — a project `.mixin-agent/settings.json` with `enabled: true`
     /// leaves the factory disabled while the global setting says nothing
     /// (Macroscope review finding: the merged read could diverge the
     /// daemon's lane advertisement and the client's `/factory status`
@@ -1307,10 +1307,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("cwd");
         let agent_dir = dir.path().join("agent");
-        std::fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
+        std::fs::create_dir_all(cwd.join(".mixin-agent")).unwrap();
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::fs::write(
-            cwd.join(".prime/agent/settings.json"),
+            cwd.join(".mixin-agent").join("settings.json"),
             r#"{ "factory": { "enabled": true } }"#,
         )
         .unwrap();

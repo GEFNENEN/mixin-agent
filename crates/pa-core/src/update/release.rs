@@ -49,12 +49,10 @@ struct RawArtifact {
 /// Rust runtime in the runtime slot).
 #[must_use]
 pub fn update_user_agent(version: &str) -> String {
-    format!(
-        "prime-agent/{version} ({}; rust/{}; {})",
-        std::env::consts::OS,
-        env!("CARGO_PKG_VERSION"),
-        std::env::consts::ARCH
-    )
+    let os = std::env::consts::OS;
+    let package_version = env!("CARGO_PKG_VERSION");
+    let arch = std::env::consts::ARCH;
+    format!("mixin-agent/{version} ({os}; rust/{package_version}; {arch})")
 }
 
 /// `PI_SKIP_VERSION_CHECK` skips the update check by presence (even `=0`).
@@ -260,7 +258,7 @@ mod tests {
     #[test]
     fn user_agent_keeps_the_ts_shape() {
         let agent = update_user_agent("1.2.3");
-        assert!(agent.starts_with("prime-agent/1.2.3 ("));
+        assert!(agent.starts_with("mixin-agent/1.2.3 ("));
         assert!(agent.contains("; rust/"));
     }
 

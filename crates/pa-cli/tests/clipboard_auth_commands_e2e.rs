@@ -151,7 +151,7 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     let agent_dir = dir.join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
     let stderr_path = dir.join("supervisor.stderr");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_prime-agent"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mixin-agent"));
     command
         .args(["--mode", "daemon", "--daemon-socket"])
         .arg(&socket)
@@ -183,7 +183,7 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
         pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
         "15000",
     );
-    let mut child = command.spawn().expect("spawn prime-agent --mode daemon");
+    let mut child = command.spawn().expect("spawn mixin-agent --mode daemon");
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         if let Some(status) = child.try_wait().expect("check supervisor exit") {
@@ -1768,12 +1768,12 @@ async fn tui_update_runs_out_of_band_during_a_turn() {
         "the out-of-band update has no busy guard:\n{rendered}"
     );
     assert!(
-        rendered.contains("your sessions and configuration (~/.prime/agent) are never touched"),
+        rendered.contains("your sessions and configuration (~/.mixin-agent) are never touched"),
         "the confirm carries the preserve invariant:\n{rendered}"
     );
     assert!(
         rendered.contains(
-            "updated to 9.9.9-continuous.0123456789abcdef — restart prime-agent to run it"
+            "updated to 9.9.9-continuous.0123456789abcdef — restart mixin-agent to run it"
         ),
         "the outcome note renders:\n{rendered}"
     );
@@ -1851,7 +1851,7 @@ async fn tui_update_failure_lands_the_error_row() {
         "the guard clears when the outcome lands:\n{rendered}"
     );
     assert!(
-        rendered.contains("Update installs the latest Prime Agent build"),
+        rendered.contains("Update installs the latest Mixin Agent build"),
         "the second run re-opens the confirm:\n{rendered}"
     );
     assert_eq!(*update_view.calls.lock().unwrap(), 1, "one funnel run");

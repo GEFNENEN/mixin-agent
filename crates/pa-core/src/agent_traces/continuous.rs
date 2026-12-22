@@ -71,7 +71,7 @@ impl ConsentGeneration {
         Self(
             [
                 agent_dir.join("settings.json"),
-                cwd.join(crate::settings::storage::CONFIG_DIR_NAME)
+                cwd.join(crate::settings::CONFIG_DIR_NAME)
                     .join("settings.json"),
             ]
             .iter()

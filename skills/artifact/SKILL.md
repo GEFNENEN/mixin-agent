@@ -93,7 +93,7 @@ Staging rules:
 ## Namespace resolution
 
 Explicit `namespace` argument, then `PRIME_ARTIFACT_NAMESPACE`, then
-`artifact.namespace` in `~/.prime/agent/settings.json`, then the
+`artifact.namespace` in `~/.mixin-agent/settings.json`, then the
 `hf auth whoami` username.
 
 ## list / delete / whoami

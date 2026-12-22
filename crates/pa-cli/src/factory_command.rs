@@ -1,4 +1,4 @@
-//! `prime-agent factory`: the machine library commands.
+//! `mixin-agent factory`: the machine library commands.
 //!
 //! The library is `pa-factory`'s scan (the same one a session's
 //! `factory.compile` resolves names with), so `list`, `export`, and
@@ -12,7 +12,9 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-/// The parsed `prime-agent factory` invocation.
+use crate::config::APP_NAME;
+
+/// The parsed `mixin-agent factory` invocation.
 #[derive(Debug, PartialEq, Eq)]
 enum FactoryCommand {
     List {
@@ -87,13 +89,13 @@ fn parse_factory_command(args: &[String]) -> Result<FactoryCommand, String> {
     match subcommand.as_str() {
         "list" => {
             if !operands.is_empty() {
-                return Err("Usage: prime-agent factory list [--json]".to_string());
+                return Err(format!("Usage: {APP_NAME} factory list [--json]"));
             }
             Ok(FactoryCommand::List { json })
         }
         "import" => {
             if operands.len() != 1 {
-                return Err("Usage: prime-agent factory import <path> [--json]".to_string());
+                return Err(format!("Usage: {APP_NAME} factory import <path> [--json]"));
             }
             Ok(FactoryCommand::Import {
                 path: operands.remove(0),
@@ -102,14 +104,14 @@ fn parse_factory_command(args: &[String]) -> Result<FactoryCommand, String> {
         }
         "export" => {
             if operands.len() != 1 {
-                return Err(
-                    "Usage: prime-agent factory export <name> --out <path> [--json]".to_string(),
-                );
+                return Err(format!(
+                    "Usage: {APP_NAME} factory export <name> --out <path> [--json]"
+                ));
             }
             let Some(out) = out else {
-                return Err(
-                    "Usage: prime-agent factory export <name> --out <path> [--json]".to_string(),
-                );
+                return Err(format!(
+                    "Usage: {APP_NAME} factory export <name> --out <path> [--json]"
+                ));
             };
             Ok(FactoryCommand::Export {
                 name: operands.remove(0),
@@ -122,16 +124,16 @@ fn parse_factory_command(args: &[String]) -> Result<FactoryCommand, String> {
                 path: path.clone(),
                 json,
             }),
-            _ => Err("Usage: prime-agent factory validate <dir> [--json]".to_string()),
+            _ => Err(format!("Usage: {APP_NAME} factory validate <dir> [--json]")),
         },
         "compile" => match operands.as_slice() {
             [path] if !json => Ok(FactoryCommand::Compile {
                 path: path.clone(),
                 params,
             }),
-            _ => {
-                Err("Usage: prime-agent factory compile <dir> [--param name=value]...".to_string())
-            }
+            _ => Err(format!(
+                "Usage: {APP_NAME} factory compile <dir> [--param name=value]..."
+            )),
         },
         "convert" => match (operands.as_slice(), out) {
             ([source], Some(out)) => Ok(FactoryCommand::Convert {
@@ -139,10 +141,9 @@ fn parse_factory_command(args: &[String]) -> Result<FactoryCommand, String> {
                 out,
                 json,
             }),
-            _ => Err(
-                "Usage: prime-agent factory convert <MACHINE.md|name> --out <dir> [--json]"
-                    .to_string(),
-            ),
+            _ => Err(format!(
+                "Usage: {APP_NAME} factory convert <MACHINE.md|name> --out <dir> [--json]"
+            )),
         },
         _ => Err(String::new()),
     }
@@ -154,12 +155,12 @@ pub fn run_factory_command(args: &[String]) -> i32 {
         Ok(command) => command,
         Err(empty_hint) if empty_hint.is_empty() => {
             eprintln!("Missing factory command.");
-            eprintln!("Run \"prime-agent help factory\" for usage.");
+            eprintln!("Run \"{APP_NAME} help factory\" for usage.");
             return 1;
         }
         Err(error) => {
             eprintln!("Error: {error}");
-            eprintln!("Run `prime-agent help factory` for usage.");
+            eprintln!("Run `{APP_NAME} help factory` for usage.");
             return 1;
         }
     };
@@ -459,7 +460,7 @@ mod tests {
         );
         assert!(parse_factory_command(&arg(&["convert", "builder"]))
             .unwrap_err()
-            .starts_with("Usage: prime-agent factory convert"));
+            .starts_with("Usage: mixin-agent factory convert"));
         assert_eq!(
             parse_factory_command(&arg(&["validate", "a", "--param", "x=1"])),
             Err("unknown option \"--param\"".to_string())
@@ -478,7 +479,7 @@ mod tests {
         assert!(missing_out.is_err());
         assert!(missing_out
             .unwrap_err()
-            .starts_with("Usage: prime-agent factory export"));
+            .starts_with("Usage: mixin-agent factory export"));
         let dangling_out = parse_factory_command(&arg(&["export", "sweep", "--out"]));
         assert!(dangling_out.is_err());
         assert!(dangling_out

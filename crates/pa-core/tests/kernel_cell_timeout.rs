@@ -35,8 +35,8 @@ fn kernel_python() -> Option<PathBuf> {
         return Some(explicit);
     }
     let candidate = PathBuf::from(std::env::var("HOME").map_or_else(
-        |_| "/home/ubuntu/.prime/agent/kernel-venv/bin/python".to_string(),
-        |home| format!("{home}/.prime/agent/kernel-venv/bin/python"),
+        |_| "/home/ubuntu/.mixin-agent/kernel-venv/bin/python".to_string(),
+        |home| format!("{home}/.mixin-agent/kernel-venv/bin/python"),
     ));
     if candidate.exists() {
         return Some(candidate);
@@ -117,7 +117,7 @@ type Outcomes =
     std::sync::Arc<std::sync::Mutex<Vec<pa_core::kernel::shared::BackgroundCellOutcome>>>;
 
 /// The embedding `run_cells` wires: the daemon worker's own sinks, or the
-/// daemonless print host's (`prime-agent -p`) in-process notice lane.
+/// daemonless print host's (`mixin-agent -p`) in-process notice lane.
 #[derive(Clone, Copy)]
 enum Embedding {
     /// The daemon worker: `on_background_cell` admits completions through
@@ -428,7 +428,7 @@ async fn a_new_cell_runs_beside_a_backgrounded_cell_that_awaits() {
     assert!(text.ends_with("before\nafter\n</harness_notice>"), "{text}");
 }
 
-/// T-0328: the daemonless print host (`prime-agent -p`) honors the cell
+/// T-0328: the daemonless print host (`mixin-agent -p`) honors the cell
 /// wait budget. The budget used to arm only in daemon-backed sessions, so
 /// there a `python_repl(timeout: 2)` call on a 30-second cell held the
 /// whole turn for the cell's full duration (the Terminal-Bench run spun

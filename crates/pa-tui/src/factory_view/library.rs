@@ -1044,7 +1044,7 @@ impl LibraryView {
         let mut tail: Vec<Line> = Vec::new();
         if self.machines.is_empty() {
             let note = if self.loaded {
-                "No machines in the library (add one with prime-agent factory import, or a machine directory under ~/.prime/agent/machines)."
+                "No machines in the library (add one with mixin-agent factory import, or a machine directory under ~/.mixin-agent/machines)."
             } else {
                 "Loading the machine library…"
             };

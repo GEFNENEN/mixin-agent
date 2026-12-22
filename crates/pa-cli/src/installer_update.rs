@@ -1,10 +1,9 @@
-//! The `prime-agent update` body: the TS->Rust migration path. One step —
+//! The `mixin-agent update` body: the installer update funnel. One step —
 //! the update fetches the stable channel's installer (the latest release's
 //! `install.sh` asset,
 //! `https://github.com/GEFNENEN/mixin-agent/releases/latest/download/install.sh`)
-//! and runs it; the script uninstalls the TypeScript version, installs the
-//! latest Rust build, and never touches `~/.prime/agent` (the sessions and
-//! configuration). The TUI's `/update` runs the same core out-of-band
+//! and runs it; the script installs the latest build and never touches
+//! `~/.mixin-agent` (the sessions and configuration). The TUI's `/update` runs the same core out-of-band
 //! (`client_update.rs`); both consult pa-core's Homebrew detector before
 //! entering the installer funnel.
 
@@ -12,6 +11,8 @@ use pa_core::update::homebrew;
 use pa_core::update::install::current_platform_alias;
 use pa_core::update::installer::{self, InstallerOutput};
 use pa_core::update::release::{artifact_for_platform, LatestRelease};
+
+use crate::config::APP_NAME;
 
 /// TS self-update's no-install exit code: the package manager owns this update.
 const SELF_UPDATE_NOT_ATTEMPTED_EXIT_CODE: i32 = 75;
@@ -92,11 +93,11 @@ pub fn run(options: &UpdateOptions) -> i32 {
         Ok(installed) => {
             match installed.version {
                 Some(version) => {
-                    println!("updated to {version} — restart prime-agent to run the new build");
+                    println!("updated to {version} — restart {APP_NAME} to run the new build");
                 }
                 None => {
                     println!(
-                        "updated to the latest build — restart prime-agent to run the new build"
+                        "updated to the latest build — restart {APP_NAME} to run the new build"
                     );
                 }
             }
@@ -158,7 +159,7 @@ pub fn run_local(prefix: &std::path::Path, archive: Option<&std::path::Path>) ->
                 "rolled back to"
             };
             let version = installed.version.as_deref().unwrap_or("the previous build");
-            println!("{done} {version} — restart prime-agent to run it");
+            println!("{done} {version} — restart {APP_NAME} to run it");
             0
         }
         Err(failure) => {
@@ -233,7 +234,7 @@ fn check_verdict(latest: &LatestRelease, running: &str) -> String {
             current_platform_alias()
         );
     }
-    "An update is available — run `prime-agent update` to install it.".to_string()
+    format!("An update is available — run `{APP_NAME} update` to install it.")
 }
 
 #[cfg(test)]
@@ -249,7 +250,7 @@ mod tests {
             version: version.to_string(),
             artifacts: vec![ReleaseArtifact {
                 platform: platform.to_string(),
-                file: format!("mixin-agent-{version}-{platform}.tar.gz"),
+                file: format!("{APP_NAME}-{version}-{platform}.tar.gz"),
                 sha256: "0".repeat(64),
             }],
         }
@@ -260,7 +261,7 @@ mod tests {
         assert_eq!(check_verdict(&release("1.2.3"), "1.2.3"), "Up to date.");
         assert_eq!(
             check_verdict(&release("1.2.4"), "1.2.3"),
-            "An update is available — run `prime-agent update` to install it."
+            "An update is available — run `mixin-agent update` to install it."
         );
         assert_eq!(check_verdict(&release("1.2.2"), "1.2.3"), "Up to date.");
     }

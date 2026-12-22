@@ -150,7 +150,7 @@ fn seeded_home(mock_url: &str, retry: &Value) -> tempfile::TempDir {
 
 /// Run the real binary in print mode against the seeded home.
 fn run_print(home: &tempfile::TempDir, args: &[&str]) -> (String, String, i32) {
-    let bin = env!("CARGO_BIN_EXE_prime-agent");
+    let bin = env!("CARGO_BIN_EXE_mixin-agent");
     let output = Command::new(bin)
         .args(args)
         .env("HOME", home.path())

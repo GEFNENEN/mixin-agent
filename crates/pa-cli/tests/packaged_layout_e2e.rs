@@ -52,15 +52,15 @@ fn serial_lock() -> std::sync::MutexGuard<'static, ()> {
     }
 }
 
-/// The staged binary name: Cargo's MSVC linker emits `prime-agent.exe` on
+/// The staged binary name: Cargo's MSVC linker emits `mixin-agent.exe` on
 /// Windows (`std::env::consts::EXE_SUFFIX`), and the packaged layout - the
 /// installer's extract target and the binary's own exe-adjacent resolution
 /// - names the platform's spelling.
 fn packaged_binary_name() -> &'static str {
     if cfg!(windows) {
-        "prime-agent.exe"
+        "mixin-agent.exe"
     } else {
-        "prime-agent"
+        "mixin-agent"
     }
 }
 
@@ -69,14 +69,16 @@ fn packaged_binary_name() -> &'static str {
 fn stage_packaged_layout(dir: &Path, with_runtime: bool) {
     std::fs::create_dir_all(dir).expect("stage dir");
     let binary = dir.join(packaged_binary_name());
-    std::fs::copy(env!("CARGO_BIN_EXE_prime-agent"), &binary).expect("copy binary");
+    std::fs::copy(env!("CARGO_BIN_EXE_mixin-agent"), &binary).expect("copy binary");
     set_executable(&binary);
     std::fs::write(
         dir.join("package.json"),
-        format!(
-            r#"{{"name":"prime-agent","version":"{}","piConfig":{{"name":"prime-agent","configDir":".prime/agent"}}}}"#,
-            env!("CARGO_PKG_VERSION")
-        ),
+        {
+            let version = env!("CARGO_PKG_VERSION");
+            format!(
+                r#"{{"name":"mixin-agent","version":"{version}","piConfig":{{"name":"mixin-agent","configDir":".mixin-agent"}}}}"#
+            )
+        },
     )
     .expect("version manifest");
     for asset in ["skills", "README.md"] {
@@ -153,8 +155,8 @@ fn kernel_python() -> Option<PathBuf> {
         "kernel-venv/bin/python"
     };
     let candidate = PathBuf::from(std::env::var("HOME").map_or_else(
-        |_| format!("/home/ubuntu/.prime/agent/{venv_python}"),
-        |home| format!("{home}/.prime/agent/{venv_python}"),
+        |_| format!("/home/ubuntu/.mixin-agent/{venv_python}"),
+        |home| format!("{home}/.mixin-agent/{venv_python}"),
     ));
     if candidate.exists() {
         return Some(candidate);
@@ -310,7 +312,7 @@ fn packaged_binary_reports_manifest_version() {
     stage_packaged_layout(staged, false);
     std::fs::write(
         staged.join("package.json"),
-        r#"{"name":"prime-agent","version":"9.8.7-test"}"#,
+        r#"{"name":"mixin-agent","version":"9.8.7-test"}"#,
     )
     .expect("version manifest");
     let box_ = sandbox();
@@ -350,7 +352,7 @@ fn packaged_model_list_without_credentials_points_at_shipped_readme() {
     }
     let output = command
         .output()
-        .expect("run packaged prime-agent model list");
+        .expect("run packaged mixin-agent model list");
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -527,7 +529,7 @@ fn packaged_layout_stays_hermetic_under_hostile_host_env() {
     stage_packaged_layout(staged, false);
     std::fs::write(
         staged.join("package.json"),
-        format!(r#"{{"name":"prime-agent","version":"{HOSTILE_STAGED_VERSION}"}}"#),
+        format!(r#"{{"name":"mixin-agent","version":"{HOSTILE_STAGED_VERSION}"}}"#),
     )
     .expect("version manifest");
 
@@ -537,7 +539,7 @@ fn packaged_layout_stays_hermetic_under_hostile_host_env() {
     std::fs::create_dir_all(&package_decoy).expect("package decoy dir");
     std::fs::write(
         package_decoy.join("package.json"),
-        r#"{"name":"prime-agent","version":"0.0.0-decoy"}"#,
+        r#"{"name":"mixin-agent","version":"0.0.0-decoy"}"#,
     )
     .expect("decoy manifest");
     let venv_decoy = decoys.path().join("kernel-venv");
@@ -578,13 +580,13 @@ struct PairedFixture {
 
 fn split_paired_fixture(python: &str, version: &str, target: &str, alias: &str) -> PairedFixture {
     let dir = tempfile::TempDir::new().expect("split fixture dir");
-    let source = dir.path().join("prime-agent.c");
+    let source = dir.path().join("mixin-agent.c");
     // The packer's version pin runs `--version`: the fixture answers the pinned version.
     let program = format!(
         "#include <stdio.h>\nint main(int argc, char **argv) {{ (void)argc; (void)argv; puts(\"{version}\"); return 0; }}\n"
     );
     std::fs::write(&source, program).expect("fixture source");
-    let raw = dir.path().join("cargo-prime-agent");
+    let raw = dir.path().join("cargo-mixin-agent");
     let compiled = Command::new("gcc")
         .arg("-g")
         .arg("-Wl,--build-id")
@@ -599,7 +601,7 @@ fn split_paired_fixture(python: &str, version: &str, target: &str, alias: &str) 
         "fixture gcc failed: {}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-    let shipped = dir.path().join("prime-agent");
+    let shipped = dir.path().join("mixin-agent");
     let split = Command::new(python)
         .arg(
             repo_root()
@@ -627,7 +629,7 @@ fn split_paired_fixture(python: &str, version: &str, target: &str, alias: &str) 
     );
     let decoder = dir
         .path()
-        .join(format!("prime-agent-{version}-{alias}.debug.gz"));
+        .join(format!("mixin-agent-{version}-{alias}.debug.gz"));
     assert!(shipped.is_file(), "shipped fixture missing");
     assert!(decoder.is_file(), "decoder fixture missing");
     PairedFixture {
@@ -737,7 +739,7 @@ fn packaging_dry_run_produces_artifact() {
             Some(fixture.dir),
         )
     } else {
-        (env!("CARGO_BIN_EXE_prime-agent").into(), None, None)
+        (env!("CARGO_BIN_EXE_mixin-agent").into(), None, None)
     };
     // The platform tag the packer derives on this host (`release_platform`):
     // linux-x64 on the linux CI host, win32-x64 on the windows-latest battery
@@ -750,9 +752,9 @@ fn packaging_dry_run_produces_artifact() {
         _ => "linux-x64",
     };
     let staged_binary_name = if cfg!(windows) {
-        "prime-agent.exe"
+        "mixin-agent.exe"
     } else {
-        "prime-agent"
+        "mixin-agent"
     };
     let mut command = Command::new(python);
     command
@@ -779,7 +781,7 @@ fn packaging_dry_run_produces_artifact() {
     let version = env!("CARGO_PKG_VERSION");
     let stage = out
         .path()
-        .join(format!("prime-agent-{version}-{host_platform}"));
+        .join(format!("mixin-agent-{version}-{host_platform}"));
     assert!(
         stage.join(staged_binary_name).is_file(),
         "staged binary missing"
@@ -789,7 +791,7 @@ fn packaging_dry_run_produces_artifact() {
     )
     .expect("manifest json");
     assert_eq!(manifest["version"], version, "version pin: {manifest}");
-    assert_eq!(manifest["piConfig"]["name"], "prime-agent");
+    assert_eq!(manifest["piConfig"]["name"], "mixin-agent");
     assert!(
         stage
             .join("prime-agent-runtime")
@@ -842,7 +844,7 @@ fn packaging_dry_run_produces_artifact() {
 
     let archive = out
         .path()
-        .join(format!("prime-agent-{version}-{host_platform}.tar.gz"));
+        .join(format!("mixin-agent-{version}-{host_platform}.tar.gz"));
     assert!(archive.is_file(), "tarball missing");
     let sums = std::fs::read_to_string(out.path().join("SHA256SUMS")).expect("SHA256SUMS");
     let sha256 = sha256_file(&archive);

@@ -26,7 +26,7 @@ print(await attach_video("clip.mp4"))
 print(await attach_video("a.mp4", "b.webm"))
 ```
 
-The file is attached as-is: it is not transcoded, trimmed, or resized, and the original file is left untouched. Each file must be at most 7.5 MB (prime-agent's limit for one attachment); trim or downscale longer recordings first (for example `ffmpeg -i in.mp4 -t 10 -vf scale=640:-2 -an out.mp4`). The attachment is replayed to the model on every later turn, so prefer short, low-resolution clips.
+The file is attached as-is: it is not transcoded, trimmed, or resized, and the original file is left untouched. Each file must be at most 7.5 MB (mixin-agent's limit for one attachment); trim or downscale longer recordings first (for example `ffmpeg -i in.mp4 -t 10 -vf scale=640:-2 -an out.mp4`). The attachment is replayed to the model on every later turn, so prefer short, low-resolution clips.
 
 Supported formats: MP4, WebM. Before attaching, the skill checks MP4 box boundaries and requires `ftyp`, `moov`, and a video track handler. For WebM it checks EBML element boundaries, the `webm` DocType, and a video track in the Segment's Tracks metadata. Truncated declared lengths and missing video tracks produce a local error.
 

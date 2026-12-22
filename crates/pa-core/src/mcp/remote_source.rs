@@ -3,7 +3,7 @@
 //! Read-only and fail-closed; the snapshot must belong to THIS catalog url and public
 //! scope and serves at ANY age (last-good).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Deserialize;
 
@@ -40,34 +40,19 @@ fn snapshot_catalog(bytes: &[u8]) -> Option<PluginsCatalog> {
     parse_plugins_catalog(&payload).ok()
 }
 
-/// The cache file candidates in TS order: the primary path inside the agent dir first, then the
-/// historical locations beside the agent files and in the intermediate `catalog/` directory.
-fn cache_candidates(agent_dir: &Path) -> Vec<PathBuf> {
-    let mut candidates = vec![agent_dir.join(PLUGINS_CACHE_FILE)];
-    if let Some(parent) = agent_dir.parent() {
-        candidates.push(parent.join(PLUGINS_CACHE_FILE));
-        candidates.push(parent.join("catalog").join(PLUGINS_CACHE_FILE));
-    }
-    candidates
-}
-
 /// Read the best available remote snapshot (the validated disk cache, then the bundled asset).
 /// Every parse error yields `None`.
 pub fn remote_plugins_snapshot(agent_dir: &Path) -> Option<PluginsCatalog> {
     cache_plugins_snapshot(agent_dir).or_else(bundled_plugins_snapshot)
 }
 
-/// The validated last-good disk cache: The packaged bundle is deliberately NOT part of this read.
+/// The validated last-good disk cache: the fetch lane's write target inside the agent dir. The
+/// packaged bundle is deliberately NOT part of this read. (The TS layout's parent-of-agent-dir
+/// candidates would resolve to `$HOME` now that the agent dir is flat — `~/.mixin-agent` — so
+/// nothing beside it is read.)
 fn cache_plugins_snapshot(agent_dir: &Path) -> Option<PluginsCatalog> {
-    for path in cache_candidates(agent_dir) {
-        if let Ok(bytes) = std::fs::read(&path) {
-            if let Some(catalog) = snapshot_catalog(&bytes) {
-                return Some(catalog);
-            }
-            // An unusable candidate falls through to the next one.
-        }
-    }
-    None
+    let bytes = std::fs::read(agent_dir.join(PLUGINS_CACHE_FILE)).ok()?;
+    snapshot_catalog(&bytes)
 }
 
 /// The packaged bundled snapshot (`PI_PACKAGE_DIR` override included): the build-time asset the
@@ -180,48 +165,32 @@ mod tests {
         assert!(snapshot_catalog(b"not json").is_none());
     }
 
-    /// The primary path wins; only when it is unusable do the historical locations beside the agent
-    /// files and under `catalog/` serve.
+    /// The fetch lane's write target inside the agent dir serves; a stray file
+    /// beside the agent dir (the TS layout's historical candidate shape) is
+    /// not read now that the agent dir is flat (`~/.mixin-agent`).
     #[test]
-    fn historical_locations_read_after_the_primary() {
+    fn the_disk_cache_serves_only_from_the_agent_dir() {
         let dir = tempfile::tempdir().expect("tempdir");
         let agent = dir.path().join("agent");
         std::fs::create_dir_all(&agent).expect("agent dir");
-        // No cache anywhere: nothing serves from disk (the compiled
-        // built-ins still resolve; the bundle is a separate fallback).
         assert!(cache_plugins_snapshot(&agent).is_none());
 
-        // A snapshot at the historical location beside the agent files serves.
         std::fs::write(
             dir.path().join(PLUGINS_CACHE_FILE),
             snapshot_file(&serde_json::json!([cache_only_entry()])),
         )
-        .expect("write the historical-location snapshot");
-        let snapshot = cache_plugins_snapshot(&agent).expect("the historical location serves");
+        .expect("write the stray snapshot");
+        assert!(cache_plugins_snapshot(&agent).is_none());
+
+        std::fs::write(
+            agent.join(PLUGINS_CACHE_FILE),
+            snapshot_file(&serde_json::json!([cache_only_entry()])),
+        )
+        .expect("write the agent-dir snapshot");
+        let snapshot = cache_plugins_snapshot(&agent).expect("the agent-dir path serves");
         assert!(snapshot
             .entries
             .iter()
             .any(|entry| entry.server == "cache-only"));
-
-        // The primary path wins over the historical ones.
-        std::fs::write(
-            agent.join(PLUGINS_CACHE_FILE),
-            snapshot_file(&serde_json::json!([cache_only_entry(), {
-                "server": "primary-only", "service": "primary-only",
-                "label": "Primary Only", "url": "https://primary-only.example/mcp",
-                "aliases": [],
-                "transport": { "type": "http", "url": "https://primary-only.example/mcp" },
-                "auth": { "strategy": "oauth", "clientRegistration": "dynamic" },
-                "setup": { "status": "ready" },
-                "verification": { "status": "unverified" },
-                "legacyBuiltin": false, "provenance": [{ "source": "prime" }]
-            }])),
-        )
-        .expect("write primary snapshot");
-        let snapshot = cache_plugins_snapshot(&agent).expect("the primary path serves");
-        assert!(snapshot
-            .entries
-            .iter()
-            .any(|entry| entry.server == "primary-only"));
     }
 }

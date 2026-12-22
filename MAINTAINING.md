@@ -3,7 +3,7 @@
 本文件说明 `GEFNENEN/mixin-agent` 与上游仓库的关系、分支模型，以及同步上游、
 验证和部署的标准操作流程。补丁内容本身见 [PATCHES.md](PATCHES.md)。
 
-文中的 `<repo>` 指本仓库根目录，`<install-dir>` 指 prime-agent 的安装目录，
+文中的 `<repo>` 指本仓库根目录，`<install-dir>` 指 mixin-agent 的安装目录，
 `<agent_dir>` 指运行配置目录。请按本机实际位置替换，不要把绝对路径写进文档。
 
 ## 1. 仓库关系
@@ -29,7 +29,7 @@
 - 版本号显示：二进制优先读取安装目录同级的 `package.json`
   （`crates/pa-cli/src/config.rs` 的 `packaged_manifest_version`），beta 基线
   构建会显示 beta 版本号。部署时应同步该文件（以及存在时的
-  `.prime-agent-install`）。
+  `.mixin-agent-install`）。
 - 版本号分两层：`Cargo.toml` 只保留上游基线版本（如 `0.10.8`），不再手工
   递增 `+custom.<N>`；普通 `cargo build` 的编译期版本回退为 `<基线>+m.dev`。
   正式部署由 `deploy-prime-agent.py` 注入 `PRIME_BUILD_VERSION`，格式为
@@ -37,7 +37,7 @@
   `0.10.8+m.g850219d.20261216.041530`）。`--version`、daemon hello 的
   `appVersion` 与 `build_id` 使用同一个完整字符串；semver 比较忽略 build
   metadata，不会让更新器把 fork 判成比基线更旧。部署时 `package.json` 与
-  `.prime-agent-install` 必须写入完整字符串。
+  `.mixin-agent-install` 必须写入完整字符串。
 - 上游 beta tag 常带一个 tag-only 提交（只改 `Cargo.toml`/`Cargo.lock`
   版本行，分支不包含），基线直接取该 tag 提交。
 - **不采用上游的 `.changes/` 变更片段**：那个目录的检查只在向
@@ -172,11 +172,11 @@ git worktree remove --force ../pa-base-check
 3. 幂等写入 `stopHook` / `updateGuard` 到 `<agent_dir>/settings.json`；
 4. 安装新二进制并校验哈希；
 5. 同步随二进制分发的 runtime 负载与 skills（见下）；
-6. 同步安装目录的 `package.json`（及存在时的 `.prime-agent-install`）版本号；
+6. 同步安装目录的 `package.json`（及存在时的 `.mixin-agent-install`）版本号；
 7. 运行 `--version` 验证。
 
 **必须同步 runtime 负载**：内核 venv 是从 `<install-dir>/prime-agent-runtime`
-（以及 skills 目录）安装的。只换 `prime-agent.exe` 会让新二进制配旧
+（以及 skills 目录）安装的。只换 `mixin-agent.exe` 会让新二进制配旧
 `rlm`，内核的运行时探测失败（历史例子：0.10.1 要求过
 `bash(persistent, yield_after)`）。部署时把仓库的
 `prime-agent-runtime/` 与 `skills/` 一起覆盖到安装位置。
@@ -215,7 +215,7 @@ git worktree remove --force ../pa-base-check
 在 `Failed to set up the Python kernel runtime.` 之后接 `{error:#}`，再加一段
 首次安装/中断升级说明；若 `packaged_runtime_dir()` 为 `None`（`:108-114`），
 还会追加 `The packaged prime-agent-runtime directory was not found (looked next
-to the executable at … and PI_PACKAGE_DIR); reinstall prime-agent …`。
+to the executable at … and PI_PACKAGE_DIR); reinstall mixin-agent …`。
 
 所以前缀分四类，别用一条规则去 grep：`map_err` 在调用点加的（`:234`/`:236`）、
 **无前缀**的（`:246`）、`unwritable_venv` 自带的 `cannot set up`（`:244`）、
@@ -298,7 +298,7 @@ schema/snapshot/uv 参数变了，或者 venv 里的 `rlm` / `dill` 已经损坏
 
 | 看到的文案 | 含义 | 处置 |
 | --- | --- | --- |
-| `Failed to set up … The packaged prime-agent-runtime directory was not found …` | 负载源码目录缺失或哈希失败，且找不到 packaged runtime（`:233-236`，追加句条件见 `:108-114`） | 确认 `prime-agent.exe` 旁边有 `prime-agent-runtime/`，或设 `PI_PACKAGE_DIR`；缺了就重装 |
+| `Failed to set up … The packaged prime-agent-runtime directory was not found …` | 负载源码目录缺失或哈希失败，且找不到 packaged runtime（`:233-236`，追加句条件见 `:108-114`） | 确认 `mixin-agent.exe` 旁边有 `prime-agent-runtime/`，或设 `PI_PACKAGE_DIR`；缺了就重装 |
 | `Failed to set up … cannot rebuild … {error}` | 锁建出来了，卡在清空目录 | 按 `{error}` 处理，最常见是停掉占用 venv 的实例 |
 | `Warning: Python skill … failed to install and will be unavailable`（warning，**无** `Failed to`） | 单个 skill 装失败，内核仍可用 | 查该 skill 的 `pyproject` 依赖；下次启动会重试 |
 | `cannot set up the Python kernel runtime: … is not writable by this user …`（**无** `Failed to`） | 锁都没建出来 | 改 venv 目录权限，或用 `PRIME_AGENT_KERNEL_VENV` 指到可写位置 |
@@ -328,7 +328,7 @@ disabled: …`（`mod.rs:203-206`）然后照常返回。
 **`remove_dir_all` 失败时的出口**：`mod.rs:284-289` 对**任何**失败都抛同一条
 错误，并把原始 `{error}` 一并带出：
 
-> cannot rebuild the kernel venv at {…}: {error}. Stop the prime-agent
+> cannot rebuild the kernel venv at {…}: {error}. Stop the mixin-agent
 > instance that is using it, then retry.
 
 **最常见**的成因是被运行中的 kernel 占用（`mod.rs:280-283` 的注释就点名
@@ -348,7 +348,7 @@ disabled: …`（`mod.rs:203-206`）然后照常返回。
 列表中**过滤掉**；`kernel_python_skills`（同文件 `:228-238`）再把剩下的转成
 `KernelPythonSkill` 交给 provisioner。**这一步只做过滤和转换，不安装任何包**。
 
-`prime-agent -p` 的 handler 由 `inline_subagent_wiring`
+`mixin-agent -p` 的 handler 由 `inline_subagent_wiring`
 （`crates/pa-cli/src/print_rlm.rs:232-244`）装配，它只调
 `register_agent_message_host_handlers`，而后者只注册
 `agent_message.list_agents` 与 `agent_message.send`
@@ -383,11 +383,11 @@ disabled: …`（`mod.rs:203-206`）然后照常返回。
 本机 `-p` 还观察到过无输出挂起（20 秒内 stdout/stderr 全空），原因未查清，
 这也是一条别拿 `-p` 做验收的理由。
 
-- 安装位置与启动器：由安装器决定；确保 PATH 上的 `prime-agent` 指向
+- 安装位置与启动器：由安装器决定；确保 PATH 上的 `mixin-agent` 指向
   `<install-dir>`。
 - 回滚：切回上一个要保留的源码提交并重新构建部署；版本号中的 `g<短 SHA>`
   指向该提交。
-- `updateGuard` 已写入 `settings.json` 时，`/update` 与 `prime-agent update`
+- `updateGuard` 已写入 `settings.json` 时，`/update` 与 `mixin-agent update`
   会被拦截；该 guard 挡不住上游安装器被直接运行，也不应被移除——否则
   `/update` 会下载官方包覆盖定制构建。
 

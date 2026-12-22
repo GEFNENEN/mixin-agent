@@ -28,7 +28,7 @@ impl SessionUi {
             // become the request.
             view.editor.set_text(&format!("{text} "));
             self.note(
-                "add your request after the skill, e.g. /skill:prime-agent-release make a release of PR #2731",
+                "add your request after the skill, e.g. /skill:my-skill make a release of PR #2731",
                 view,
             );
             return Ok(());
@@ -458,7 +458,7 @@ impl SessionUi {
             // takes effect on restart and nothing here blocks or tears
             // down; there is no busy guard to keep). The confirm carries
             // the preserve invariant: sessions and configuration
-            // (~/.prime/agent) are never touched.
+            // (~/.mixin-agent) are never touched.
             "update" => {
                 if !resolved.args.trim().is_empty() {
                     view.editor.set_text(text);
@@ -490,8 +490,8 @@ impl SessionUi {
                 // confirm renders each line truncated, never wrapped).
                 view.overlay = Some(Overlay::Confirm {
                     panel: crate::confirm::ConfirmPanel::yes_no(
-                        "Update Prime Agent",
-                        "Update installs the latest Prime Agent build;\nyour sessions and configuration (~/.prime/agent) are never touched.\n\nThe update runs in the background — restart prime-agent after it\nfinishes to run the new build.",
+                        "Update Mixin Agent",
+                        "Update installs the latest Mixin Agent build;\nyour sessions and configuration (~/.mixin-agent) are never touched.\n\nThe update runs in the background — restart mixin-agent after it\nfinishes to run the new build.",
                     ),
                     pending: PendingConfirm::Update,
                 });

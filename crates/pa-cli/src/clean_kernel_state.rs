@@ -1,4 +1,4 @@
-//! `prime-agent clean-kernel-state`: delete stale `kernel-state` snapshot
+//! `mixin-agent clean-kernel-state`: delete stale `kernel-state` snapshot
 //! files from the session artifacts tree.
 //!
 //! A session's kernel namespace snapshot lives in its artifact directory as

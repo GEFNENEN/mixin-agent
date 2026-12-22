@@ -481,7 +481,7 @@ pub fn swarm_board_path_with_header(
 
 /// Ephemeral tree-scoped board path for `--no-session` trees (which have no
 /// durable session file). One dedicated temp subdirectory per tree — named
-/// for the current user (the daemon socket dir's `prime-agent-<uid>`
+/// for the current user (the daemon socket dir's `mixin-agent-<uid>`
 /// shape, so users on a shared machine never collide on or contend for one
 /// board directory) and a sanitized tree id (a `UUIDv7` session id, so the
 /// name is not guessable) — keeps the board JSON, lock sidecar, and atomic
@@ -505,9 +505,9 @@ pub fn ephemeral_swarm_board_path(tree_id: &str) -> PathBuf {
     #[cfg(not(unix))]
     let user = "user".to_string();
     let dir_name = if safe_id.is_empty() {
-        format!("prime-agent-board-{user}")
+        format!("mixin-agent-board-{user}")
     } else {
-        format!("prime-agent-board-{user}-{safe_id}")
+        format!("mixin-agent-board-{user}-{safe_id}")
     };
     std::env::temp_dir()
         .join(dir_name)

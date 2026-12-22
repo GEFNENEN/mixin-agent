@@ -1,6 +1,9 @@
-//! TS shutdown admission keeps old clients from relaunching a competing
-//! supervisor while the Rust coordinator restores their socket. The record
-//! and empty `.guard` directory follow shipped proper-lockfile clients.
+//! Shutdown admission (the TS client-compatible lease format) keeps old
+//! clients from relaunching a competing supervisor while the Rust coordinator
+//! restores their socket. The record lives in this product's supervisor
+//! registries (`~/.mixin-agent/supervisor-owners` and the Unix socket dir);
+//! the record and empty `.guard` directory follow shipped proper-lockfile
+//! clients.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -23,13 +26,23 @@ impl Admission {
         } else {
             let home =
                 pa_types::platform::home_dir().context("resolve supervisor registry home")?;
-            vec![
-                home.join(".prime/supervisor-owners"),
-                pa_daemon::socket::default_daemon_socket_path()
-                    .parent()
-                    .context("resolve legacy supervisor registry")?
-                    .join("supervisor-owners"),
-            ]
+            let directories = vec![home
+                .join(pa_types::platform::dirs::CONFIG_DIR_NAME)
+                .join("supervisor-owners")];
+            // The socket-scoped registry lives beside the Unix socket; the
+            // Windows pipe namespace has no directory to hold it.
+            #[cfg(unix)]
+            let directories = {
+                let mut directories = directories;
+                directories.push(
+                    pa_daemon::socket::default_daemon_socket_path()
+                        .parent()
+                        .context("resolve socket supervisor registry")?
+                        .join("supervisor-owners"),
+                );
+                directories
+            };
+            directories
         };
         directories.sort();
         directories.dedup();
@@ -223,6 +236,50 @@ mod tests {
         };
         admission.release().await.unwrap();
         assert_eq!(read_record(&path).unwrap(), Some(successor));
+    }
+
+    /// Restores the named environment variables on drop (including a panic).
+    struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (key, value) in self.0.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    /// The admission registries follow this product's identity: the home
+    /// registry is `~/.mixin-agent/supervisor-owners` (never the TypeScript
+    /// product's `~/.prime/supervisor-owners`), and the Windows pipe namespace
+    /// contributes no directory of its own.
+    #[test]
+    fn directories_use_the_mixin_agent_home_and_never_the_prime_one() {
+        let _env = crate::config::env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let saved = ["HOME", "USERPROFILE", REGISTRY_OVERRIDE]
+            .into_iter()
+            .map(|key| (key, std::env::var_os(key)))
+            .collect::<Vec<_>>();
+        let _restore = EnvRestore(saved);
+        std::env::remove_var(REGISTRY_OVERRIDE);
+        std::env::set_var("HOME", home.path());
+        std::env::set_var("USERPROFILE", home.path());
+        let directories = Admission::directories().unwrap();
+        let expected_home = home.path().join(".mixin-agent").join("supervisor-owners");
+        let mut expected = vec![expected_home];
+        #[cfg(unix)]
+        expected.push(
+            pa_daemon::socket::default_daemon_socket_path()
+                .parent()
+                .unwrap()
+                .join("supervisor-owners"),
+        );
+        expected.sort();
+        assert_eq!(directories, expected);
     }
 
     #[tokio::test]

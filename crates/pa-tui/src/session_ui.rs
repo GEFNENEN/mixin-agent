@@ -119,7 +119,7 @@ const EXIT_STATS_TIMEOUT_MS: u64 = 500;
 
 /// Ban-risk warning a completed Anthropic subscription login shows once
 /// per session; the settings toggle `warnings.anthropicExtraUsage` gates it.
-const ANTHROPIC_SUBSCRIPTION_AUTH_WARNING: &str = "Anthropic subscription auth is active. Usage draws from your plan limits, but Prime Agent identifies as Claude Code and this may violate Anthropic's terms — your account can be restricted or banned. An Anthropic API key avoids the risk. Manage usage at https://claude.ai/settings/usage.";
+const ANTHROPIC_SUBSCRIPTION_AUTH_WARNING: &str = "Anthropic subscription auth is active. Usage draws from your plan limits, but Mixin Agent identifies as Claude Code and this may violate Anthropic's terms — your account can be restricted or banned. An Anthropic API key avoids the risk. Manage usage at https://claude.ai/settings/usage.";
 
 /// A landed `get_commands` refresh: the session's `skill:` commands for
 /// the autocomplete provider; an older refresh never applies.
@@ -620,10 +620,8 @@ impl SessionUi {
         tokio::time::timeout(timeout, self.client.request_ok(command))
             .await
             .map_err(|_| {
-                anyhow!(
-                    "timed out after {}ms waiting for the Prime Agent daemon response",
-                    timeout.as_millis()
-                )
+                let millis = timeout.as_millis();
+                anyhow!("timed out after {millis}ms waiting for the Mixin Agent daemon response")
             })?
     }
 

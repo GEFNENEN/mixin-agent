@@ -8,7 +8,7 @@ use pa_perf::corpus::{self, CacheMode, CorpusOptions, Profile};
 use pa_perf::report::{self, Baseline};
 
 #[derive(Parser)]
-#[command(name = "pa-perf", about = "prime-agent performance tooling", version)]
+#[command(name = "pa-perf", about = "mixin-agent performance tooling", version)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -79,7 +79,7 @@ struct CorpusArgs {
 #[derive(clap::Args)]
 struct BenchArgs {
     /// The release binary under test.
-    #[arg(long, default_value = "target/release/prime-agent")]
+    #[arg(long, default_value = "target/release/mixin-agent")]
     binary: PathBuf,
     /// The corpus root (holds corpus.json).
     #[arg(long)]
@@ -101,7 +101,7 @@ struct BenchArgs {
 #[derive(clap::Args)]
 struct RunArgs {
     /// The release binary under test.
-    #[arg(long, default_value = "target/release/prime-agent")]
+    #[arg(long, default_value = "target/release/mixin-agent")]
     binary: PathBuf,
     /// The named corpus profile for both generated corpora.
     #[arg(long, value_enum, default_value_t = Profile::Small)]

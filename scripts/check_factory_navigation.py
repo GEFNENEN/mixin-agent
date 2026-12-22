@@ -209,7 +209,7 @@ def observe(binary, root, observed):
         observed['stop_navigation_seconds'] = time.monotonic() - started
         assert observed['stop_navigation_seconds'] < 3, 'child stop blocked the UI until its timeout'
         snap('child_stop_timeout_survives_page_close', lambda text:
-             'timed out waiting for the Prime Agent daemon response' in text
+             'timed out waiting for the Mixin Agent daemon response' in text
              and RUN_PAGE not in text)
         assert not server.prompts, 'navigation submitted a prompt'
         assert all(c.get('action') in ('graph', 'watch', 'library', 'overview') for c in server.commands

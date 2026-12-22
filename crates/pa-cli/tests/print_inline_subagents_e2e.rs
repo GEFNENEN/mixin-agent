@@ -50,8 +50,8 @@ impl PrintLane {
             return explicit;
         }
         let candidate = PathBuf::from(std::env::var("HOME").map_or_else(
-            |_| "/home/ubuntu/.prime/agent/kernel-venv/bin/python".to_string(),
-            |home| format!("{home}/.prime/agent/kernel-venv/bin/python"),
+            |_| "/home/ubuntu/.mixin-agent/kernel-venv/bin/python".to_string(),
+            |home| format!("{home}/.mixin-agent/kernel-venv/bin/python"),
         ));
         assert!(
             candidate.exists(),
@@ -72,7 +72,7 @@ impl PrintLane {
         kernel_python: &Path,
         env_extra: &[(&str, &str)],
     ) -> (std::process::Command, PathBuf, PathBuf) {
-        let bin = env!("CARGO_BIN_EXE_prime-agent");
+        let bin = env!("CARGO_BIN_EXE_mixin-agent");
         // This test explicitly selects its interpreter, which supplies the
         // checkout's skills without relying on the product's inherited env.
         let skills = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills");
@@ -1873,7 +1873,7 @@ fn print_no_session_inline_subagents_share_and_remove_the_ephemeral_board() {
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("prime-agent-board-"))
+                .is_some_and(|name| name.starts_with("mixin-agent-board-"))
         })
         .collect();
     assert!(

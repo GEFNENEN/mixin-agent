@@ -165,10 +165,8 @@ pub fn already_active_error(holder: &SessionHolder, session_path: &Path) -> Stri
         let _ = write!(identity, " \u{b7} model {model}");
     }
     lines.push(identity);
-    lines.push(format!(
-        "Attach to it instead: prime-agent {}",
-        quoted_resume_arg(&holder.id)
-    ));
+    let resume = quoted_resume_arg(&holder.id);
+    lines.push(format!("Attach to it instead: mixin-agent {resume}"));
     lines.push("Or wait: the file unlocks when that session exits.".to_string());
     lines.join("\n")
 }
@@ -195,13 +193,13 @@ pub fn decorate_interactive_refusal(
             if let Some(model) = &h.model {
                 let _ = write!(identity, " \u{b7} model {model}");
             }
+            let resume = quoted_resume_arg(&h.id);
             format!(
-                "{identity} \u{b7} Attach instead: prime-agent {} \u{b7} The file unlocks when that session exits",
-                quoted_resume_arg(&h.id)
+                "{identity} \u{b7} Attach instead: mixin-agent {resume} \u{b7} The file unlocks when that session exits"
             )
         }
         None if owner.starts_with("another process") => format!(
-            "The holder is {owner} \u{b7} It unlocks when that process exits \u{b7} Browse live sessions: prime-agent agents"
+            "The holder is {owner} \u{b7} It unlocks when that process exits \u{b7} Browse live sessions: mixin-agent agents"
         ),
         // A session-id holder the roster cannot see: "retry shortly" would be a false promise — no
         // worker on THIS daemon will ever answer that id — so the guidance names what the holder
@@ -280,7 +278,7 @@ mod tests {
             file.display()
         )));
         assert!(text.contains("Holder: session holder-1 \u{201c}lane work\u{201d} \u{b7} cwd /w"));
-        assert!(text.contains("Attach to it instead: prime-agent --resume 'holder-1'"));
+        assert!(text.contains("Attach to it instead: mixin-agent --resume 'holder-1'"));
         assert!(text.contains("the file unlocks when that session exits"));
     }
 
@@ -294,7 +292,7 @@ mod tests {
         };
         let text = already_active_error(&holder, Path::new("/s/a.jsonl"));
         assert!(text.contains(
-            "Holder: session live-9\nAttach to it instead: prime-agent --resume 'live-9'"
+            "Holder: session live-9\nAttach to it instead: mixin-agent --resume 'live-9'"
         ));
     }
 
@@ -407,7 +405,7 @@ mod decorate_tests {
             "{text}"
         );
         assert!(
-            text.contains("Attach instead: prime-agent --resume 'abc123'"),
+            text.contains("Attach instead: mixin-agent --resume 'abc123'"),
             "{text}"
         );
     }
@@ -508,7 +506,7 @@ mod decorate_tests {
             text.contains("The holder is another process (pid 42)"),
             "{text}"
         );
-        assert!(text.contains("prime-agent agents"), "{text}");
+        assert!(text.contains("mixin-agent agents"), "{text}");
     }
 }
 

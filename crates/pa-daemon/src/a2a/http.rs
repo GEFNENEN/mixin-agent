@@ -298,7 +298,7 @@ fn digest(value: &str) -> [u8; 32] {
 
 fn agent_card(url: &str, product_version: &str) -> Value {
     json!({
-        "name": "Prime Agent",
+        "name": "Mixin Agent",
         "description": "A general-purpose coding and research agent driven over A2A.",
         "supportedInterfaces": [{
             "url": url,
@@ -319,7 +319,7 @@ fn agent_card(url: &str, product_version: &str) -> Value {
         "defaultOutputModes": [OUTPUT_MODE],
         "skills": [{
             "id": "prime-agent",
-            "name": "Prime Agent",
+            "name": "Mixin Agent",
             "description": "Conversation, tool use, and multi-step coding and research tasks.",
             "tags": ["agent", "coding"],
         }],

@@ -16,7 +16,7 @@ async fn assert_prompt_case(case: PromptCase) {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().join("project");
         let agent_dir = tmp.path().join("agent");
-        std::fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
+        std::fs::create_dir_all(cwd.join(".mixin-agent")).unwrap();
         std::fs::create_dir_all(&agent_dir).unwrap();
         std::fs::write(cwd.join("AGENTS.md"), "PROJECT_CONTEXT_SENTINEL").unwrap();
         std::fs::write(agent_dir.join("AGENTS.md"), "GLOBAL_CONTEXT_SENTINEL").unwrap();
@@ -27,7 +27,7 @@ async fn assert_prompt_case(case: PromptCase) {
             std::fs::write(agent_dir.join("APPEND_SYSTEM.md"), content).unwrap();
         }
         if let Some(content) = case.project {
-            std::fs::write(cwd.join(".prime/agent/APPEND_SYSTEM.md"), content).unwrap();
+            std::fs::write(cwd.join(".mixin-agent").join("APPEND_SYSTEM.md"), content).unwrap();
         }
         let model = Model {
             id: "m".into(),
@@ -69,7 +69,7 @@ async fn assert_prompt_case(case: PromptCase) {
         if case.custom_system {
             assert!(prompt.starts_with("CUSTOM_SYSTEM_SENTINEL"));
         } else {
-            assert!(prompt.starts_with("# prime-agent harness"));
+            assert!(prompt.starts_with("# mixin-agent harness"));
         }
         for context in ["PROJECT_CONTEXT_SENTINEL", "GLOBAL_CONTEXT_SENTINEL"] {
             assert_eq!(prompt.matches(context).count(), 1);

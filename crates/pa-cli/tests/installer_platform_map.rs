@@ -78,24 +78,24 @@ fn map_row(output: &Output) -> String {
 #[test]
 fn the_uname_map_resolves_the_published_platforms() {
     let cases = [
-        ("Darwin", "arm64", "darwin-arm64|no|prime-agent"),
-        ("Darwin", "x86_64", "darwin-x64|no|prime-agent"),
-        ("Linux", "x86_64", "linux-x64|no|prime-agent"),
-        ("Linux", "aarch64", "linux-arm64|no|prime-agent"),
+        ("Darwin", "arm64", "darwin-arm64|no|mixin-agent"),
+        ("Darwin", "x86_64", "darwin-x64|no|mixin-agent"),
+        ("Linux", "x86_64", "linux-x64|no|mixin-agent"),
+        ("Linux", "aarch64", "linux-arm64|no|mixin-agent"),
         (
             "MINGW64_NT-10.0-19045",
             "x86_64",
-            "win32-x64|yes|prime-agent.exe",
+            "win32-x64|yes|mixin-agent.exe",
         ),
         (
             "MSYS_NT-10.0-19045",
             "x86_64",
-            "win32-x64|yes|prime-agent.exe",
+            "win32-x64|yes|mixin-agent.exe",
         ),
         (
             "CYGWIN_NT-10.0-19045",
             "x86_64",
-            "win32-x64|yes|prime-agent.exe",
+            "win32-x64|yes|mixin-agent.exe",
         ),
     ];
     for (os, arch, expected) in cases {
@@ -168,10 +168,10 @@ fn install_ps1_carries_the_windows_contract() {
         text.contains("$ReleaseChannelDefault = '"),
         "the channel-default line the publish stamps must exist"
     );
-    // The same layout as install-rust.sh (share\prime-agent + bin):
+    // The same layout as install-rust.sh (share\mixin-agent + bin):
     // the two routes must interoperate on one install.
     assert!(
-        text.contains("share\\prime-agent") && text.contains("prime-agent.exe"),
+        text.contains("share\\mixin-agent") && text.contains("mixin-agent.exe"),
         "the ps1 publishes the same payload layout with the .exe name"
     );
     // The marker write: the same ownership proof the sh installer writes
@@ -341,7 +341,7 @@ fn install_ps1_names_the_dll_not_found_failure_honestly() {
 /// Windows HAS a canonical user-PATH setting (the registry's User scope,
 /// no admin needed), so the installer ADDS the launcher's bin dir there
 /// itself: idempotent (appended only when the entry is absent, never
-/// duplicated), mirrored into the CURRENT session so `prime-agent` works
+/// duplicated), mirrored into the CURRENT session so `mixin-agent` works
 /// in the same console immediately, and the printed hint says a NEW
 /// terminal gets it automatically instead of telling the user to go edit
 /// the registry by hand.
@@ -414,11 +414,12 @@ fn install_ps1_adds_bin_to_the_user_path_and_the_session_path() {
             "the PATH add's discipline is session first, then the durable user write: {markers:?}"
         );
     }
-    // The printed note never tells the user to edit their own PATH by hand
-    // anymore: the installer did it.
+    // The success path reports the persisted entry (the new-terminal hint
+    // above); the hand-edit fallback only names the exact entry to add when
+    // the registry write failed.
     assert!(
-        !section.contains("add it for the prime-agent command"),
-        "the PATH note must not tell the user to edit their own PATH by hand"
+        section.contains("to add it by hand, put this entry on the user PATH:"),
+        "the failure fallback still names the exact entry to add by hand"
     );
     // The flattened write route is gone: SetEnvironmentVariable turns a
     // REG_EXPAND_SZ Path into plain REG_SZ with this run's expansion frozen
@@ -655,7 +656,7 @@ fn install_ps1_runs_a_step_ledger_and_its_own_download_progress() {
 /// uv when it is missing (the astral one-liner with the destination
 /// passed explicitly via `UV_INSTALL_DIR`, the fetch and the script run
 /// checked SEPARATELY so a dead network cannot masquerade as success) and
-/// then pre-warms the kernel (`prime-agent --prime-agent-bootstrap`); the
+/// then pre-warms the kernel (`mixin-agent --prime-agent-bootstrap`); the
 /// ps1 only printed a note. The ps1 mirrors the whole flow: the astral
 /// installer is FETCHED (into a file, checked non-empty), RUN with
 /// `UV_INSTALL_DIR` set explicitly, and its verdict is never trusted - the

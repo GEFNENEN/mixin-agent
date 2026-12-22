@@ -377,7 +377,7 @@ pub struct StopHookSettings {
 /// self-update install surface refuse to run (a build carrying local
 /// patches an upstream update would overwrite). A present key holds
 /// updates unless `"hold": false`; `message` replaces the refusal text.
-/// `prime-agent update --check` keeps working — the hold refuses installs,
+/// `mixin-agent update --check` keeps working — the hold refuses installs,
 /// never the availability report.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -410,7 +410,7 @@ impl UpdateGuardSettings {
 fn default_update_guard_message() -> String {
     "Updates are held by the updateGuard setting: this build carries local patches that an \
      update would overwrite. Remove the updateGuard key (or set \"hold\": false) to allow \
-     updates; `prime-agent update --check` still reports new versions."
+     updates; `mixin-agent update --check` still reports new versions."
         .to_string()
 }
 

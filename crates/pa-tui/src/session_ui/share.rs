@@ -72,7 +72,7 @@ impl SessionUi {
         match outcome {
             Ok(version) => {
                 self.note(
-                    &format!("updated to {version} — restart prime-agent to run it"),
+                    &format!("updated to {version} — restart mixin-agent to run it"),
                     view,
                 );
             }
@@ -510,8 +510,8 @@ impl SessionUi {
         // The temp export `gh` uploads, in a dir of its own: concurrent
         // shares must never upload or delete each other's export. The file
         // keeps its `session.html` name (the gist's file name).
-        let tmp_dir =
-            std::env::temp_dir().join(format!("prime-agent-share-{}", uuid::Uuid::new_v4()));
+        let share_id = uuid::Uuid::new_v4();
+        let tmp_dir = std::env::temp_dir().join(format!("mixin-agent-share-{share_id}"));
         if let Err(error) = std::fs::create_dir(&tmp_dir) {
             self.error_row(&format!("Failed to export session: {error}"), view);
             return Ok(());

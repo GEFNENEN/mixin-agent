@@ -162,7 +162,7 @@ fn dirty_tree_does_not_change_capture() {
 
 /// Byte-parity pin: a session header captured by the installed TS binary (0.9.5) in a fixture repo
 /// parses into the same Rust git context, wire shape included. The line below is the verbatim first
-/// line of `~/.prime/sessions/<id>.jsonl` produced by `prime-agent -p --session-dir ... "say hi"`
+/// line of `~/.mixin-agent/sessions/<id>.jsonl` produced by `mixin-agent -p --session-dir ... "say hi"`
 /// in that repo (the header is written before any model call).
 #[test]
 fn ts_binary_session_header_round_trips() {

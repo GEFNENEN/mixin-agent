@@ -1,6 +1,6 @@
 //! `PackageManager`: install/remove/list/update of package sources against
 //! the settings store. `user` installs into the agent directory and global
-//! npm root; `project` into `.prime/agent` and the project npm prefix;
+//! npm root; `project` into `.mixin-agent` and the project npm prefix;
 //! local sources bind by path, persisted relative to their settings base.
 
 use std::path::{Path, PathBuf};
@@ -434,7 +434,7 @@ impl PackageManager {
 
     pub(super) fn base_dir_for_scope(&self, scope: SourceScope) -> PathBuf {
         match scope {
-            SourceScope::Project => self.cwd.join(super::CONFIG_DIR_NAME),
+            SourceScope::Project => self.cwd.join(crate::settings::CONFIG_DIR_NAME),
             SourceScope::User => self.agent_dir.clone(),
             SourceScope::Temporary => self.cwd.clone(),
         }
@@ -822,10 +822,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            project["packages"],
-            serde_json::json!(["../../project-pkg"])
-        );
+        assert_eq!(project["packages"], serde_json::json!(["../project-pkg"]));
         // Global settings are never created by a project-scoped install.
         assert!(!dir.path().join("agent").join("settings.json").exists());
 

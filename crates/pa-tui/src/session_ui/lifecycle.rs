@@ -301,11 +301,11 @@ impl SessionUi {
                 // A supervisor that kept serving (an abandoned update) names no update.
                 _ => view.push_entry(crate::chat::ChatEntry::Status {
                     text: if update_id.is_empty() {
-                        "Reconnected to Prime Agent — your session and queued work resumed."
+                        "Reconnected to Mixin Agent — your session and queued work resumed."
                             .to_string()
                     } else {
                         format!(
-                            "Reconnected to Prime Agent (update {update_id}) — your session and queued work resumed."
+                            "Reconnected to Mixin Agent (update {update_id}) — your session and queued work resumed."
                         )
                     },
                     kind: crate::chat::StatusKind::Info,

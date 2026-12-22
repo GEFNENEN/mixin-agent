@@ -49,7 +49,7 @@ use pa_tui::interactive::{
 use serde_json::{json, Map, Value};
 
 /// The daemon supervisor spawned as the freshly-built binary
-/// (`CARGO_BIN_EXE_prime-agent --mode daemon`).
+/// (`CARGO_BIN_EXE_mixin-agent --mode daemon`).
 struct Supervisor {
     child: Child,
     socket: PathBuf,
@@ -113,10 +113,8 @@ fn daemon_endpoint(dir: &Path) -> PathBuf {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|stamp| stamp.as_nanos())
             .unwrap_or_default();
-        PathBuf::from(format!(
-            r"\\.\pipe\prime-agent-triage-{}-{unique}",
-            std::process::id()
-        ))
+        let pid = std::process::id();
+        PathBuf::from(format!(r"\\.\pipe\mixin-agent-triage-{pid}-{unique}"))
     }
 }
 
@@ -127,7 +125,7 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     let socket = daemon_endpoint(dir);
     let agent_dir = dir.join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_prime-agent"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mixin-agent"));
     command
         .args(["--mode", "daemon", "--daemon-socket"])
         .arg(&socket)
@@ -178,7 +176,7 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
             Ok(())
         });
     }
-    let child = command.spawn().expect("spawn prime-agent --mode daemon");
+    let child = command.spawn().expect("spawn mixin-agent --mode daemon");
     Supervisor { child, socket }
 }
 

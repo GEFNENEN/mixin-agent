@@ -281,7 +281,7 @@ class HarnessStateTest(unittest.TestCase):
             rlm_package, "host_request_sync", package_harness_host_unavailable
         ):
             state = HarnessState(Path(temp_dir) / "harness_state.json")
-            with self.assertRaisesRegex(ValueError, "factory entries need a Prime Agent session"):
+            with self.assertRaisesRegex(ValueError, "factory entries need a Mixin Agent session"):
                 state.create_factory("Sweep", "No host.", id="sweep", dag=FACTORY_DAG)
             self.assertIsNone(state.get("factory", "sweep"))
 
@@ -1864,7 +1864,7 @@ class HarnessRefinementsSettingTests(unittest.TestCase):
     def test_project_settings_cannot_override_the_global_master_switch(self):
         with tempfile.TemporaryDirectory() as tmp:
             agent_dir = Path(tmp) / "agent"
-            project_dir = Path(tmp) / "project" / ".prime" / "agent"
+            project_dir = Path(tmp) / "project" / ".mixin-agent"
             agent_dir.mkdir()
             project_dir.mkdir(parents=True)
             (agent_dir / "settings.json").write_text('{"harnessRefinements":false}')

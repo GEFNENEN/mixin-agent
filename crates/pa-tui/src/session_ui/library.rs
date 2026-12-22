@@ -251,7 +251,7 @@ impl super::SessionUi {
     }
 
     /// Fire the open path's list fetch (the heartbeat refresh's shape,
-    /// one-shot: the library changes only through `prime-agent factory
+    /// one-shot: the library changes only through `mixin-agent factory
     /// import | export`, so an open refetches rather than a standing
     /// poll). The reply lands through the run loop's channel; a stale
     /// epoch (a later open already fired) drops at fold time.
@@ -334,7 +334,7 @@ impl super::SessionUi {
                 Err(_) => LibraryUpdate::OverviewError {
                     session: active_session_id,
                     epoch,
-                    message: "timed out waiting for the Prime Agent daemon response".to_string(),
+                    message: "timed out waiting for the Mixin Agent daemon response".to_string(),
                 },
             };
             let _ = tx.send(update);

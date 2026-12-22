@@ -6,7 +6,7 @@ use std::process::Command;
 
 #[test]
 fn missing_home_reports_agent_directory_requirement_without_a_panic() {
-    let output = Command::new(env!("CARGO_BIN_EXE_prime-agent"))
+    let output = Command::new(env!("CARGO_BIN_EXE_mixin-agent"))
         .arg("config")
         .env_remove("HOME")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
@@ -20,7 +20,7 @@ fn missing_home_reports_agent_directory_requirement_without_a_panic() {
     );
     assert!(!stderr.contains("panicked"), "unexpected panic: {stderr}");
 
-    let help = Command::new(env!("CARGO_BIN_EXE_prime-agent"))
+    let help = Command::new(env!("CARGO_BIN_EXE_mixin-agent"))
         .arg("--help")
         .env_remove("HOME")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
@@ -29,7 +29,7 @@ fn missing_home_reports_agent_directory_requirement_without_a_panic() {
     assert!(help.status.success(), "help should not require a home");
 
     for args in [["help", "package"], ["package", "--help"]] {
-        let help = Command::new(env!("CARGO_BIN_EXE_prime-agent"))
+        let help = Command::new(env!("CARGO_BIN_EXE_mixin-agent"))
             .args(args)
             .env_remove("HOME")
             .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
@@ -42,7 +42,7 @@ fn missing_home_reports_agent_directory_requirement_without_a_panic() {
         );
     }
 
-    let package = Command::new(env!("CARGO_BIN_EXE_prime-agent"))
+    let package = Command::new(env!("CARGO_BIN_EXE_mixin-agent"))
         .args(["package", "list"])
         .env_remove("HOME")
         .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
@@ -57,7 +57,7 @@ fn missing_home_reports_agent_directory_requirement_without_a_panic() {
 fn the_machine_command_hint_names_a_real_factory_command() {
     let home = tempfile::tempdir().unwrap();
     let hint_for = |args: &[&str]| {
-        let output = Command::new(env!("CARGO_BIN_EXE_prime-agent"))
+        let output = Command::new(env!("CARGO_BIN_EXE_mixin-agent"))
             .args(args)
             .env("HOME", home.path())
             .env_remove("PRIME_AGENT_CODING_AGENT_DIR")
@@ -70,10 +70,10 @@ fn the_machine_command_hint_names_a_real_factory_command() {
     for (args, hint) in [
         (
             &["machine", "validate", "some/dir"][..],
-            "Use \"prime-agent factory import <path>\"; it validates the machine before importing it.",
+            "Use \"mixin-agent factory import <path>\"; it validates the machine before importing it.",
         ),
-        (&["machine", "list"][..], "Use \"prime-agent factory list\"."),
-        (&["machine", "run", "x"][..], "Use \"prime-agent factory\"."),
+        (&["machine", "list"][..], "Use \"mixin-agent factory list\"."),
+        (&["machine", "run", "x"][..], "Use \"mixin-agent factory\"."),
     ] {
         let stderr = hint_for(args);
         assert!(stderr.contains(hint), "{args:?}: {stderr}");

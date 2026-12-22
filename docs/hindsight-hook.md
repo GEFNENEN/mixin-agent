@@ -9,20 +9,11 @@ restores the same two behaviors without Node:
   knowledge-page roster.
 - **stop**: writes the run's new turns back into the session document.
 
-The prompt and stop commands are hidden `prime-agent` subcommands that
-speak the existing `turnHook` / `stopHook` stdin/stdout contracts. No
-session-engine change is needed.
+The prompt and stop commands are hidden `mixin-agent` subcommands that speak the existing `turnHook` / `stopHook` stdin/stdout contracts. No session-engine change is needed.
 
-A third hidden command, `prime-agent hindsight-hook seed <cwd>`, is the
-detached cold-start worker. The prompt hook starts it at most once per session
-and seed trigger version when `autoSeed` is enabled; it reads no stdin, writes
-no stdout, and exits 0 on every failure. The worker is deliberately outside the user
-turn: a cold repository can spend minutes on its first Git seed and survey,
-and the prompt hook must still return inside its normal budget.
+A third hidden command, `mixin-agent hindsight-hook seed <cwd>`, is the detached cold-start worker. The prompt hook starts it at most once per session and seed trigger version when `autoSeed` is enabled; it reads no stdin, writes no stdout, and exits 0 on every failure. The worker is deliberately outside the user turn: a cold repository can spend minutes on its first Git seed and survey, and the prompt hook must still return inside its normal budget.
 
-The roster names pages only. This bridge registers no Hindsight MCP tools, so
-opening a roster page requires a separately configured Hindsight MCP server.
-The default cadence stays at 10 turns; `0` disables the roster.
+The roster names pages only. This bridge registers no Hindsight MCP tools, so opening a roster page requires a separately configured Hindsight MCP server. The default cadence stays at 10 turns; `0` disables the roster.
 
 ## Wiring
 
@@ -31,11 +22,11 @@ binary that runs the session; on Windows quote it inside the JSON string):
 
 ```json
 "turnHook": {
-  "command": "\"C:\\path\\to\\prime-agent.exe\" hindsight-hook prompt",
+  "command": "\"C:\\path\\to\\mixin-agent.exe\" hindsight-hook prompt",
   "timeoutMs": 30000
 },
 "stopHook": {
-  "command": "\"C:\\path\\to\\prime-agent.exe\" hindsight-hook stop",
+  "command": "\"C:\\path\\to\\mixin-agent.exe\" hindsight-hook stop",
   "timeoutMs": 70000
 },
 ```

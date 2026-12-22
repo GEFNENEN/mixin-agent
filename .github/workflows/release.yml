@@ -319,18 +319,18 @@ jobs:
         run: >-
           cargo-zigbuild rustc --release --locked
           --target ${{ matrix.target }}.2.17 -j 4
-          -p pa-cli --bin prime-agent
+          -p pa-cli --bin mixin-agent
           -- -C link-arg=-Wl,--build-id=sha1
       - name: "Livecheck gate: --version prints the release version"
         run: |
           set -euo pipefail
-          bin="target/${{ matrix.target }}/release/prime-agent"
+          bin="target/${{ matrix.target }}/release/mixin-agent"
           out="$("${bin}" --version)"
           [[ "${out}" == "${RELEASE_VERSION}" ]] || { echo "binary reports '${out}', expected '${RELEASE_VERSION}'"; exit 1; }
       - name: "GLIBC baseline gate: no symbols above GLIBC_2.17"
         run: |
           set -euo pipefail
-          bin="target/${{ matrix.target }}/release/prime-agent"
+          bin="target/${{ matrix.target }}/release/mixin-agent"
           syms="$(objdump -T "${bin}" | grep -o 'GLIBC_[0-9.]*' || true)"
           if [ -z "${syms}" ]; then
             echo "::error::could not inspect ${bin} with objdump (no GLIBC symbols found) - refusing to pass the gate without evidence"
@@ -359,7 +359,7 @@ jobs:
             --repo-root . \
             --version "${RELEASE_VERSION}" \
             --target "${{ matrix.target }}" \
-            --binary "target/${{ matrix.target }}/release/prime-agent" \
+            --binary "target/${{ matrix.target }}/release/mixin-agent" \
             --catalog-assets "target/${{ matrix.target }}/catalog-assets" \
             --out-dir "target/${{ matrix.target }}/dist"
           cat "target/${{ matrix.target }}/dist/manifest.json"
@@ -414,11 +414,11 @@ jobs:
         with:
           key: ${{ matrix.target }}
       - name: Build (release, locked)
-        run: cargo build --release --locked --target ${{ matrix.target }} -j 4 -p pa-cli --bin prime-agent
+        run: cargo build --release --locked --target ${{ matrix.target }} -j 4 -p pa-cli --bin mixin-agent
       - name: "Livecheck gate: --version prints the release version"
         run: |
           set -euo pipefail
-          bin="target/${{ matrix.target }}/release/prime-agent"
+          bin="target/${{ matrix.target }}/release/mixin-agent"
           out="$("${bin}" --version)"
           [[ "${out}" == "${RELEASE_VERSION}" ]] || { echo "binary reports '${out}', expected '${RELEASE_VERSION}'"; exit 1; }
       - name: Generate bundled catalog assets (live catalog)
@@ -437,7 +437,7 @@ jobs:
             --repo-root . \
             --version "${RELEASE_VERSION}" \
             --target "${{ matrix.target }}" \
-            --binary "target/${{ matrix.target }}/release/prime-agent" \
+            --binary "target/${{ matrix.target }}/release/mixin-agent" \
             --catalog-assets "target/${{ matrix.target }}/catalog-assets" \
             --out-dir "target/${{ matrix.target }}/dist"
           cat "target/${{ matrix.target }}/dist/manifest.json"
@@ -496,12 +496,12 @@ jobs:
         env:
           RUSTFLAGS: -C target-feature=+crt-static
           CARGO_PROFILE_RELEASE_DEBUG: "0"
-        run: cargo build --release --locked --target ${{ matrix.target }} -j 4 -p pa-cli --bin prime-agent
+        run: cargo build --release --locked --target ${{ matrix.target }} -j 4 -p pa-cli --bin mixin-agent
       - name: "Livecheck gate: --version prints the release version"
         shell: bash
         run: |
           set -euo pipefail
-          bin="target/${{ matrix.target }}/release/prime-agent.exe"
+          bin="target/${{ matrix.target }}/release/mixin-agent.exe"
           out="$("${bin}" --version)"
           [[ "${out}" == "${RELEASE_VERSION}" ]] || { echo "binary reports '${out}', expected '${RELEASE_VERSION}'"; exit 1; }
       - name: Generate bundled catalog assets (live catalog)
@@ -522,7 +522,7 @@ jobs:
             --repo-root . \
             --version "${RELEASE_VERSION}" \
             --target "${{ matrix.target }}" \
-            --binary "target/${{ matrix.target }}/release/prime-agent.exe" \
+            --binary "target/${{ matrix.target }}/release/mixin-agent.exe" \
             --catalog-assets "target/${{ matrix.target }}/catalog-assets" \
             --out-dir "target/${{ matrix.target }}/dist"
           cat "target/${{ matrix.target }}/dist/manifest.json"

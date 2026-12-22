@@ -334,16 +334,14 @@ impl DaemonClient {
         )
         .await
         .map_err(|_| {
+            let socket = socket_path.display();
             anyhow!(
-                "Timed out after {CONNECT_TIMEOUT_MS}ms connecting to the Prime Agent daemon. Socket: {}.",
-                socket_path.display()
+                "Timed out after {CONNECT_TIMEOUT_MS}ms connecting to the Mixin Agent daemon. Socket: {socket}."
             )
         })?
         .with_context(|| {
-            format!(
-                "Failed to connect to the Prime Agent daemon. Socket: {}.",
-                socket_path.display()
-            )
+            let socket = socket_path.display();
+            format!("Failed to connect to the Mixin Agent daemon. Socket: {socket}.")
         })?;
 
         let (reader_half, writer_half) = connect.split();
@@ -422,9 +420,9 @@ impl DaemonClient {
             .await
             .map_err(|_| {
                 reader_task.abort();
+                let socket = socket_path.display();
                 anyhow!(
-                    "Timed out after {HELLO_TIMEOUT_MS}ms waiting for the Prime Agent daemon handshake. Socket: {}.",
-                    socket_path.display()
+                    "Timed out after {HELLO_TIMEOUT_MS}ms waiting for the Mixin Agent daemon handshake. Socket: {socket}."
                 )
             })?
             .map_err(|_| {
@@ -681,19 +679,18 @@ impl DaemonClient {
         self.writer
             .send(line)
             .map_err(|_| anyhow!("the daemon connection is closed"))?;
+        let socket = self.socket_path.display();
         match tokio::time::timeout(Duration::from_millis(timeout_ms), rx).await {
             Ok(Ok(result)) => result,
             // The reader task died before resolving this request: the
             // connection was already gone.
             Ok(Err(_)) => Err(anyhow!(
-                "Connection to the Prime Agent daemon closed. Socket: {}.",
-                self.socket_path.display()
+                "Connection to the Mixin Agent daemon closed. Socket: {socket}."
             )),
             Err(_) => {
                 self.shared.pending.lock().unwrap().remove(&id);
                 Err(anyhow!(
-                    "Timed out after {timeout_ms}ms waiting for the Prime Agent daemon response. Socket: {}.",
-                    self.socket_path.display()
+                    "Timed out after {timeout_ms}ms waiting for the Mixin Agent daemon response. Socket: {socket}."
                 ))
             }
         }

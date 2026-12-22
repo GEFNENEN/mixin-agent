@@ -26,11 +26,11 @@ def _env_int(name: str, default: int) -> int:
 
 
 def _agent_dir() -> Path:
-    """Resolve the Prime Agent config dir the same way the runtime does."""
+    """Resolve the Mixin Agent config dir the same way the runtime does."""
     raw = (
         os.environ.get("PRIME_AGENT_CODING_AGENT_DIR")
         or os.environ.get("PI_CODING_AGENT_DIR")
-        or str(Path.home() / ".prime" / "agent")
+        or str(Path.home() / ".mixin-agent")
     )
     return Path(raw).expanduser()
 
@@ -202,7 +202,7 @@ async def run(
             f"Web search is not set up yet: no {name} API key is configured.\n"
             "Tell the user how to enable it:\n"
             f"  1. Get a free API key at {signup_url} (sign up, copy the key).\n"
-            f"  2. In Prime Agent, run /mcp, choose \"{name} (web search)\", and paste the key.\n"
+            f"  2. In Mixin Agent, run /mcp, choose \"{name} (web search)\", and paste the key.\n"
             "Do not ask the user to set environment variables. Once the key is saved, web search works automatically."
         )
 

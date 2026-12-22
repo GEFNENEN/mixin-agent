@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{anyhow, Result};
+use pa_types::platform::dirs::CONFIG_DIR_NAME;
 use sha2::{Digest, Sha256};
 
 pub const AGENT_DIR_ENV: &str = "PRIME_AGENT_CODING_AGENT_DIR";
 pub const SESSION_DIR_ENV: &str = "PRIME_AGENT_SESSION_DIR";
-pub const CONFIG_DIR_NAME: &str = ".prime/agent";
 
 /// The home directory for state layout. Unresolvable home is an explicit
 /// error, not a degraded `/tmp` default: the daemon must refuse to start
@@ -39,7 +39,7 @@ pub fn expand_tilde(path: &str) -> Result<PathBuf> {
 }
 
 /// The agent state root: the `PRIME_AGENT_CODING_AGENT_DIR` override when
-/// set (tilde expanded), else `.prime/agent` under the home directory.
+/// set (tilde expanded), else `.mixin-agent` under the home directory.
 ///
 /// # Errors
 ///
@@ -185,7 +185,7 @@ mod tests {
     #[test]
     fn log_path_hashes_socket() {
         let path = daemon_log_path(
-            Path::new("/tmp/prime-agent-1/daemon.sock"),
+            Path::new("/tmp/mixin-agent-1/daemon.sock"),
             Path::new("/ad"),
         );
         assert!(path.starts_with("/ad/logs"));
@@ -195,7 +195,7 @@ mod tests {
             .to_string_lossy()
             .contains("daemon.sock."));
         let other = daemon_log_path(
-            Path::new("/tmp/prime-agent-2/daemon.sock"),
+            Path::new("/tmp/mixin-agent-2/daemon.sock"),
             Path::new("/ad"),
         );
         assert_ne!(path, other);

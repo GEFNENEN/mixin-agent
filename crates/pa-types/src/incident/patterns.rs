@@ -1,11 +1,12 @@
 //! The TS log-message regexes (src/cli/incident.ts) the classifier
-//! matches against, kept 1:1 with their TypeScript sources.
+//! matches against, kept 1:1 with their TypeScript sources (the worker-socket
+//! pattern also accepts the fork's `mixin-agent` prefix).
 
 use regex::Regex;
 use std::sync::LazyLock;
 
 pub(super) static WORKER_SOCKET: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:prime-agent-)?worker-[0-9a-f]+-([0-9a-f]{12})(?:\.sock)?$")
+    Regex::new(r"^(?:(?:prime-agent|mixin-agent)-)?worker-[0-9a-f]+-([0-9a-f]{12})(?:\.sock)?$")
         .expect("valid worker socket pattern")
 });
 

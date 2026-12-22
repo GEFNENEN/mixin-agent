@@ -3,7 +3,7 @@ name = "pa-agent"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Agent loop for Prime Agent."
+description = "Agent loop for Mixin Agent."
 
 [lib]
 doctest = false

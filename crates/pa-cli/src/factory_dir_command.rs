@@ -1,4 +1,4 @@
-//! The machine-directory half of `prime-agent factory`: `validate`,
+//! The machine-directory half of `mixin-agent factory`: `validate`,
 //! `compile`, and `convert`.
 //!
 //! A machine directory (`machine.toml` plus Markdown and Python files) is

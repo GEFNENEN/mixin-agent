@@ -22,7 +22,7 @@ pub fn git_install_path(
             super::temporary_dir(&format!("git-{}", source.host), Some(&source.path))
         }
         SourceScope::Project => cwd
-            .join(super::CONFIG_DIR_NAME)
+            .join(crate::settings::CONFIG_DIR_NAME)
             .join("git")
             .join(&source.host)
             .join(&source.path),
@@ -34,7 +34,7 @@ pub fn git_install_path(
 pub fn git_install_root(scope: SourceScope, cwd: &Path, agent_dir: &Path) -> Option<PathBuf> {
     match scope {
         SourceScope::Temporary => None,
-        SourceScope::Project => Some(cwd.join(super::CONFIG_DIR_NAME).join("git")),
+        SourceScope::Project => Some(cwd.join(crate::settings::CONFIG_DIR_NAME).join("git")),
         SourceScope::User => Some(agent_dir.join("git")),
     }
 }

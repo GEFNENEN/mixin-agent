@@ -3,7 +3,7 @@
 //! The JavaScript extension ran `seedIfCold` at plugin load: configure the
 //! bank, seed its knowledge-page taxonomy, ingest the Git log, and start a
 //! codebase survey. The Rust hook process is short-lived, so that work runs
-//! in a detached `prime-agent hindsight-hook seed` child instead of on the
+//! in a detached `mixin-agent hindsight-hook seed` child instead of on the
 //! user's turn. A per-bank file lock makes concurrent sessions and workers
 //! share one initialization pass.
 //!

@@ -11,7 +11,7 @@
     "pa-ai#test:codex_extra_ca": 1.0,
     "pa-ai#test:opencode_session": 0.7,
     "pa-ai#test:session_header": 0.8,
-    "pa-cli#bin:prime-agent": 45.2,
+    "pa-cli#bin:mixin-agent": 45.2,
     "pa-cli#doc": 45.0,
     "pa-cli#lib:pa_cli": 54.9,
     "pa-cli#test:acp_config_option_e2e": 1.4,

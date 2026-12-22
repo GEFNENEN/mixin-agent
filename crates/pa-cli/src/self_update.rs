@@ -1,14 +1,14 @@
 //! The self-update command core: the staged-activation update.
-//! `prime-agent update` and `prime-agent package update`'s self target
+//! `mixin-agent update` and `mixin-agent package update`'s self target
 //! both run this one body, so the two entry points cannot diverge.
 
-/// One parsed self-update invocation: `prime-agent update`'s options or the
+/// One parsed self-update invocation: `mixin-agent update`'s options or the
 /// `package update` self target's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SelfUpdateOptions {
     pub force: bool,
     pub rollback: bool,
-    /// The manual/direct install payload (`prime-agent update --archive`).
+    /// The manual/direct install payload (`mixin-agent update --archive`).
     pub archive: Option<std::path::PathBuf>,
     /// The `http(s)://` origin recorded as the release's install source.
     pub source: Option<String>,

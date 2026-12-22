@@ -5,6 +5,8 @@
 
 use pa_types::ai::{ModelThinkingLevel, SubagentEffort};
 
+use crate::config::APP_NAME;
+
 /// Supported reasoning-effort levels.
 pub const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
@@ -383,9 +385,9 @@ pub fn parse_args(args: &[String]) -> Args {
             }
             "--export" => {
                 if !internal_runtime_command {
-                    result.diagnostics.push(Diagnostic::error(
-                        "--export was removed. Use \"prime-agent session export <file> [output]\".",
-                    ));
+                    result.diagnostics.push(Diagnostic::error(format!(
+                        "--export was removed. Use \"{APP_NAME} session export <file> [output]\"."
+                    )));
                     if let Some(next) = args.get(i + 1) {
                         if !next.starts_with('-') {
                             i += 1;
@@ -480,9 +482,9 @@ pub fn parse_args(args: &[String]) -> Args {
                     .get(i + 1)
                     .is_some_and(|next| !next.starts_with('-') && !next.starts_with('@'));
                 if !internal_runtime_command {
-                    result.diagnostics.push(Diagnostic::error(
-                        "--list-models was removed. Use \"prime-agent model list [search]\".",
-                    ));
+                    result.diagnostics.push(Diagnostic::error(format!(
+                        "--list-models was removed. Use \"{APP_NAME} model list [search]\"."
+                    )));
                     if has_search {
                         i += 1;
                     }
@@ -504,14 +506,14 @@ pub fn parse_args(args: &[String]) -> Args {
                 }
             }
             _ if arg.starts_with("--export=") => {
-                result.diagnostics.push(Diagnostic::error(
-                    "--export was removed. Use \"prime-agent session export <file> [output]\".",
-                ));
+                result.diagnostics.push(Diagnostic::error(format!(
+                    "--export was removed. Use \"{APP_NAME} session export <file> [output]\"."
+                )));
             }
             _ if arg.starts_with("--list-models=") => {
-                result.diagnostics.push(Diagnostic::error(
-                    "--list-models was removed. Use \"prime-agent model list [search]\".",
-                ));
+                result.diagnostics.push(Diagnostic::error(format!(
+                    "--list-models was removed. Use \"{APP_NAME} model list [search]\"."
+                )));
             }
             _ if arg.starts_with('@') => {
                 result.file_args.push(arg[1..].to_string());
@@ -659,7 +661,7 @@ mod tests {
         let parsed = parse(&["--export", "foo"]);
         assert_eq!(
             last_error(&parsed),
-            "--export was removed. Use \"prime-agent session export <file> [output]\"."
+            "--export was removed. Use \"mixin-agent session export <file> [output]\"."
         );
         let marker: Vec<String> = vec![
             INTERNAL_RUNTIME_COMMAND_MARKER.into(),

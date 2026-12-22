@@ -3,7 +3,7 @@ name = "pa-telemetry"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Modular telemetry: event schema, queueing, and sinks for Prime Agent."
+description = "Modular telemetry: event schema, queueing, and sinks for Mixin Agent."
 
 [lib]
 doctest = false

@@ -1,4 +1,4 @@
-# CI gates for the prime-agent Rust port: the tip-compiles-tests guarantee
+# CI gates for the mixin-agent Rust build: the tip-compiles-tests guarantee
 # plus PR gating, in one workflow (the shape of the TS product's ci.yml).
 # `.github/workflows/` is the one home for workflow files; the
 # windows-cross/windows/deny jobs run live in this file alongside the unix
@@ -328,7 +328,7 @@ jobs:
       # 36764911023). The installer's bootstrap handoff readies it first.
       - name: Bootstrap the kernel venv (ready before the kernel e2e units)
         if: steps.selection.outputs.units != '0'
-        run: ./target/debug/prime-agent --prime-agent-bootstrap
+        run: ./target/debug/mixin-agent --prime-agent-bootstrap
       # The real-binary lifecycle checks drive the debug binary through owned
       # daemons, PTYs and loopback providers only. One leg is enough.
       - name: Run the rust lifecycle checks
@@ -337,8 +337,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/lifecycle-check-receipts"
-          export PA_RUST_BINARY="${GITHUB_WORKSPACE}/target/debug/prime-agent"
-          export PRIME_AGENT_KERNEL_PYTHON="${HOME}/.prime/agent/kernel-venv/bin/python"
+          export PA_RUST_BINARY="${GITHUB_WORKSPACE}/target/debug/mixin-agent"
+          export PRIME_AGENT_KERNEL_PYTHON="${HOME}/.mixin-agent/kernel-venv/bin/python"
           export PA_E2E_KERNEL_PYTHON="${PRIME_AGENT_KERNEL_PYTHON}"
           test -x "${PRIME_AGENT_KERNEL_PYTHON}"
           check_status=0

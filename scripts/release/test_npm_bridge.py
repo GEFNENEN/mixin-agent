@@ -11,10 +11,12 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -97,9 +99,9 @@ echo "installer output stays on stderr"
 if [ "${FAIL_INSTALL:-0}" = 1 ]; then exit 23; fi
 test "$PRIME_AGENT_DEFER_DAEMON_STOP" = "${EXPECT_DEFER:-0}"
 test "$PRIME_AGENT_USE_LEGACY_DAEMON_SOCKET" = 1
-mkdir -p "$PRIME_AGENT_RUST_PREFIX/share/prime-agent"
-cp "$FIXTURE_NATIVE" "$PRIME_AGENT_RUST_PREFIX/share/prime-agent/prime-agent"
-printf '%s\\n' "$PRIME_AGENT_VERSION" > "$PRIME_AGENT_RUST_PREFIX/share/prime-agent/version"
+mkdir -p "$PRIME_AGENT_RUST_PREFIX/share/mixin-agent"
+cp "$FIXTURE_NATIVE" "$PRIME_AGENT_RUST_PREFIX/share/mixin-agent/mixin-agent"
+printf '%s\\n' "$PRIME_AGENT_VERSION" > "$PRIME_AGENT_RUST_PREFIX/share/mixin-agent/version"
 mkdir -p "$PRIME_AGENT_RUST_PREFIX/share/.prime-agent-npm-bridge"
 touch "$PRIME_AGENT_RUST_PREFIX/share/.prime-agent-npm-bridge/legacy-daemon-socket"
 ''')
@@ -152,10 +154,10 @@ touch "$PRIME_AGENT_RUST_PREFIX/share/.prime-agent-npm-bridge/legacy-daemon-sock
         self.assertEqual(self.launch("first").returncode, 0)
         # A subsequent native update replaces its payload, but the npm shim
         # must keep forwarding to it without reinstalling the old pinned release.
-        payload = self.prefix / "share/prime-agent"
+        payload = self.prefix / "share/mixin-agent"
         shutil.rmtree(payload)
         payload.mkdir()
-        shutil.copy2(self.fixture, payload / "prime-agent")
+        shutil.copy2(self.fixture, payload / "mixin-agent")
         result = self.launch("after-native-update")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.installs.read_text(), "install\n")
@@ -291,7 +293,7 @@ child.on("exit",code=>{process.exitCode=code;});
 
     def test_missing_native_install_is_repaired(self):
         self.assertEqual(self.launch().returncode, 0)
-        (self.prefix / "share/prime-agent/prime-agent").unlink()
+        (self.prefix / "share/mixin-agent/mixin-agent").unlink()
         self.assertEqual(self.launch().returncode, 0)
         self.assertEqual(self.installs.read_text(), "install\ninstall\n")
 
@@ -329,15 +331,15 @@ child.on("exit",code=>{process.exitCode=code;});
         section = section.split("# The cmd/PowerShell launcher twin", 1)[0]
         section = "# --- the launcher (the takeover lives here)" + section
         self.env["PRIME_AGENT_RUST_PREFIX"] = str(self.npm_prefix)
-        payload = self.npm_prefix / "share/prime-agent"
+        payload = self.npm_prefix / "share/mixin-agent"
         payload.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(self.fixture, payload / "prime-agent")
-        (payload / "prime-agent").chmod(0o755)
+        shutil.copyfile(self.fixture, payload / "mixin-agent")
+        (payload / "mixin-agent").chmod(0o755)
         (payload / "version").write_text("1.0.0\n")
         return subprocess.run(["sh", "-eu"], input='''
 PREFIX="$PRIME_AGENT_RUST_PREFIX"
 bin_dir="$PREFIX/bin"
-launcher="$bin_dir/prime-agent"
+launcher="$bin_dir/mixin-agent"
 WINDOWS=no
 say() { :; }; note() { :; }; die() { echo "$*" >&2; exit 1; }
 trap '[ -z "${launcher_tmp:-}" ] || rm -f "$launcher_tmp"' EXIT
@@ -349,7 +351,7 @@ trap '[ -z "${launcher_tmp:-}" ] || rm -f "$launcher_tmp"' EXIT
         receipt_dir = self.npm_prefix / "share/.prime-agent-npm-bridge"
         receipt_dir.mkdir(parents=True)
         (receipt_dir / "1.0.0").write_text("installed\n")
-        command = self.npm_prefix / "bin/prime-agent"
+        command = self.npm_prefix / "bin/mixin-agent"
         foreign_entry = self.root / "unrelated.js"
         foreign_entry.write_text(self.entrypoint.read_text())
         for flag, target, preserved in (("1", self.entrypoint, True),
@@ -370,13 +372,13 @@ trap '[ -z "${launcher_tmp:-}" ] || rm -f "$launcher_tmp"' EXIT
                                             text=True, capture_output=True, timeout=10)
                 self.assertEqual(relaunched.returncode, 0, relaunched.stderr)
                 self.assertEqual(relaunched.stdout.strip(), "1.0.0")
-                self.assertEqual(list(command.parent.glob(".prime-agent.*")), [])
+                self.assertEqual(list(command.parent.glob(".mixin-agent.*")), [])
 
     def test_real_launcher_pin_respects_the_sun_path_limit(self):
         # The launcher pins the daemon socket env; a TMPDIR whose pin cannot
         # fit the non-Linux 103-byte sun_path limit must pin /tmp instead
         # (the same fallback pa-daemon socket_dir() gives the binary default).
-        command = self.npm_prefix / "bin/prime-agent"
+        command = self.npm_prefix / "bin/mixin-agent"
         result = self.install_real_launcher()
         self.assertEqual(result.returncode, 0, result.stderr)
         # The PATH shim makes both arms testable on every platform.
@@ -394,19 +396,19 @@ trap '[ -z "${launcher_tmp:-}" ] || rm -f "$launcher_tmp"' EXIT
                                        text=True, capture_output=True, timeout=10)
                 self.assertEqual(probe.returncode, 0, probe.stderr)
                 self.assertEqual(probe.stdout.strip(),
-                                 f"{root}/prime-agent-rust-{os.getuid()}/daemon.sock")
+                                 f"{root}/mixin-agent-{os.getuid()}/daemon.sock")
 
     def test_utf8_socket_limit_applies_to_launcher_and_stop_probe(self):
         result = self.install_real_launcher()
         self.assertEqual(result.returncode, 0, result.stderr)
-        command = self.npm_prefix / "bin/prime-agent"
+        command = self.npm_prefix / "bin/mixin-agent"
         installer = (Path(__file__).resolve().parents[2] / "install-rust.sh").read_text()
-        stop_probe = installer.split('rust_socket="${TMPDIR:-/tmp}', 1)[1]
-        stop_probe = 'rust_socket="${TMPDIR:-/tmp}' + stop_probe.split('env_socket=', 1)[0]
+        stop_probe = installer.split('pinned_daemon_socket() {', 1)[1]
+        stop_probe = 'pinned_daemon_socket() {' + stop_probe.split('env_socket=', 1)[0]
         shim_dir = self.root / "utf8-uname-shim"
         shim_dir.mkdir()
         tmp = "/tmp/" + "é" * 40
-        pin = f"{tmp}/prime-agent-rust-{os.getuid()}/daemon.sock"
+        pin = f"{tmp}/mixin-agent-{os.getuid()}/daemon.sock"
         self.assertLessEqual(len(pin), 103)
         self.assertGreater(len(pin.encode()), 103)
         for system in ("Darwin", "Linux"):
@@ -417,7 +419,7 @@ trap '[ -z "${launcher_tmp:-}" ] || rm -f "$launcher_tmp"' EXIT
                        "LC_ALL": "en_US.UTF-8",
                        "PATH": str(shim_dir) + os.pathsep + self.env["PATH"]}
                 env.pop("PRIME_AGENT_DAEMON_SOCKET", None)
-                expected = f"/tmp/prime-agent-rust-{os.getuid()}/daemon.sock" if system == "Darwin" else pin
+                expected = f"/tmp/mixin-agent-{os.getuid()}/daemon.sock" if system == "Darwin" else pin
                 for shell in ("sh", "bash"):
                     with self.subTest(shell=shell):
                         probe = subprocess.run([shell, str(command), "socket"], env=env,
@@ -431,11 +433,11 @@ trap '[ -z "${launcher_tmp:-}" ] || rm -f "$launcher_tmp"' EXIT
                         self.assertEqual(stop.stdout, expected)
 
     def test_stale_bridge_does_not_downgrade_newer_native_without_receipt(self):
-        payload = self.prefix / "share/prime-agent"
+        payload = self.prefix / "share/mixin-agent"
         payload.mkdir(parents=True)
-        executable = payload / "prime-agent"
+        executable = payload / "mixin-agent"
         executable.write_text('''#!/usr/bin/env node
-if (process.argv[2] === "--version") console.log("prime-agent 1.2.0");
+if (process.argv[2] === "--version") console.log("mixin-agent 1.2.0");
 else if (process.argv[2] === "socket") console.log(process.env.PRIME_AGENT_DAEMON_SOCKET);
 else console.log(JSON.stringify(process.argv.slice(2)));
 ''')
@@ -446,15 +448,15 @@ else console.log(JSON.stringify(process.argv.slice(2)));
         self.assertEqual(json.loads(result.stdout), ["keep-newer"])
         self.env.pop("PRIME_AGENT_DAEMON_SOCKET", None)
         self.env["TMPDIR"] = str(self.root / "sockets")
-        expected = str(self.root / "sockets" / f"prime-agent-rust-{os.getuid()}" / "daemon.sock")
+        expected = str(self.root / "sockets" / f"mixin-agent-{os.getuid()}" / "daemon.sock")
         self.assertEqual(self.launch("socket").stdout.strip(), expected)
         # A TMPDIR deeper than the non-Linux 103-byte sun_path limit pins
         # /tmp instead (node's platform cannot be shimmed, so the expected
         # value follows the host OS).
         long_tmp = str(self.root / ("t" * 80))
         self.env["TMPDIR"] = long_tmp
-        expected = (f"/tmp/prime-agent-rust-{os.getuid()}/daemon.sock" if sys.platform == "darwin"
-                    else f"{long_tmp}/prime-agent-rust-{os.getuid()}/daemon.sock")
+        expected = (f"/tmp/mixin-agent-{os.getuid()}/daemon.sock" if sys.platform == "darwin"
+                    else f"{long_tmp}/mixin-agent-{os.getuid()}/daemon.sock")
         self.assertEqual(self.launch("socket").stdout.strip(), expected)
 
     def test_concurrent_first_launches_install_once(self):
@@ -497,113 +499,52 @@ else console.log(JSON.stringify(process.argv.slice(2)));
         self.assertNotIn("scripts", package)
         self.assertTrue(package["primeAgentRustBridge"])
 
-    def test_real_installer_keeps_bridge_but_retires_ts_package(self):
-        installer = (Path(__file__).resolve().parents[2] / "install-rust.sh").read_text()
-        retirement = installer.split("# The TS npm package:", 1)[1].split(
-            "# --- the kernel pre-warm:", 1)[0]
-        retirement = "# The TS npm package:" + retirement
-        fake_bin = self.root / "fake-bin"
-        fake_bin.mkdir()
-        npm_root = self.root / "npm-root"
-        package_dir = npm_root / "prime-agent"
-        package_dir.mkdir(parents=True)
-        uninstalls = self.root / "uninstalls"
-        fake_npm = fake_bin / "npm"
-        fake_npm.write_text('''#!/bin/sh
-if [ "$1" = root ]; then echo "$TEST_NPM_ROOT"; else echo uninstall >> "$TEST_UNINSTALL_LOG"; fi
-''')
-        fake_npm.chmod(0o755)
-        for flag, bridge, expected in (("1", False, False), ("", True, False), ("", False, True)):
-            with self.subTest(flag=flag, bridge=bridge):
-                uninstalls.unlink(missing_ok=True)
-                (package_dir / "package.json").write_text(json.dumps({
-                    "name": "prime-agent", "version": "1.0.0" if bridge else "0.9.8",
-                    "primeAgentRustBridge": bridge}))
-                result = subprocess.run(["sh", "-eu"], input='''
-WINDOWS=no
-bin_dir="$TEST_NPM_ROOT"
-launcher="$bin_dir/launcher"
-printf '#!/bin/sh\\nexit 0\\n' > "$launcher"
-chmod 0755 "$launcher"
-step_start() { :; }; step_ok() { :; }; step_fail() { :; }; note() { :; }; todo() { :; }
-''' + retirement, text=True, capture_output=True, env={**self.env,
-                    "PATH": str(fake_bin) + os.pathsep + self.env["PATH"],
-                    "UVPY": sys.executable, "TEST_NPM_ROOT": str(npm_root),
-                    "TEST_UNINSTALL_LOG": str(uninstalls), "PRIME_AGENT_PRESERVE_NPM_BRIDGE": flag})
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(uninstalls.exists(), expected)
-
-
-@unittest.skipUnless(sys.platform in ("darwin", "linux") and shutil.which("npm"),
-                     "requires npm on a historical TypeScript platform")
-class InstallerTakeoverTests(unittest.TestCase):
-    def test_npm_retirement_leaves_working_native_launcher(self):
-        installer = (Path(__file__).resolve().parents[2] / "install-rust.sh").read_text()
-        launcher_section = installer.split("# --- the launcher (the takeover lives here)", 1)[1].split(
-            "# The cmd/PowerShell launcher twin", 1)[0]
-        retirement = installer.split("# The TS npm package:", 1)[1].split(
-            "# --- the kernel pre-warm:", 1)[0]
-        recovery = installer.split("on_exit() {", 1)[1].split('  [ -n "$launcher_tmp" ]', 1)[0]
-        for shared, uninstall_fails in ((True, 0), (False, 0), (True, 1), (True, 2)):
-            with self.subTest(shared=shared, uninstall_fails=uninstall_fails), tempfile.TemporaryDirectory() as temp:
-                root = Path(temp)
-                prefix = root / "native prefix"
-                npm_prefix = prefix if shared else root / "npm prefix"
-                package = npm_prefix / "lib/node_modules/prime-agent"
-                package.mkdir(parents=True)
-                (package / "package.json").write_text(json.dumps({
-                    "name": "prime-agent", "version": "0.9.8", "bin": {"prime-agent": "cli.js"}}))
-                (package / "cli.js").write_text("#!/usr/bin/env node\nconsole.log('0.9.8');\n")
-                (package / "cli.js").chmod(0o755)
-                (npm_prefix / "bin").mkdir()
-                (npm_prefix / "bin/prime-agent").symlink_to("../lib/node_modules/prime-agent/cli.js")
-                (prefix / "bin").mkdir(parents=True, exist_ok=True)
-                payload = prefix / "share/prime-agent"
-                payload.mkdir(parents=True)
-                (payload / "prime-agent").write_text("#!/bin/sh\nprintf '0.10.0\\n'\n")
-                (payload / "prime-agent").chmod(0o755)
-                env = {"PATH": os.environ["PATH"], "HOME": temp, "PREFIX": str(prefix),
-                       "UVPY": sys.executable, "TEST_UNINSTALL_FAIL": str(uninstall_fails),
-                       "npm_config_prefix": str(npm_prefix),
-                       "npm_config_cache": str(root / "cache"),
-                       "npm_config_userconfig": str(root / "empty-user-npmrc"),
-                       "npm_config_globalconfig": str(root / "empty-global-npmrc")}
-                result = subprocess.run(["sh", "-eu"], input='''
-bin_dir="$PREFIX/bin"
-launcher="$bin_dir/prime-agent"
-WINDOWS=no
-say() { :; }; note() { :; }; die() { echo "$*" >&2; exit 1; }
-step_start() { :; }; step_ok() { :; }; step_fail() { :; }; todo() { :; }
-ui_stop() { :; }; publish_window_restore() { :; }
-''' + 'recover() {\n' + recovery + '\n}\n' + '''
-trap 'recover; [ -z "${launcher_tmp:-}" ] || rm -f "$launcher_tmp"' EXIT
-trap 'exit 143' TERM
-npm() {
-  command npm "$@" || return $?
-  if [ "$1" = uninstall ]; then
-    case "$TEST_UNINSTALL_FAIL" in
-      1) return 42 ;;
-      2) kill -TERM "$$" ;;
-    esac
-  fi
-}
-''' + '# --- the launcher (the takeover lives here)' + launcher_section + '# The TS npm package:' + retirement + '\n"$launcher" --version\n',
-                    env=env, text=True, capture_output=True, timeout=30)
-                self.assertFalse(package.exists(), result.stderr)
-                self.assertEqual(result.returncode, 143 if uninstall_fails == 2 else 0, result.stderr)
-                probe = subprocess.run([str(prefix / "bin/prime-agent"), "--version"],
-                                       env=env, text=True, capture_output=True, timeout=10)
-                self.assertEqual((probe.returncode, probe.stdout.strip()), (0, "0.10.0"), probe.stderr)
-                self.assertEqual(list((prefix / "bin").glob(".prime-agent.*")), [])
-
     def test_failed_version_probe_is_install_failure(self):
         installer = (Path(__file__).resolve().parents[2] / "install-rust.sh").read_text()
         verification = installer.split("# --- verify: the launcher must answer --version", 1)[1].split("\n", 1)[1].split("# --- the summary", 1)[0]
         result = subprocess.run(["sh", "-eu"], input='''
-install_probe_launcher=/nonexistent/prime-agent
+install_probe_launcher=/nonexistent/mixin-agent
 say() { :; }; die() { echo "$*" >&2; exit 1; }
 ''' + verification, text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0, "a broken launcher must not certify installation")
+
+
+@unittest.skipUnless(sys.platform in ("darwin", "linux"), "requires a Unix socket")
+class InstallerDaemonProbeTests(unittest.TestCase):
+    def test_ts_daemon_hello_reads_as_foreign_and_is_never_commanded(self):
+        installer = (Path(__file__).resolve().parents[2] / "install-rust.sh").read_text()
+        probe = installer.split("<<'PROBE_PY'\n", 1)[1].split("\nPROBE_PY\n", 1)[0]
+        with tempfile.TemporaryDirectory() as temporary:
+            probe_py = Path(temporary) / "probe.py"
+            probe_py.write_text(probe)
+            socket_path = Path(temporary) / "daemon.sock"
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            server.bind(str(socket_path))
+            server.listen(1)
+            received = []
+
+            def serve():
+                connection, _ = server.accept()
+                hello = {"type": "daemon_hello", "schemaId": "protocol-7-schema-30-deadbeef",
+                         "runtime": {"buildId": "ts-1.2.3"}}
+                connection.sendall((json.dumps(hello) + "\n").encode())
+                connection.settimeout(2.0)
+                try:
+                    received.append(connection.recv(4096))
+                except OSError:
+                    received.append(b"")
+                connection.close()
+
+            thread = threading.Thread(target=serve, daemon=True)
+            thread.start()
+            result = subprocess.run(
+                [sys.executable, "-I", str(probe_py), "--kind=classify", str(socket_path)],
+                capture_output=True, text=True, timeout=10)
+            thread.join(timeout=5)
+            server.close()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "foreign:0")
+        self.assertEqual(received, [b""], "the foreign daemon must never receive a command")
 
 
 if __name__ == "__main__":

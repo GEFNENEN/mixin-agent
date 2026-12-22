@@ -3,8 +3,8 @@
 
 This is an opt-in integration gate, not a mocked-binary unit test. Example:
   python3 scripts/release/test_legacy_upgrade.py \
-    --archive /tmp/prime-agent-1.0.0-darwin-arm64.tar.gz \
-    --installer-ref v0.9.8 --previous-archive /tmp/prime-agent-0.9.8-darwin-arm64.tar.gz
+    --archive /tmp/mixin-agent-1.0.0-darwin-arm64.tar.gz \
+    --installer-ref v0.9.8 --previous-archive /tmp/mixin-agent-0.9.8-darwin-arm64.tar.gz
 
 Supply one --installer-ref per verified Prime release, or --installer-file to
 use exact bytes extracted from a published artifact. Do not assume every old
