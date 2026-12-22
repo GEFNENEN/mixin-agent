@@ -2,7 +2,7 @@
 
 The factory machine directory format: the loader, type checker, validator,
 compiler, and v1 converter. One implementation serves the CLI
-(`prime-agent factory validate|compile|convert|list`) and the session's
+(`mixin-agent factory validate|compile|convert|list`) and the session's
 `factory.compile` host request, so they cannot disagree about a machine.
 
 ## Format

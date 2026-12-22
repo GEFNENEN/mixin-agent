@@ -18,7 +18,7 @@ pub fn notice_message(problems: &[SkillStatus]) -> CustomMessage {
             .iter()
             .map(|status| format!("- {} ({}): {}", status.name, status.path, status.describe())),
     );
-    lines.push("Run `prime-agent skills` to list every skill and its state.".to_string());
+    lines.push("Run `mixin-agent skills` to list every skill and its state.".to_string());
     CustomMessage {
         custom_type: SKILL_PROBLEMS_CUSTOM_TYPE.to_string(),
         content: pa_types::ai::UserContent::Text(lines.join("\n")),

@@ -106,7 +106,7 @@ fn config_file(dir: &Path, url: &str, bank: &str) -> std::path::PathBuf {
 }
 
 fn run_hook(kind: &str, payload: &str, agent_dir: &Path, config: &Path) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_prime-agent"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mixin-agent"))
         .args(["hindsight-hook", kind])
         .env("PRIME_AGENT_CODING_AGENT_DIR", agent_dir)
         .env("HINDSIGHT_CONFIG", config)
@@ -114,7 +114,7 @@ fn run_hook(kind: &str, payload: &str, agent_dir: &Path, config: &Path) -> Outpu
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn prime-agent");
+        .expect("spawn mixin-agent");
     child
         .stdin
         .take()

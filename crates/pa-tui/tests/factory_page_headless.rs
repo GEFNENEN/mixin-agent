@@ -434,7 +434,7 @@ fn library_graph_reply() -> Value {
         "budget": { "limitMs": 1_800_000, "consumedMs": 0 },
         "description": "Drive a pull request through review and fix cycles, then keep a resident watcher on it.",
         "version": "1",
-        "author": "Prime Agent",
+        "author": "Mixin Agent",
         "files": [
             {"path": "MACHINE.md \u{b7} entry", "text": "Identify the pull request for the current branch."},
             {"path": "MACHINE.md \u{b7} reviewing", "text": "Review the pull request at {pr_url} for merge-blocking defects."},

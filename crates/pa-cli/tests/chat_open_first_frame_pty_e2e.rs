@@ -99,7 +99,7 @@ fn chat_open_first_frame_pins_the_first_paint() {
 
     // The brand splash never paints (no flash, no one-row shift under the title).
     assert!(
-        find_subsequence(stream, b"prime agent").is_none(),
+        find_subsequence(stream, b"mixin agent").is_none(),
         "the brand splash never paints for a direct open into content — \
          the whole stream carries the splash bytes"
     );

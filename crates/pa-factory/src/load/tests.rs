@@ -279,7 +279,7 @@ fn every_load_error_names_its_place() {
         (
             &[("format = 1", "format = 2")],
             &[],
-            "machine.toml: format: format 2 is newer than this Prime Agent reads",
+            "machine.toml: format: format 2 is newer than this Mixin Agent reads",
         ),
         (
             &[("format = 1\n", "")],

@@ -57,7 +57,7 @@ fn prompt_templates_persist_expanded() {
         &json!({"engine": "faux", "responses": [{"text": "fixed"}]}),
         0,
     );
-    let prompts = dir.path().join(".prime").join("agent").join("prompts");
+    let prompts = dir.path().join(".mixin-agent").join("prompts");
     std::fs::create_dir_all(&prompts).unwrap();
     std::fs::write(prompts.join("fix.md"), "Fix $1").unwrap();
     let mut events: Vec<EngineEvent> = Vec::new();

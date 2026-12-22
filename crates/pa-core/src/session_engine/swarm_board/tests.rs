@@ -1029,12 +1029,12 @@ fn ephemeral_swarm_board_path_sanitizes_tree_id_and_stays_under_temp_dir() {
     // The per-user prefix (uid on Unix, fixed on Windows) keeps users from
     // colliding; the sanitized tree id keeps traversal out.
     #[cfg(unix)]
-    let expected_prefix = format!(
-        "prime-agent-board-{}-",
-        crate::platform::process::current_user_id()
-    );
+    let expected_prefix = {
+        let uid = crate::platform::process::current_user_id();
+        format!("mixin-agent-board-{uid}-")
+    };
     #[cfg(not(unix))]
-    let expected_prefix = "prime-agent-board-user-".to_string();
+    let expected_prefix = "mixin-agent-board-user-".to_string();
     assert!(
         parent_name.starts_with(&expected_prefix) && parent_name.ends_with("___evil_tree_id"),
         "the board dir name must name the user and the sanitized tree id: {parent_name}"

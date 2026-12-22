@@ -88,10 +88,10 @@ CATALOG_ASSETS_FLAG = --catalog-assets $(CATALOG_ASSETS_DIR)
 # Mirror the Linux CI split: Cargo's executable remains unstripped and the
 # archive receives a separate shipped ELF plus its detached decoder.
 ifneq ($(filter %-unknown-linux-gnu,$(TARGET)),)
-RELEASE_BINARY = target/release/dist/prime-agent
-RELEASE_DECODER = target/release/dist/prime-agent-$(VERSION)-$(if $(filter aarch64-%,$(TARGET)),linux-arm64,linux-x64).debug.gz
+RELEASE_BINARY = target/release/dist/mixin-agent
+RELEASE_DECODER = target/release/dist/mixin-agent-$(VERSION)-$(if $(filter aarch64-%,$(TARGET)),linux-arm64,linux-x64).debug.gz
 RELEASE_ASSEMBLE_FLAGS = --binary $(RELEASE_BINARY) --decoder $(RELEASE_DECODER)
-RELEASE_SPLIT = python3 scripts/release/split_debug.py --binary target/release/prime-agent --shipped $(RELEASE_BINARY) --out target/release/dist --version "$(VERSION)" --target "$(TARGET)"
+RELEASE_SPLIT = python3 scripts/release/split_debug.py --binary target/release/mixin-agent --shipped $(RELEASE_BINARY) --out target/release/dist --version "$(VERSION)" --target "$(TARGET)"
 RELEASE_VERIFY_DECODER = python3 scripts/release/verify_decoders.py target/release/dist
 RELEASE_PACKAGE_BUILD = cargo build --release --locked --workspace
 RELEASE_PACKAGE_FLAGS = --binary $(RELEASE_BINARY) --decoder $(RELEASE_DECODER) --skip-build
@@ -169,8 +169,8 @@ catalog-assets-gates:
 # bench every scenario 10x, print the table. Run it on a quiet machine —
 # the numbers are wall-clock latencies of the interactive surfaces.
 perf:
-	cargo build --release --locked -p pa-cli --bin prime-agent -p pa-perf --bin pa-perf
-	./target/release/pa-perf run --binary target/release/prime-agent \
+	cargo build --release --locked -p pa-cli --bin mixin-agent -p pa-perf --bin pa-perf
+	./target/release/pa-perf run --binary target/release/mixin-agent \
 		--profile small --out target/perf --runs 10
 	./target/release/pa-perf report --baseline crates/pa-perf/baseline.json \
 		--results target/perf/results/*.json

@@ -1505,7 +1505,7 @@ pub(crate) async fn reserve_session_slot(
     {
         let _ = tx.send(super::internal_error(
             id,
-            "prime-agent ACP mode hosts one session per connection; start another prime-agent process for a second session",
+            "mixin-agent ACP mode hosts one session per connection; start another mixin-agent process for a second session",
         ));
         return false;
     }
@@ -2350,7 +2350,7 @@ async fn prompt_turn(
         return super::turn_failure_error(
             &id,
             &failure,
-            &format!("prime-agent turn failed: {failure}"),
+            &format!("mixin-agent turn failed: {failure}"),
         );
     }
     // The autonomous accounting for the completion envelope: the daemon's
@@ -2381,7 +2381,7 @@ async fn prompt_turn(
         return super::turn_failure_error(
             &id,
             &failure,
-            &format!("prime-agent turn failed: {failure}"),
+            &format!("mixin-agent turn failed: {failure}"),
         );
     }
     // The completion observation's roster read (TS `getRlmChildSnapshots`
@@ -2466,7 +2466,7 @@ async fn prompt_turn(
             return super::turn_failure_error(
                 &id,
                 &failure,
-                &format!("prime-agent turn failed: {failure}"),
+                &format!("mixin-agent turn failed: {failure}"),
             );
         }
         let children = match fetch_rlm_children(link, &hosted_daemon_session_id).await {

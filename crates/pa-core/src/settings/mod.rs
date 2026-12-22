@@ -12,9 +12,8 @@ pub(crate) mod types;
 mod persistence_tests;
 
 pub use manager::{IdleEviction, SettingsError, SettingsManager, DEFAULT_IDLE_EVICTION_MINUTES};
-pub use storage::{
-    FileSettingsStorage, InMemorySettingsStorage, SettingsScope, SettingsStorage, CONFIG_DIR_NAME,
-};
+pub use pa_types::platform::dirs::CONFIG_DIR_NAME;
+pub use storage::{FileSettingsStorage, InMemorySettingsStorage, SettingsScope, SettingsStorage};
 pub use types::{
     AgentInboxMode, AutoRefineSettings, AutonomousSettings, CompactionSettings, QueueModeSetting,
     Settings, StopHookSettings, ThinkingLevelSetting, TransportSetting, TurnHookSettings,

@@ -1,5 +1,5 @@
 //! Headless session-message stream: the same UI renders history JSONL
-//! (captured sessions under `~/.prime/agent/sessions`) and live events.
+//! (captured sessions under `~/.mixin-agent/sessions`) and live events.
 //! `SessionStream` is the seam the interactive mode and the replay binary
 //! share; `JsonlSessionStream` implements it over pa-types session entries.
 
@@ -460,7 +460,7 @@ mod tests {
 
     #[test]
     fn loads_real_session() {
-        let dir = std::path::Path::new("/home/ubuntu/.prime/agent/sessions");
+        let dir = std::path::Path::new("/home/ubuntu/.mixin-agent/sessions");
         if !dir.is_dir() {
             return; // sandbox without agent state
         }

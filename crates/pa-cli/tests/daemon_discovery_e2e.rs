@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-/// Environment keys this box's own prime-agent worker sets; they must not
+/// Environment keys this box's own mixin-agent worker sets; they must not
 /// leak into spawned supervisors.
 const SCRUB_ENV: [&str; 9] = [
     "PRIME_AGENT_INTERNAL_DAEMON_WORKER",
@@ -45,12 +45,12 @@ const SCRUB_ENV: [&str; 9] = [
 const LAUNCHER_CLIENT_SOCKET_ENV: &str = "PRIME_AGENT_TEST_LAUNCHER_CLIENT_SOCKET";
 
 fn cli_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_prime-agent"))
+    PathBuf::from(env!("CARGO_BIN_EXE_mixin-agent"))
 }
 
 /// A canonical fixture root short enough for every socket the product makes
 /// under it. macOS's `$TMPDIR` is too long: the product socket dir then falls
-/// back to the shared `/tmp/prime-agent-<uid>`, where the user's real daemon
+/// back to the shared `/tmp/mixin-agent-<uid>`, where the user's real daemon
 /// listens. Canonical so the paths the product reports compare equal.
 fn fixture_dir() -> tempfile::TempDir {
     tempfile::tempdir_in(Path::new("/tmp").canonicalize().expect("canonical /tmp"))
@@ -71,7 +71,7 @@ impl Drop for Daemon {
 }
 
 /// Spawn the real supervisor on a fixture socket the way production does
-/// (`prime-agent --mode daemon --daemon-socket`), with agent dir and TMPDIR
+/// (`mixin-agent --mode daemon --daemon-socket`), with agent dir and TMPDIR
 /// pinned inside the fixture root so every socket it ever makes stays there.
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &Path, agent_dir: &Path, tmp_dir: &Path) -> Daemon {
@@ -397,7 +397,7 @@ fn shutdown_without_force_requires_confirmation_and_harms_nothing() {
     assert_eq!(tty_error.status.code(), Some(1));
     assert!(
         stderr(&tty_error).contains(
-            "Shutdown requires confirmation in an interactive terminal. Use \"prime-agent shutdown --force\"."
+            "Shutdown requires confirmation in an interactive terminal. Use \"mixin-agent shutdown --force\"."
         ),
         "router error mismatch: {}{}",
         stdout(&tty_error),
@@ -420,7 +420,7 @@ fn shutdown_without_force_requires_confirmation_and_harms_nothing() {
     );
     assert_eq!(
         failed[0].get("reason").and_then(Value::as_str),
-        Some("confirmation required; use \"prime-agent shutdown --force --json\"")
+        Some("confirmation required; use \"mixin-agent shutdown --force --json\"")
     );
     assert!(
         report
@@ -736,9 +736,8 @@ fn force_shutdown_from_an_env_pinned_root_stops_only_that_daemon_tree() {
     let fixture_b = fixture_dir();
     let fixture_c = fixture_dir();
     // SAFETY: getuid is a pure identity query.
-    let socket_dir = shared_tmp
-        .path()
-        .join(format!("prime-agent-{}", unsafe { libc::getuid() }));
+    let uid = unsafe { libc::getuid() };
+    let socket_dir = shared_tmp.path().join(format!("mixin-agent-{uid}"));
 
     let socket_a = socket_dir.join("daemon.sock"); // the product default
     let agent_a = fixture_a.path().join("agent");
@@ -973,7 +972,7 @@ fn a_pinned_root_with_an_overlapping_agent_dir_never_stops_foreign_workers() {
 
 /// A fresh top-level invocation must not inherit an ancestor worker's
 /// identity: a kernel bash hands a worker's full environment to every
-/// child, so `prime-agent --mode daemon --daemon-socket B` launched from
+/// child, so `mixin-agent --mode daemon --daemon-socket B` launched from
 /// inside a worker must come up as B's supervisor — never as a second
 /// worker of the live supervisor the inherited env points at.
 #[test]

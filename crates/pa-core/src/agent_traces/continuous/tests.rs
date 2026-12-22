@@ -716,7 +716,7 @@ fn mixed_consent_fixture() -> (Fixture, PathBuf, PathBuf, PathBuf) {
         std::fs::write(path, format!("{header}\n{tail}")).unwrap();
         mark_pending(&fixture.agent_dir, path).unwrap();
     }
-    let config = fixture.cwd.join(crate::settings::storage::CONFIG_DIR_NAME);
+    let config = fixture.cwd.join(crate::settings::CONFIG_DIR_NAME);
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(
         config.join("settings.json"),

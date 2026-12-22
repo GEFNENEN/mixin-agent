@@ -129,7 +129,7 @@ def _is_machine_form(spec: Any) -> bool:
     return isinstance(spec, dict) and ("states" in spec or "transitions" in spec)
 
 
-FACTORY_SESSION_REQUIRED = "factory entries need a Prime Agent session (the spec validator runs in its host)"
+FACTORY_SESSION_REQUIRED = "factory entries need a Mixin Agent session (the spec validator runs in its host)"
 _UNSET: Any = object()
 
 
@@ -6771,7 +6771,7 @@ async def run_factory(
     Otherwise the argument names a stored factory entry (a runtime
     instance) first; when no entry carries that id, the session's Rust
     library scan resolves the name (the ``factory.compile`` host request,
-    the same scan ``prime-agent factory list`` shows) and the template runs
+    the same scan ``mixin-agent factory list`` shows) and the template runs
     directly: ``await rlm.factory.run("review-sweep")`` starts the library
     machine without creating a harness entry. Harness entries remain
     runtime instances; machines are templates.
@@ -7291,7 +7291,7 @@ def _cap_factory_frame(frame: dict[str, Any]) -> None:
 # version, author) followed by one fenced ``machine-spec`` block whose
 # payload is a JSON factory spec in the schema ``check_factory_spec``
 # accepts. The machine library (MACHINE.md files and machine directories)
-# belongs to the Rust ``pa_factory`` scan: ``prime-agent factory list |
+# belongs to the Rust ``pa_factory`` scan: ``mixin-agent factory list |
 # import | export`` and ``run_factory``'s name lookup (the
 # ``factory.compile`` host request) all read it. This module renders
 # MACHINE.md for ``export_machine`` (a stored entry or a live run).
@@ -7299,7 +7299,7 @@ def _cap_factory_frame(frame: dict[str, Any]) -> None:
 
 MACHINE_DIR_FILE_NAME = "machine.toml"
 """The file that makes a directory a machine directory (the format
-``prime-agent factory validate`` checks; loaded by the session's Rust
+``mixin-agent factory validate`` checks; loaded by the session's Rust
 loader through the ``factory.compile`` host request)."""
 MACHINE_SPEC_FENCE = "machine-spec"
 
@@ -7516,7 +7516,7 @@ def export_factory_spec(
 def export_machine(target: str, out_path: "str | Path", *, overwrite: bool = False) -> "dict[str, Any]":
     """Export a stored factory entry's spec, or a live run's canonical
     machine, to MACHINE.md at ``out_path`` (byte-pretty). Library machines
-    export with ``prime-agent factory export``, which copies the file."""
+    export with ``mixin-agent factory export``, which copies the file."""
     executor = default_factory_executor()
     harness = executor._resolve_harness()
     entry = harness.get("factory", target)
@@ -7549,7 +7549,7 @@ def export_machine(target: str, out_path: "str | Path", *, overwrite: bool = Fal
         )
     raise ValueError(
         f"no stored factory entry or live run {target!r}; export a library machine with "
-        "`prime-agent factory export`"
+        "`mixin-agent factory export`"
     )
 
 
@@ -7979,9 +7979,9 @@ watched = await rlm.factory.watch(result["run_id"], 30)
 
 A machine can also be a directory: `machine.toml` for the graph, Markdown
 prompts, TOML rubrics, and `nodes/*.py` for python states. Nothing in it is
-generated, so it shares as-is. `prime-agent factory validate <dir>` checks
+generated, so it shares as-is. `mixin-agent factory validate <dir>` checks
 it (types, ports, routes, joins, reachability, prompt placeholders) with
-the same Rust loader a session uses; `prime-agent factory convert <name>
+the same Rust loader a session uses; `mixin-agent factory convert <name>
 --out <dir>` turns a MACHINE.md machine into one.
 
 ```toml
@@ -8049,7 +8049,7 @@ route = { on = "verdict.decision", approve = "ship", rework = "plan" }
   `PRIME_AGENT_MACHINES_DIR` redirects the level at a team directory)
   first, the personal `machines/` library under the agent dir second; the
   earlier level wins on name conflicts, and within a level a machine
-  directory wins. `prime-agent factory list | import | export` manages
+  directory wins. `mixin-agent factory list | import | export` manages
   them: list shows what loads (broken folders print as warnings), import
   checks the spec like a stored one so an invalid machine never persists,
   and export copies a library MACHINE.md verbatim to a fresh path (an

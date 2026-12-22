@@ -129,7 +129,7 @@ fn serve(
 // readiness panic abandons it, and that fails the test anyway.
 #[allow(clippy::zombie_processes)]
 fn spawn_daemon(socket: &Path, home: &Path, agent_dir: &Path) -> Daemon {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_prime-agent"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mixin-agent"));
     command
         .args(["--mode", "daemon", "--daemon-socket"])
         .arg(socket)
@@ -156,7 +156,7 @@ fn spawn_daemon(socket: &Path, home: &Path, agent_dir: &Path) -> Daemon {
         pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
         "15000",
     );
-    let child = command.spawn().expect("spawn prime-agent --mode daemon");
+    let child = command.spawn().expect("spawn mixin-agent --mode daemon");
     // `bind(2)` creates the socket file before the supervisor listens, so
     // readiness is a successful connect, not the file.
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -346,7 +346,7 @@ impl Fixture {
 
 /// The `-r <id> -p <prompt>` run against the fixture daemon.
 fn print_command(fixture: &Fixture, session_id: &str, prompt: &str) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_prime-agent"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mixin-agent"));
     command
         .args(["--daemon-socket"])
         .arg(&fixture.socket)

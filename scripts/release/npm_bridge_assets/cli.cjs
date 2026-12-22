@@ -14,7 +14,7 @@ const metadata = require(path.join(packageRoot, "package.json"));
 const prefix = path.resolve(process.env.PRIME_AGENT_RUST_PREFIX || path.join(os.homedir(), ".local"));
 // npm may recreate prefix/bin/prime-agent as this package's symlink on every
 // reinstall. Invoke the payload directly, never that mutually managed path.
-const executable = path.join(prefix, "share", "prime-agent", "prime-agent");
+const executable = path.join(prefix, "share", "mixin-agent", "mixin-agent");
 const args = process.argv.slice(2);
 const coordinator = args.includes("--internal-update-restart-coordinator");
 const delegatedUpdate = process.env.PRIME_AGENT_INTERNAL_TS_UPDATE === "1";
@@ -47,13 +47,13 @@ const receipt = path.join(receiptDir, metadata.version);
 const failedReceipt = `${receipt}.failed`;
 const legacySocketMarker = path.join(receiptDir, "legacy-daemon-socket");
 const legacySocket = path.join(os.tmpdir(), `prime-agent-${process.getuid()}`, "daemon.sock");
-const rustSocket = path.join(process.env.TMPDIR || "/tmp", `prime-agent-rust-${process.getuid()}`, "daemon.sock");
+const rustSocket = path.join(process.env.TMPDIR || "/tmp", `mixin-agent-${process.getuid()}`, "daemon.sock");
 // Same rule as pa-daemon socket_dir(): non-Linux sun_path caps a unix
-// socket at 103 bytes, so a too-deep TMPDIR pins /tmp/prime-agent-rust-<uid>.
+// socket at 103 bytes, so a too-deep TMPDIR pins /tmp/mixin-agent-<uid>.
 const pinnedRustSocket = process.platform !== "linux" && Buffer.byteLength(rustSocket) > 103
-  ? path.join("/tmp", `prime-agent-rust-${process.getuid()}`, "daemon.sock") : rustSocket;
+  ? path.join("/tmp", `mixin-agent-${process.getuid()}`, "daemon.sock") : rustSocket;
 const nativeEnvironment = { ...process.env,
-  PRIME_AGENT_CODING_AGENT_DIR: process.env.PRIME_AGENT_CODING_AGENT_DIR || path.join(os.homedir(), ".prime/agent"),
+  PRIME_AGENT_CODING_AGENT_DIR: process.env.PRIME_AGENT_CODING_AGENT_DIR || path.join(os.homedir(), ".mixin-agent"),
   PRIME_AGENT_DAEMON_SOCKET: process.env.PRIME_AGENT_DAEMON_SOCKET ||
     (coordinator || fs.existsSync(legacySocketMarker) ? legacySocket : pinnedRustSocket),
 };
@@ -156,10 +156,10 @@ async function launchFallback(reason) {
   if (fallbackMetadata.name !== "prime-agent" || fallbackMetadata.version !== fallback.version) {
     throw new Error("The TypeScript recovery payload has an unexpected package identity");
   }
-  if (delegatedUpdate) console.error("prime-agent: Checking the latest release with the preserved TypeScript updater.");
+  if (delegatedUpdate) console.error("mixin-agent: Checking the latest release with the preserved TypeScript updater.");
   else {
-    console.error(`prime-agent: Rust ${metadata.version} migration failed: ${reason}`);
-    console.error(`prime-agent: Continuing with TypeScript ${fallback.version}. Run prime-agent update to retry the Rust upgrade.`);
+    console.error(`mixin-agent: Rust ${metadata.version} migration failed: ${reason}`);
+    console.error(`mixin-agent: Continuing with TypeScript ${fallback.version}. Run mixin-agent update to retry the Rust upgrade.`);
   }
   const environment = { ...process.env, PI_PACKAGE_DIR: fallbackRoot, PRIME_AGENT_INSTALL_METHOD: "node" };
   const modules = path.dirname(packageRoot);
@@ -336,16 +336,16 @@ main().catch(async error => {
     fs.mkdirSync(receiptDir, { recursive: true });
     fs.writeFileSync(failedReceipt, `${error.message}\n`);
   } catch (recordError) {
-    console.error(`prime-agent: Could not record the failed migration: ${recordError.message}`);
+    console.error(`mixin-agent: Could not record the failed migration: ${recordError.message}`);
   }
   if (updateRequested) {
-    console.error(`prime-agent: Rust migration failed: ${error.message}. TypeScript recovery remains available on the next launch.`);
+    console.error(`mixin-agent: Rust migration failed: ${error.message}. TypeScript recovery remains available on the next launch.`);
     process.exitCode = error.exitCode || 1;
     return;
   }
   try { await launchFallback(error.message); }
   catch (fallbackError) {
-    console.error(`prime-agent: TypeScript recovery could not start: ${fallbackError.message}`);
+    console.error(`mixin-agent: TypeScript recovery could not start: ${fallbackError.message}`);
     process.exitCode = 1;
   }
 });

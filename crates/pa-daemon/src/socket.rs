@@ -103,7 +103,7 @@ pub async fn prepare_socket_path(path: &Path) -> Result<()> {
     prepare_locked_socket_path(path).await
 }
 
-/// Create a socket directory prime-agent owns (the default one, or one it
+/// Create a socket directory mixin-agent owns (the default one, or one it
 /// creates for a custom socket) and refuse it unless it is a real directory
 /// owned by the current user: another user who pre-created or symlinked it
 /// could swap the socket. Then restrict it to the owner.

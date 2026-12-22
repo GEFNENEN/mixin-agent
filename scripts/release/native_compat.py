@@ -22,7 +22,7 @@ COMPAT_ASSETS = (
     "PHOTON-LICENSE.md",
 )
 REQUIRED_NATIVE_FILES = (
-    "prime-agent", "package.json", "install.sh",
+    "mixin-agent", "package.json", "install.sh",
     "prime-agent-runtime/pyproject.toml", "prime-agent-runtime/src/rlm/repl.py",
     *COMPAT_ASSETS,
 )
@@ -59,7 +59,7 @@ def validate_compatibility_archive(path: Path) -> None:
             if member.name in members:
                 raise ValueError(f"duplicate member in compatibility archive: {member.name}")
             members[member.name] = member
-        windows = "prime-agent.exe" in members
+        windows = "mixin-agent.exe" in members
         required = ("package.json",) if windows else REQUIRED_NATIVE_FILES
         for name in required:
             member = members.get(name)

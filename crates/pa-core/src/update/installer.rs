@@ -1,14 +1,13 @@
-//! The installer-takeover update funnel: `prime-agent update` and the TUI's
+//! The installer update funnel: `mixin-agent update` and the TUI's
 //! `/update` download the stable channel's installer and run it — the
 //! latest release's `install.sh` asset (anonymous GitHub Releases asset
 //! downloads; no gh, no token, no API surface). The script is the single source of truth for the whole
-//! move — it resolves and downloads the latest build, uninstalls the
-//! TypeScript version, publishes the payload, and never touches
-//! `~/.prime/agent` (the sessions and configuration the products share).
+//! move — it resolves and downloads the latest build, publishes the payload,
+//! and never touches `~/.mixin-agent` (this product's agent store).
 //! The command's contract is "fetch from the channel, run it". This module only fetches and execs
-//! the script, then reports what landed; every install/uninstall decision
-//! stays in the script the installer-takeover lane owns, so the two
-//! surfaces can never drift from it.
+//! the script, then reports what landed; every install decision stays in the
+//! script the update channel owns, so the two surfaces can never drift from
+//! it.
 
 use std::io::{Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
@@ -38,16 +37,27 @@ pub const OFFICIAL_INSTALLER_URL: &str =
     "https://github.com/GEFNENEN/mixin-agent/releases/latest/download/install.sh";
 
 /// `install-rust.sh` as this build shipped it. The local operations
-/// (`prime-agent update --rollback` and `--archive`) run this copy: they
+/// (`mixin-agent update --rollback` and `--archive`) run this copy: they
 /// need no network, and the script matches the layout this build was
 /// installed with.
 const BUNDLED_INSTALLER: &str = include_str!("../../../../install-rust.sh");
 
-/// The payload binary's file name under `<prefix>/share/prime-agent`.
+/// The payload directory's name under `<prefix>/share/`.
+const PAYLOAD_DIR: &str = "mixin-agent";
+
+/// The installer's ownership marker under the payload dir.
+fn install_marker_path(prefix: &Path) -> PathBuf {
+    prefix
+        .join("share")
+        .join(PAYLOAD_DIR)
+        .join(".mixin-agent-install")
+}
+
+/// The payload binary's file name under `<prefix>/share/mixin-agent`.
 const PAYLOAD_BINARY: &str = if cfg!(windows) {
-    "prime-agent.exe"
+    "mixin-agent.exe"
 } else {
-    "prime-agent"
+    "mixin-agent"
 };
 
 /// The small-file budget for the script download (the script is a few KB;
@@ -188,8 +198,7 @@ pub async fn run_installer(
 /// prefix: platform preflight, fetch the branch's installer script, and
 /// exec it with the environment passed through (the installer's own
 /// `PRIME_AGENT_RUST_*` knobs ride the process environment; the script
-/// owns download, the TypeScript uninstall, the publish, and the
-/// `~/.prime/agent` preserve). On success the
+/// owns download, the publish, and the `~/.mixin-agent` preserve). On success the
 /// launcher's `--version` answers the new version; on failure the
 /// previous install is kept (the script's own rollback covers a
 /// mid-publish crash).
@@ -238,7 +247,7 @@ pub async fn run_bundled_installer(
     #[cfg(windows)]
     if caller_owns_payload(prefix) {
         // THE HANDOFF (Windows rename rule): this process's image sits inside
-        // <prefix>/share/prime-agent and Windows refuses to rename a directory
+        // <prefix>/share/mixin-agent and Windows refuses to rename a directory
         // that contains a running image, so the script's publish step can only
         // succeed after this process exits. The child is spawned without
         // waiting and inherits the terminal, so the installer's own steps and
@@ -326,7 +335,7 @@ pub async fn run_bundled_installer(
 }
 
 /// The install prefix of an installer-owned binary: `exe` is
-/// `<prefix>/share/prime-agent/prime-agent` (`prime-agent.exe` on Windows)
+/// `<prefix>/share/mixin-agent/mixin-agent` (`mixin-agent.exe` on Windows)
 /// and that payload carries the installer's marker. `None` for any other
 /// binary (a managed release, a development build).
 #[must_use]
@@ -334,14 +343,14 @@ fn installer_prefix_of(exe: &Path) -> Option<PathBuf> {
     let payload = exe.parent()?;
     let share = payload.parent()?;
     let owned = exe.file_name()? == PAYLOAD_BINARY
-        && payload.file_name()? == "prime-agent"
+        && payload.file_name()? == PAYLOAD_DIR
         && share.file_name()? == "share";
     let prefix = share.parent()?;
     (owned && has_install_marker(prefix)).then(|| prefix.to_path_buf())
 }
 
 /// The install prefix of the running binary when the installer owns it
-/// (`<prefix>/share/prime-agent/prime-agent` in a marked payload).
+/// (`<prefix>/share/mixin-agent/mixin-agent` in a marked payload).
 #[must_use]
 pub fn running_installer_prefix() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
@@ -354,7 +363,7 @@ pub fn running_installer_prefix() -> Option<PathBuf> {
 }
 
 /// True when this process's own image is the payload binary of `prefix`
-/// (`<prefix>/share/prime-agent/prime-agent.exe` with the install marker):
+/// (`<prefix>/share/mixin-agent/mixin-agent.exe` with the install marker):
 /// the Windows rename rule — a running image locks its directory, so an
 /// installer child can only publish this payload after this process exits.
 /// On unix a rename never fights a running image, so the answer is false.
@@ -448,7 +457,7 @@ fn normalize_marker_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
 /// [`has_install_marker`]: a ps1-written marker can be UTF-16 or
 /// BOM-prefixed, and the version line of an encoded marker must read too.
 fn installed_version(prefix: &Path) -> Option<String> {
-    let bytes = std::fs::read(prefix.join("share/prime-agent/.prime-agent-install")).ok()?;
+    let bytes = std::fs::read(install_marker_path(prefix)).ok()?;
     let normalized = normalize_marker_bytes(&bytes).into_owned();
     let marker = String::from_utf8_lossy(&normalized);
     let version = marker.lines().nth(1)?.strip_prefix("version ")?.trim();
@@ -456,7 +465,7 @@ fn installed_version(prefix: &Path) -> Option<String> {
 }
 
 /// Whether the prefix carries the installer's own install marker (the
-/// `.prime-agent-install` under the prefix's share dir) whose first line
+/// `.mixin-agent-install` under the prefix's share dir) whose first line
 /// has the installer's own write shape — "install-rust.sh channel <name>".
 /// The exact prefix is the ownership proof: a foreign or pre-marker tree
 /// is never installer-owned.
@@ -468,7 +477,7 @@ fn has_install_marker(prefix: &Path) -> bool {
     // Flattening the NULs and stripping a leading BOM keeps the exact
     // prefix check working for this script's own ASCII writes and for the
     // ps1-written ones alike (a plain marker passes through untouched).
-    let Ok(bytes) = std::fs::read(prefix.join("share/prime-agent/.prime-agent-install")) else {
+    let Ok(bytes) = std::fs::read(install_marker_path(prefix)) else {
         return false;
     };
     let bytes = normalize_marker_bytes(&bytes);
@@ -527,10 +536,8 @@ async fn fetch_script(url: &str) -> Result<(PathBuf, std::fs::File)> {
 /// the bytes written here, and the name only serves the post-run
 /// cleanup.
 fn write_script(bytes: &[u8]) -> Result<(PathBuf, std::fs::File)> {
-    let script = std::env::temp_dir().join(format!(
-        "prime-agent-update-{}.sh",
-        uuid::Uuid::now_v7().simple()
-    ));
+    let suffix = uuid::Uuid::now_v7().simple();
+    let script = std::env::temp_dir().join(format!("mixin-agent-update-{suffix}.sh"));
     let mut options = std::fs::OpenOptions::new();
     options.create_new(true).read(true).write(true);
     #[cfg(unix)]
@@ -624,18 +631,6 @@ fn installer_child_cwd(agent_dir: Option<&Path>) -> std::result::Result<PathBuf,
         )));
     }
     let cwd = agent_dir.join("update-cwd");
-    // Record only the product's own directories (`agent_dir` and its
-    // `~/.prime`-shaped parent) when this call creates them so they are
-    // tightened best-effort without touching missing prefixes above them.
-    let mut created: Vec<PathBuf> = Vec::new();
-    if let Some(agent_parent) = agent_dir.parent() {
-        for candidate in [Some(agent_dir), Some(agent_parent)] {
-            let Some(candidate) = candidate else { continue };
-            if std::fs::symlink_metadata(candidate).is_err() {
-                created.push(candidate.to_path_buf());
-            }
-        }
-    }
     // Reject a non-directory leaf BEFORE creating or restricting
     // anything: `create_dir_all` and `restrict_dir` both follow symlinks,
     // so an `update-cwd` symlink standing in for a directory would have
@@ -658,16 +653,9 @@ fn installer_child_cwd(agent_dir: Option<&Path>) -> std::result::Result<PathBuf,
             }
         }
     }
-    for path in &created {
-        // Only a real directory is tightened: `restrict_dir` follows
-        // symlinks, and nothing but the directory this call just created
-        // may be chmod'd.
-        if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
-            let _ = crate::platform::perms::restrict_dir(path);
-        }
-    }
-    // Tighten a pre-existing agent dir only when it is a real directory,
-    // never through a symlink.
+    // Tighten the agent dir (the product's own directory, whether this call
+    // created it or it pre-existed) only when it is a real directory, never
+    // through a symlink; the home directory above it is never restricted.
     if std::fs::symlink_metadata(agent_dir).is_ok_and(|metadata| metadata.is_dir()) {
         let _ = crate::platform::perms::restrict_dir(agent_dir);
     }
@@ -805,17 +793,17 @@ fn output_tail(captured: &std::process::Output) -> Option<String> {
     (!joined.is_empty()).then_some(joined)
 }
 
-/// The installed launcher's `--version` answer: the takeover layout's `bin/prime-agent` first, the
-/// pre-takeover `bin/prime-agent-rust` second, and only answers stamped `-continuous.<commit>`
-/// count (the TS product's launcher never matches).
+/// The installed launcher's `--version` answer (`bin/mixin-agent`, and its
+/// `.cmd` twin on Windows); only answers stamped `-continuous.<commit>`
+/// count (an unknown launcher never matches).
 async fn launcher_version(prefix: &Path) -> Option<String> {
     // The launcher names: the .cmd twin on Windows (the sh-script launcher
     // cannot be exec'd by CreateProcess; Rust runs .cmd through cmd.exe),
-    // the sh launcher pair on unix (the pre-takeover name second).
+    // the sh launcher on unix.
     #[cfg(windows)]
-    const LAUNCHER_NAMES: [&str; 2] = ["prime-agent.cmd", "prime-agent"];
+    const LAUNCHER_NAMES: [&str; 2] = ["mixin-agent.cmd", "mixin-agent"];
     #[cfg(not(windows))]
-    const LAUNCHER_NAMES: [&str; 2] = ["prime-agent", "prime-agent-rust"];
+    const LAUNCHER_NAMES: [&str; 1] = ["mixin-agent"];
     for name in LAUNCHER_NAMES {
         let launcher = prefix.join("bin").join(name);
         if !launcher.is_file() {
@@ -980,27 +968,27 @@ mod tests {
         assert_eq!(mode & 0o777, 0o755, "the symlink target was not restricted");
     }
 
-    /// A pre-existing 0775 `~/.prime` parent (Ubuntu default umask 002) and
-    /// a sticky `/tmp` ancestor must not break `prime-agent update`: the
+    /// A pre-existing 0775 home directory (Ubuntu default umask 002) and a
+    /// sticky `/tmp` ancestor must not break `mixin-agent update`: the
     /// installer runs python with `-I` and uv with `--no-config`, and
-    /// `update-cwd` is still created 0700 under the agent dir.
+    /// `update-cwd` is still created 0700 under the agent dir while the home
+    /// directory above the agent dir keeps its mode.
     #[cfg(unix)]
     #[test]
-    fn pre_existing_group_writable_prime_parent_and_sticky_tmp_ancestor_still_resolve() {
+    fn pre_existing_group_writable_home_and_sticky_tmp_ancestor_still_resolve() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
         let dir = tempfile::Builder::new()
             .prefix("pa-umask002-")
             .tempdir()
             .expect("tempdir under /tmp");
-        let prime = dir.path().join(".prime");
-        let agent = prime.join("agent");
-        std::fs::create_dir_all(&agent).expect("create pre-existing .prime/agent");
-        std::fs::set_permissions(&prime, std::fs::Permissions::from_mode(0o775))
-            .expect("simulate Ubuntu umask 002 ~/.prime");
+        let home = dir.path();
+        std::fs::set_permissions(home, std::fs::Permissions::from_mode(0o775))
+            .expect("simulate Ubuntu umask 002 home");
+        let agent = home.join(".mixin-agent");
 
         let pinned = installer_child_cwd(Some(&agent))
-            .expect("pre-existing 0775 .prime under /tmp must still resolve");
+            .expect("pre-existing 0775 home under /tmp must still resolve");
         assert_eq!(
             pinned,
             agent
@@ -1013,33 +1001,28 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(leaf_mode, 0o700, "update-cwd leaf is owner-only");
-        let prime_mode = std::fs::symlink_metadata(&prime)
-            .expect("stat .prime")
+        let home_mode = std::fs::symlink_metadata(home)
+            .expect("stat the home")
             .mode()
             & 0o777;
-        assert_eq!(
-            prime_mode, 0o775,
-            "pre-existing .prime parent mode is untouched"
-        );
+        assert_eq!(home_mode, 0o775, "the pre-existing home mode is untouched");
     }
 
-    /// A first run creates the agent state dir and its parent under the
-    /// process umask: every created ancestor is tightened to owner-only,
-    /// not just the leaf (umask 002 would otherwise leave them
-    /// group-writable and the ancestor verification would refuse).
+    /// A first run creates the agent state dir under the caller's home: the
+    /// created agent dir and its `update-cwd` leaf are tightened to owner-only
+    /// (umask 002 would otherwise leave the agent dir group-writable).
     #[cfg(unix)]
     #[test]
-    fn created_ancestors_are_tightened_not_just_the_leaf() {
+    fn created_agent_dir_is_tightened_with_the_cwd() {
         use std::os::unix::fs::MetadataExt;
 
         let dir = private_scratch_dir();
-        // A first-run layout: neither `prime` nor `prime/agent` exists yet.
-        let prime = dir.path().join("prime");
-        let agent = prime.join("agent");
+        // A first-run layout: `.mixin-agent` does not exist yet.
+        let agent = dir.path().join(".mixin-agent");
         let pinned = installer_child_cwd(Some(&agent)).expect("resolve the installer cwd");
-        for path in [&prime, &agent, &pinned] {
+        for path in [&agent, &pinned] {
             let mode = std::fs::symlink_metadata(path)
-                .expect("stat the created ancestor")
+                .expect("stat the created directory")
                 .mode()
                 & 0o777;
             assert_eq!(mode, 0o700, "{} is owner-only", path.display());
@@ -1061,18 +1044,13 @@ mod tests {
             .expect("stat the control")
             .mode()
             & 0o777;
-        // A missing prefix above the product's own two directories.
-        let agent = dir
-            .path()
-            .join("missing-prefix")
-            .join("prime")
-            .join("agent");
+        // A missing prefix above the product's own directory.
+        let agent = dir.path().join("missing-prefix").join(".mixin-agent");
         let pinned = installer_child_cwd(Some(&agent)).expect("resolve the installer cwd");
-        let prime = dir.path().join("missing-prefix").join("prime");
-        // The product's own directories are owner-only...
-        for path in [&prime, &pinned] {
+        // The product's own directory is owner-only...
+        for path in [&agent, &pinned] {
             let mode = std::fs::symlink_metadata(path)
-                .expect("stat the created ancestor")
+                .expect("stat the created directory")
                 .mode()
                 & 0o777;
             assert_eq!(mode, 0o700, "{} is owner-only", path.display());
@@ -1232,10 +1210,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn isolated_python_ignores_a_planted_cwd_module() {
-        let planted = std::env::temp_dir().join(format!(
-            "prime-agent-update-hijack-{}.json-check",
-            uuid::Uuid::now_v7().simple()
-        ));
+        let suffix = uuid::Uuid::now_v7().simple();
+        let planted =
+            std::env::temp_dir().join(format!("mixin-agent-update-hijack-{suffix}.json-check"));
         std::fs::create_dir(&planted).expect("create the hijack cwd");
         std::fs::write(planted.join("json.py"), b"import sys; sys.exit(9)\n")
             .expect("plant the shadowing module");
@@ -1280,7 +1257,7 @@ mod tests {
         assert_eq!(error.to_string(), super::super::INSECURE_UPDATE_URL_MESSAGE);
     }
 
-    /// The platform map `prime-agent update --check` names on every
+    /// The platform map `mixin-agent update --check` names on every
     /// supported platform pair (the same set install-rust.sh's uname case
     /// resolves): the Windows pair ships the MSVC target, and the refusal
     /// covers every other pair with the full matrix in the message.
@@ -1319,7 +1296,7 @@ mod tests {
     fn the_install_marker_reads_the_ps1_encoded_bytes() {
         let dir = tempfile::TempDir::new().unwrap();
         let prefix = dir.path().join("prefix");
-        let payload = prefix.join("share/prime-agent");
+        let payload = prefix.join("share/mixin-agent");
         std::fs::create_dir_all(&payload).unwrap();
         let cases: [(&str, Vec<u8>); 4] = [
             ("utf-16le", {
@@ -1353,7 +1330,7 @@ mod tests {
             ),
         ];
         for (name, bytes) in cases {
-            std::fs::write(payload.join(".prime-agent-install"), &bytes).unwrap();
+            std::fs::write(payload.join(".mixin-agent-install"), &bytes).unwrap();
             assert!(
                 has_install_marker(&prefix),
                 "{name}: the ps1-era encoding reads back as the installer's marker"
@@ -1374,23 +1351,23 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let prefix = dir.path().join("prefix");
         assert!(!has_install_marker(&prefix));
-        let share = prefix.join("share/prime-agent");
+        let share = prefix.join("share/mixin-agent");
         std::fs::create_dir_all(&share).unwrap();
         std::fs::write(
-            share.join(".prime-agent-install"),
+            share.join(".mixin-agent-install"),
             "install-rust.sh channel stable\nversion 0.10.0\n",
         )
         .unwrap();
         assert!(has_install_marker(&prefix));
-        std::fs::write(share.join(".prime-agent-install"), "foreign\n").unwrap();
+        std::fs::write(share.join(".mixin-agent-install"), "foreign\n").unwrap();
         assert!(!has_install_marker(&prefix));
         std::fs::write(
-            share.join(".prime-agent-install"),
+            share.join(".mixin-agent-install"),
             "other installer channel stable\n",
         )
         .unwrap();
         assert!(!has_install_marker(&prefix));
-        std::fs::write(share.join(".prime-agent-install"), "channel stable\n").unwrap();
+        std::fs::write(share.join(".mixin-agent-install"), "channel stable\n").unwrap();
         assert!(!has_install_marker(&prefix));
     }
 
@@ -1401,12 +1378,12 @@ mod tests {
     fn installer_prefix_of_needs_the_payload_path_and_the_marker() {
         let dir = tempfile::TempDir::new().unwrap();
         let prefix = dir.path().join("prefix");
-        let payload = prefix.join("share/prime-agent");
+        let payload = prefix.join("share/mixin-agent");
         std::fs::create_dir_all(&payload).unwrap();
         let exe = payload.join(PAYLOAD_BINARY);
         assert_eq!(installer_prefix_of(&exe), None, "no marker: not owned");
         std::fs::write(
-            payload.join(".prime-agent-install"),
+            payload.join(".mixin-agent-install"),
             "install-rust.sh channel stable\nversion 0.9.9-beta.10\n",
         )
         .unwrap();
@@ -1415,7 +1392,7 @@ mod tests {
         // A binary elsewhere in the tree, or a managed release, is not.
         assert_eq!(installer_prefix_of(&payload.join("other")), None);
         assert_eq!(
-            installer_prefix_of(&prefix.join("releases/0.9.8/prime-agent")),
+            installer_prefix_of(&prefix.join("releases/0.9.8/mixin-agent")),
             None
         );
     }
@@ -1429,10 +1406,10 @@ mod tests {
     fn caller_owns_payload_stays_false_for_a_staged_prefix_on_unix() {
         let dir = tempfile::TempDir::new().unwrap();
         let prefix = dir.path().join("prefix");
-        let payload = prefix.join("share/prime-agent");
+        let payload = prefix.join("share/mixin-agent");
         std::fs::create_dir_all(&payload).unwrap();
         std::fs::write(
-            payload.join(".prime-agent-install"),
+            payload.join(".mixin-agent-install"),
             "install-rust.sh channel stable\nversion 0.9.9-beta.10\n",
         )
         .unwrap();
@@ -1452,10 +1429,10 @@ mod tests {
     fn caller_owns_payload_needs_the_running_image_on_windows() {
         let dir = tempfile::TempDir::new().unwrap();
         let prefix = dir.path().join("prefix");
-        let payload = prefix.join("share/prime-agent");
+        let payload = prefix.join("share/mixin-agent");
         std::fs::create_dir_all(&payload).unwrap();
         std::fs::write(
-            payload.join(".prime-agent-install"),
+            payload.join(".mixin-agent-install"),
             "install-rust.sh channel stable\nversion 0.9.9-beta.10\n",
         )
         .unwrap();
@@ -1513,7 +1490,9 @@ mod tests {
         fn new(root: &Path) -> Self {
             let session_file = root
                 .join("home")
-                .join(".prime/agent/sessions/session.jsonl");
+                .join(".mixin-agent")
+                .join("sessions")
+                .join("session.jsonl");
             std::fs::create_dir_all(session_file.parent().expect("session dir"))
                 .expect("session dir");
             let bytes =
@@ -1546,20 +1525,9 @@ set -eu
 # Fails only under a controlling terminal (a developer run or `script`); headless CI has none.
 if ( : <>/dev/tty ) 2>/dev/null || [ -t 0 ]; then echo "the captured installer reached the terminal" >&2; exit 9; fi
 mkdir -p "${PRIME_AGENT_RUST_PREFIX}/bin"
-printf '#!/bin/sh\necho "9.9.9-continuous.0123456789abcdef"\n' > "${PRIME_AGENT_RUST_PREFIX}/bin/prime-agent"
-chmod 0755 "${PRIME_AGENT_RUST_PREFIX}/bin/prime-agent"
+printf '#!/bin/sh\necho "9.9.9-continuous.0123456789abcdef"\n' > "${PRIME_AGENT_RUST_PREFIX}/bin/mixin-agent"
+chmod 0755 "${PRIME_AGENT_RUST_PREFIX}/bin/mixin-agent"
 echo "installed: 9.9.9-continuous.0123456789abcdef"
-"#;
-
-    /// The pre-takeover installer: the launcher carries the legacy `prime-agent-rust`
-    /// name the probe still accepts. Unix only: same sh-script class as [`MOCK_INSTALLER`].
-    #[cfg(unix)]
-    const LEGACY_INSTALLER: &str = r#"#!/bin/sh
-set -eu
-mkdir -p "${PRIME_AGENT_RUST_PREFIX}/bin"
-printf '#!/bin/sh\necho "9.9.8-continuous.fedcba9876543210"\n' > "${PRIME_AGENT_RUST_PREFIX}/bin/prime-agent-rust"
-chmod 0755 "${PRIME_AGENT_RUST_PREFIX}/bin/prime-agent-rust"
-echo "installed: 9.9.8-continuous.fedcba9876543210"
 "#;
 
     fn sandbox() -> (tempfile::TempDir, Preserve, PathBuf) {
@@ -1663,7 +1631,7 @@ echo "installed: 9.9.8-continuous.fedcba9876543210"
             Some("9.9.9-continuous.0123456789abcdef"),
             "the probe reads the launcher's own --version answer"
         );
-        let launcher = prefix.join("bin/prime-agent");
+        let launcher = prefix.join("bin/mixin-agent");
         assert!(launcher.is_file(), "the launcher landed");
         let mode = std::fs::metadata(&launcher).expect("launcher metadata");
         assert!(unix_mode_is_executable(&mode), "the launcher is executable");
@@ -1673,26 +1641,10 @@ echo "installed: 9.9.8-continuous.fedcba9876543210"
 
     #[tokio::test]
     #[cfg(unix)]
-    async fn the_probe_still_reads_a_pre_takeover_launchers_version() {
-        let (root, _preserve, prefix) = sandbox();
-        let installed =
-            run_installer_from(&serve(LEGACY_INSTALLER), &prefix, InstallerOutput::Capture)
-                .await
-                .expect("the funnel installs the legacy-named build");
-        assert_eq!(
-            installed.version.as_deref(),
-            Some("9.9.8-continuous.fedcba9876543210"),
-            "the pre-takeover launcher answers through the probe"
-        );
-        drop(root);
-    }
-
-    #[tokio::test]
-    #[cfg(unix)]
     async fn a_failed_installer_keeps_the_previous_install_and_reports_the_error() {
         let (root, preserve, prefix) = sandbox();
         std::fs::create_dir_all(prefix.join("bin")).expect("bin dir");
-        let previous = prefix.join("bin/prime-agent");
+        let previous = prefix.join("bin/mixin-agent");
         std::fs::write(&previous, "#!/bin/sh\necho 9.9.7-continuous.0000001\n")
             .expect("previous launcher");
         make_executable(&previous);

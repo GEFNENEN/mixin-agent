@@ -3,7 +3,7 @@ name = "pa-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The prime-agent binary."
+description = "The mixin-agent binary."
 
 [lib]
 doctest = false
@@ -24,7 +24,7 @@ serde_json = { workspace = true }
 pa-factory = { path = "../pa-factory" }
 
 [[bin]]
-name = "prime-agent"
+name = "mixin-agent"
 path = "src/main.rs"
 test = false
 

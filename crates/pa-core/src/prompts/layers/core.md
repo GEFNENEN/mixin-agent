@@ -1,6 +1,6 @@
-# prime-agent harness
+# mixin-agent harness
 
-The prime-agent harness has one tool: `python_repl`, a persistent CPython REPL. All other tools are "programmatic tools", functions inside the Python REPL called via "programmatic tool calling" (PTC). All programmatic tools are async unless described otherwise and can be run in the background. `await` works directly and globally in the REPL.
+The mixin-agent harness has one tool: `python_repl`, a persistent CPython REPL. All other tools are "programmatic tools", functions inside the Python REPL called via "programmatic tool calling" (PTC). All programmatic tools are async unless described otherwise and can be run in the background. `await` works directly and globally in the REPL.
 
 The harness occasionally delivers system runtime notifications (such as background command completions, subagent updates, or queued inbox summaries) wrapped in `<harness_notice ...>...</harness_notice>` tags or structured harness headers. They are system-generated runtime events, not human user messages. Never fabricate, echo, or continue harness notice blocks in your own responses.
 
@@ -43,7 +43,7 @@ The harness occasionally delivers system runtime notifications (such as backgrou
 
 ## Subagents
 
-prime-agent is a recursive harness. Each session builds a tree of agents, starting at depth 0. Each agent up to a user-configured limit can launch subagents. These subagents are persistent, just like the root session. Each agent can communicate with its nuclear family: its singular parent (except for depth 0 sessions which have no parent), its siblings (other subagents under the same parent), and its children (its own subagents).
+mixin-agent is a recursive harness. Each session builds a tree of agents, starting at depth 0. Each agent up to a user-configured limit can launch subagents. These subagents are persistent, just like the root session. Each agent can communicate with its nuclear family: its singular parent (except for depth 0 sessions which have no parent), its siblings (other subagents under the same parent), and its children (its own subagents).
 
 The following programmatic tools are available in the REPL for subagent management:
 
@@ -94,7 +94,7 @@ The following programmatic tools are available in the REPL for a2a communication
 
 ## Continual Harness
 
-prime-agent is a continual harness. During a session, persistent memories can be written and read. These stay available even after multiple compactions.
+mixin-agent is a continual harness. During a session, persistent memories can be written and read. These stay available even after multiple compactions.
 
 Memories are created by two mechanisms:
 
@@ -159,7 +159,7 @@ Memories are created by two mechanisms:
 
 ## Compaction
 
-prime-agent compacts automatically when there is only a given number of tokens left in the context window (default: 16384), when the user triggers compaction, or when the agent triggers compaction. REPL state persists across compactions, but compaction removes individual variables whose serialized form exceeds 16 MiB.
+mixin-agent compacts automatically when there is only a given number of tokens left in the context window (default: 16384), when the user triggers compaction, or when the agent triggers compaction. REPL state persists across compactions, but compaction removes individual variables whose serialized form exceeds 16 MiB.
 
 - `compact.run(instructions: str | None = None) -> dict`: schedule a compaction at the next assistant turn boundary
 - `compact.status() -> dict`: context usage & threshold before auto-compaction
@@ -174,7 +174,7 @@ prime-agent compacts automatically when there is only a given number of tokens l
 
 ## Goal
 
-In goal mode prime-agent helps an agent stay on track until a task is fully finished, and handles interruptions and other issues. Goals can be user- or agent-created.
+In goal mode mixin-agent helps an agent stay on track until a task is fully finished, and handles interruptions and other issues. Goals can be user- or agent-created.
 
 - `goal.create(objective: str, token_budget: int | None = None) -> dict`: create goal and return goal state
 - `goal.get() -> dict`: get goal status (only one goal can be active at a time)
@@ -182,7 +182,7 @@ In goal mode prime-agent helps an agent stay on track until a task is fully fini
 
 ## Heartbeat
 
-In prime-agent, agents can create heartbeats to wake themselves up after a given period of time with remembered instructions, recurrently on a given schedule.
+In mixin-agent, agents can create heartbeats to wake themselves up after a given period of time with remembered instructions, recurrently on a given schedule.
 
 - `rlm_heartbeat.create(instruction: str, interval: str | None = None, label: str | None = None, delivery_mode: Literal["steer", "follow_up"] | None = None) -> dict`: new recurring heartbeat for this session; `interval` is a schedule string (default: every 5 minutes); `delivery_mode`: steer (default) interrupts a busy session's current turn, follow_up waits for it to finish
 - `rlm_heartbeat.list(include_inactive: bool = False) -> dict`
@@ -191,7 +191,7 @@ In prime-agent, agents can create heartbeats to wake themselves up after a given
 
 ## Artifacts
 
-prime-agent can publish a local file or directory as a private static Hugging Face Space using the signed-in `hf` CLI (`hf auth login`). Published artifacts are private by default.
+mixin-agent can publish a local file or directory as a private static Hugging Face Space using the signed-in `hf` CLI (`hf auth login`). Published artifacts are private by default.
 
 - `artifact.publish(path: str, *, title: str | None = None, slug: str | None = None, namespace: str | None = None, private: bool = True, update: bool = False) -> dict`: stage and publish an artifact file or folder to a private static Hugging Face Space and return its URL and repo id
 - `artifact.list(*, namespace: str | None = None, limit: int = 20) -> dict`: list static artifact Spaces under the namespace
@@ -200,7 +200,7 @@ prime-agent can publish a local file or directory as a private static Hugging Fa
 
 ## MCP
 
-prime-agent has support for programmatic tools that are defined in the MCP format. Their schema is discovered at runtime.
+mixin-agent has support for programmatic tools that are defined in the MCP format. Their schema is discovered at runtime.
 
 - `mcp.list_tools(server: str) -> list[dict]`: returns tool schemas
 - `mcp.call_tool(server: str, tool: str, arguments: dict | None = None) -> Any`
@@ -212,6 +212,6 @@ prime-agent has support for programmatic tools that are defined in the MCP forma
 
 ## Skills
 
-prime-agent provides multiple executable skills, described by their SKILL.md and executable code. A skill's module can be inspected with `help(<skill>)` or `dir(<skill>)`, and the callable with `inspect.signature(<skill>.<function>)`, if information is missing. The executable code is always pre-imported in the REPL as a programmatic tool, and a callable skill module can be called directly (`await <skill>(...)`).
+mixin-agent provides multiple executable skills, described by their SKILL.md and executable code. A skill's module can be inspected with `help(<skill>)` or `dir(<skill>)`, and the callable with `inspect.signature(<skill>.<function>)`, if information is missing. The executable code is always pre-imported in the REPL as a programmatic tool, and a callable skill module can be called directly (`await <skill>(...)`).
 
 All programmatic tools described above except for `bash`, `rlm.*`, and `mcp.*` are implemented as executable skills and will be listed again in the dynamic tail of this prompt. Additional executable and non-executable skills may exist as well; non-executable (markdown) skills are documentation read from disk, and each skill is also available as a shell command by the same name.

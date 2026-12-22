@@ -1,4 +1,4 @@
-"""Prime Agent artifact skill: publish artifacts to Hugging Face Spaces."""
+"""Mixin Agent artifact skill: publish artifacts to Hugging Face Spaces."""
 
 from __future__ import annotations
 

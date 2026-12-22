@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 
 /// The app key every report repeats (each report replaces its record).
-const APP: &str = "prime-agent";
+const APP: &str = "mixin-agent";
 
 /// The states a detection reply without `states=` accepts (fixed by the
 /// protocol's "Feature detection").
@@ -206,12 +206,12 @@ mod tests {
         let mut r = reporter(supported(&BASE_STATES, &BASE_KINDS), blocked);
         assert_eq!(
             r.payload(blocked),
-            "\x1b]7501;state=blocked:app=prime-agent:kind=auth:msg=U2lnbiBpbiByZXF1aXJlZA==\x1b\\"
+            "\x1b]7501;state=blocked:app=mixin-agent:kind=auth:msg=U2lnbiBpbiByZXF1aXJlZA==\x1b\\"
         );
         r.support = supported(&BASE_STATES, &["question"]);
         assert_eq!(
             r.payload(blocked),
-            "\x1b]7501;state=blocked:app=prime-agent:msg=U2lnbiBpbiByZXF1aXJlZA==\x1b\\"
+            "\x1b]7501;state=blocked:app=mixin-agent:msg=U2lnbiBpbiByZXF1aXJlZA==\x1b\\"
         );
         r.support = supported(&["working", "idle"], &[]);
         assert_eq!(r.owed(), Some(Status::Idle));

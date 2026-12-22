@@ -1,4 +1,4 @@
-"""Prime Agent artifact skill: publish artifacts to Hugging Face Spaces.
+"""Mixin Agent artifact skill: publish artifacts to Hugging Face Spaces.
 
 An artifact is a shareable deliverable: an interactive HTML report, a
 multi-file web app or dashboard, an image or SVG chart, or a document or
@@ -147,17 +147,17 @@ def _org_names(raw: Any) -> list[str]:
 
 
 def _agent_dir() -> Path:
-    """Resolve the Prime Agent config dir the same way the runtime does."""
+    """Resolve the Mixin Agent config dir the same way the runtime does."""
     raw = (
         os.environ.get("PRIME_AGENT_CODING_AGENT_DIR")
         or os.environ.get("PI_CODING_AGENT_DIR")
-        or str(Path.home() / ".prime" / "agent")
+        or str(Path.home() / ".mixin-agent")
     )
     return Path(raw).expanduser()
 
 
 def _settings_namespace() -> str | None:
-    """Read `artifact.namespace` from the Prime Agent settings, if set."""
+    """Read `artifact.namespace` from the Mixin Agent settings, if set."""
     try:
         settings = json.loads((_agent_dir() / "settings.json").read_text())
     except (OSError, ValueError):

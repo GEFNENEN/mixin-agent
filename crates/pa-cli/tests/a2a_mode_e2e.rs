@@ -35,11 +35,11 @@ impl A2a {
         args: &[&str],
     ) -> Self {
         let home = tempfile::TempDir::new().unwrap();
-        let agent_dir = home.path().join(".prime/agent");
+        let agent_dir = home.path().join(".mixin-agent");
         std::fs::create_dir_all(&agent_dir).unwrap();
         let socket = home.path().join("daemon.sock");
         std::fs::write(home.path().join("script.json"), script.to_string()).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_prime-agent"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_mixin-agent"));
         command
             .args(["--mode", "a2a", "--a2a-port", "0", "--daemon-socket"])
             .arg(&socket)
@@ -60,11 +60,8 @@ impl A2a {
             command.env("PRIME_AGENT_FAUX_CHILD_SCRIPT", path);
         }
         let kernel_python = std::env::var_os("PA_E2E_KERNEL_PYTHON").unwrap_or_else(|| {
-            format!(
-                "{}/.prime/agent/kernel-venv/bin/python",
-                std::env::var("HOME").unwrap_or_default()
-            )
-            .into()
+            let home = std::env::var("HOME").unwrap_or_default();
+            format!("{home}/.mixin-agent/kernel-venv/bin/python").into()
         });
         if std::path::Path::new(&kernel_python).exists() {
             command.env("PRIME_AGENT_KERNEL_PYTHON", kernel_python);

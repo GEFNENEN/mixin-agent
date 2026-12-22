@@ -151,7 +151,7 @@ def _validate_video(path: str) -> tuple[Path, str, bytes]:
     if size > _MAX_VIDEO_BYTES:
         raise ValueError(
             f"{path} is {size / 1_000_000:.1f}MB; videos must be at most "
-            f"{_MAX_VIDEO_BYTES / 1_000_000:.1f}MB, prime-agent's attachment limit. Trim or downscale it first "
+            f"{_MAX_VIDEO_BYTES / 1_000_000:.1f}MB, mixin-agent's attachment limit. Trim or downscale it first "
             "(for example with ffmpeg -t and -vf scale)."
         )
 

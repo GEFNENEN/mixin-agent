@@ -63,10 +63,10 @@ const PROGRAM_STATUS_ANSWER: &[u8] =
 /// Every OSC 7501 report's head.
 const STATUS_REPORT: &[u8] = b"\x1b]7501;state=";
 /// The OSC 7501 reports the chat surface writes while a turn runs and rests.
-const STATUS_WORKING: &[u8] = b"\x1b]7501;state=working:app=prime-agent\x1b\\";
-const STATUS_DONE: &[u8] = b"\x1b]7501;state=done:app=prime-agent\x1b\\";
-const STATUS_IDLE: &[u8] = b"\x1b]7501;state=idle:app=prime-agent\x1b\\";
-const STATUS_ERROR: &[u8] = b"\x1b]7501;state=error:app=prime-agent\x1b\\";
+const STATUS_WORKING: &[u8] = b"\x1b]7501;state=working:app=mixin-agent\x1b\\";
+const STATUS_DONE: &[u8] = b"\x1b]7501;state=done:app=mixin-agent\x1b\\";
+const STATUS_IDLE: &[u8] = b"\x1b]7501;state=idle:app=mixin-agent\x1b\\";
+const STATUS_ERROR: &[u8] = b"\x1b]7501;state=error:app=mixin-agent\x1b\\";
 /// The retry countdown row's needle. The countdown redraws the submit-time
 /// loader row in place and writes only the changed cells, so the mock's
 /// `status-retry-sentinel` loses the `t` it shares with `Waiting`.

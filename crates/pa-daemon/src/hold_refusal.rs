@@ -47,8 +47,9 @@ impl HoldIdentity {
 /// generic wording whenever the executable cannot be resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HolderFlavor {
-    /// This Rust build (another window/daemon of this binary, the takeover
-    /// or pre-takeover install dirs, or a cargo dev build).
+    /// This Rust build (another window/daemon of this binary, the installed
+    /// share layout with its rollback trees, the managed install, a Homebrew
+    /// keg, or a cargo dev build).
     ThisBuild,
     /// The TypeScript product: its release binary is named `prime-agent`,
     /// and source/dev installs run under node, bun, or deno.
@@ -71,8 +72,9 @@ fn holder_process(pid: Option<u32>) -> (HolderFlavor, Option<std::path::PathBuf>
 }
 
 /// The classification core: `exe` is the holder's resolved process image,
-/// `own_exe` this process's own. Order matters (the rust checks run
-/// first), and the path checks match whole path COMPONENTS.
+/// `own_exe` this process's own. Order matters (the own-exe equality, then
+/// the pre-rename `prime-agent-rust` directory, the `target/` tree, then the
+/// payload file name), and the path checks match whole path COMPONENTS.
 fn classify_from(exe: Option<&Path>, own_exe: Option<&Path>) -> HolderFlavor {
     let Some(exe) = exe else {
         return HolderFlavor::AnotherProcess;
@@ -100,37 +102,21 @@ fn classify_from(exe: Option<&Path>, own_exe: Option<&Path>) -> HolderFlavor {
             .to_string();
         *components.last_mut().unwrap() = stripped;
     }
+    // The legacy Rust install dir (`share/prime-agent-rust`): a build of
+    // this product from before the rename.
     if components
         .iter()
         .any(|component| component == "prime-agent-rust")
     {
         return HolderFlavor::ThisBuild;
     }
-    // The keyword-takeover install layout: the payload sits DIRECTLY
-    // inside the share dir (`.../share/prime-agent/prime-agent`), while a
-    // TS release binary sits one level deeper
-    // (`.../releases/<name>/prime-agent`), so the parent component claims
-    // this product.
-    if components.len() >= 2 && components.last().map(String::as_str) == Some("prime-agent") {
-        let parent = components[components.len() - 2].as_str();
-        // The parent alone is the layout signal (a TS release binary's
-        // parent is the release name, never `prime-agent`).
-        let is_publish_byproduct =
-            parent.starts_with("prime-agent.old.") || parent.starts_with("prime-agent.stage.");
-        if parent == "prime-agent" || is_publish_byproduct {
-            return HolderFlavor::ThisBuild;
-        }
-    }
-    // The exe filename gate keeps a node/bun/deno runtime that merely runs
-    // FROM a `prime-agent`-named directory from claiming this build: only
-    // the payload binary named `prime-agent` is claimed.
+    // A cargo build tree answers its profile directory
+    // (`<repo>/target/<profile>/...`); anything else named `target` is not
+    // evidence about this product.
     if let Some(index) = components
         .iter()
         .position(|component| component == "target")
     {
-        // A cargo build tree answers its profile directory
-        // (`<repo>/target/<profile>/...`); anything else named `target`
-        // is not evidence about this product.
         let profile = components
             .get(index + 1)
             .map(String::as_str)
@@ -139,10 +125,18 @@ fn classify_from(exe: Option<&Path>, own_exe: Option<&Path>) -> HolderFlavor {
             return HolderFlavor::ThisBuild;
         }
     }
-    let name = exe
-        .file_name()
-        .map(|name| name.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
+    let name = components.last().cloned().unwrap_or_default();
+    // The payload binary name claims this product wherever it sits: the
+    // installed `share/mixin-agent/` and rollback (`mixin-agent.old.*`,
+    // `mixin-agent.stage.*`) trees, the managed install
+    // (`.../releases/<version>-<platform>-<sha256>/mixin-agent`) and a
+    // Homebrew keg (`Cellar/...`, `Caskroom/...`).
+    if name == "mixin-agent" || name == "mixin-agent.exe" {
+        return HolderFlavor::ThisBuild;
+    }
+    // A node/bun/deno runtime is the TypeScript product however it was
+    // launched; any other executable whose file name carries `prime-agent`
+    // is the TypeScript payload binary.
     if name.contains("node") || name.contains("bun") || name.contains("deno") {
         return HolderFlavor::TypeScriptProduct;
     }
@@ -286,21 +280,19 @@ pub fn refusal_for_flavor(
     match flavor {
         HolderFlavor::TypeScriptProduct => {
             lines.push(format!(
-                "This session is currently open in your TypeScript version of Prime Agent \
-(active in {holder_id}). The Rust and TS versions share the same session store but not \
-the same daemon, so this build cannot open the file while that process holds it."
+                "This session is currently open in the TypeScript Prime Agent (active in \
+{holder_id}). The TypeScript product and this Rust build do not share a daemon, so this \
+build cannot open the file while that process holds it."
             ));
             lines.push(String::new());
             lines.push("• Continue where you left off:".to_string());
-            // The Rust port owns the `prime-agent` keyword, so naming
-            // `prime-agent --resume` here would launch THIS build. The
-            // continue path names the TypeScript binary that holds the
-            // lease, derived from the holder's live process image.
+            // The continue path names the TypeScript binary that holds
+            // the lease, derived from the holder's live process image.
             match (holder_exe, id) {
                 // The holder binary rides quoted, and only when the image
                 // IS the TypeScript payload binary (control-free, named
                 // `prime-agent`): a runtime holder would be a broken
-                // command, so those fall back to the takeover wording below.
+                // command, so those fall back to the wording below.
                 (Some(exe), Some(id))
                     if !exe.to_string_lossy().chars().any(char::is_control)
                         && exe.file_name().is_some_and(|name| name == "prime-agent") =>
@@ -317,26 +309,26 @@ the same daemon, so this build cannot open the file while that process holds it.
                 }
                 _ => {
                     lines.push(
-                        "  (continue in the TypeScript product — its daemon owns this session; the prime-agent keyword launches this Rust build, so use the TypeScript binary from its preserved install)"
+                        "  (continue in the TypeScript product — its daemon owns this session; use the TypeScript binary from its install)"
                             .to_string(),
                     );
                 }
             }
             lines.push(String::new());
-            lines.extend(take_over_lines(hold, "prime-agent", holder_exe));
+            lines.extend(take_over_lines(hold, "mixin-agent", holder_exe));
         }
         HolderFlavor::ThisBuild => {
             lines.push(format!(
-                "This session is currently open in another Rust build of Prime Agent \
+                "This session is currently open in another Rust build of Mixin Agent \
 (active in {holder_id}) — another daemon or window of this product holds the file's \
 runtime lease."
             ));
             lines.push(String::new());
             lines.push("• Continue where you left off:".to_string());
             if let Some(id) = id {
+                let resume = shell_quote(&single_line(id));
                 lines.push(format!(
-                    "  prime-agent --daemon-socket <socket> --resume {}",
-                    shell_quote(&single_line(id))
+                    "  mixin-agent --daemon-socket <socket> --resume {resume}"
                 ));
                 lines.push(
                     "  (<socket> is that instance's daemon socket, from the shell where \
@@ -344,7 +336,7 @@ you started it — that daemon owns this session)"
                         .to_string(),
                 );
             } else {
-                lines.push("  prime-agent --resume".to_string());
+                lines.push("  mixin-agent --resume".to_string());
                 lines.push(
                     "  (switch to the window or shell where that instance is running — its \
 daemon owns this session)"
@@ -352,7 +344,7 @@ daemon owns this session)"
                 );
             }
             lines.push(String::new());
-            lines.extend(take_over_lines(hold, "prime-agent", holder_exe));
+            lines.extend(take_over_lines(hold, "mixin-agent", holder_exe));
         }
         HolderFlavor::AnotherProcess => {
             lines.push(format!(
@@ -361,7 +353,7 @@ daemon owns this session)"
 runtime lease."
             ));
             lines.push(String::new());
-            lines.extend(take_over_lines(hold, "prime-agent", holder_exe));
+            lines.extend(take_over_lines(hold, "mixin-agent", holder_exe));
         }
     }
     lines.push(String::new());
@@ -407,9 +399,9 @@ mod tests {
                 "/home/k/.local/share/prime-agent-legacy/releases/9.9.9/prime-agent",
             )),
         );
-        let expected = "This session is currently open in your TypeScript version of Prime Agent \
-(active in ts01ab). The Rust and TS versions share the same session store but not \
-the same daemon, so this build cannot open the file while that process holds it.
+        let expected = "This session is currently open in the TypeScript Prime Agent (active in \
+ts01ab). The TypeScript product and this Rust build do not share a daemon, so this \
+build cannot open the file while that process holds it.
 
 • Continue where you left off:
   '/home/k/.local/share/prime-agent-legacy/releases/9.9.9/prime-agent' --resume 'ts01ab'
@@ -424,12 +416,12 @@ Session: ts01ab";
 
         let message = refusal_for_flavor(HolderFlavor::TypeScriptProduct, &hold, None, None);
         assert!(
-            message.contains("the prime-agent keyword launches this Rust build"),
-            "the unresolvable-exe continue path states the takeover: {message}"
+            message.contains("use the TypeScript binary from its install"),
+            "the unresolvable-exe continue path points at the TypeScript binary: {message}"
         );
         assert!(
             !message.contains("prime-agent --resume"),
-            "no bare `prime-agent --resume` hint remains (it launches this build): {message}"
+            "no bare `prime-agent --resume` hint remains: {message}"
         );
     }
 
@@ -480,8 +472,8 @@ Session: ts01ab";
             "a runtime image never becomes the resume command: {message}"
         );
         assert!(
-            message.contains("the prime-agent keyword launches this Rust build"),
-            "the runtime holder gets the takeover wording: {message}"
+            message.contains("use the TypeScript binary from its install"),
+            "the runtime holder gets the continue wording: {message}"
         );
 
         let hold = HoldIdentity {
@@ -508,7 +500,7 @@ Session: ts01ab";
         };
         let message = refusal_for_flavor(HolderFlavor::ThisBuild, &hold, None, None);
         assert!(
-            message.contains("prime-agent --daemon-socket <socket> --resume 'rs01cd'"),
+            message.contains("mixin-agent --daemon-socket <socket> --resume 'rs01cd'"),
             "the attach command names the flag and the session: {message}"
         );
         assert!(
@@ -530,7 +522,7 @@ Session: ts01ab";
             "the anonymous holder id renders: {message}"
         );
         assert!(
-            message.contains("prime-agent shutdown --force"),
+            message.contains("mixin-agent shutdown --force"),
             "without a pid the sweep command is the take-over path: {message}"
         );
     }
@@ -588,16 +580,16 @@ Session: ts01ab";
         );
     }
 
-    /// The classification matrix. The rust shapes contain the
-    /// `prime-agent` substring family, so their checks must win first.
+    /// The classification matrix. The installed mixin-agent layout is
+    /// this build; the TypeScript product's prime-agent shapes are not.
     #[test]
     fn the_holder_classification_matrix() {
-        let own = Path::new("/Users/k/.local/share/prime-agent/prime-agent");
+        let own = Path::new("/Users/k/.local/share/mixin-agent/mixin-agent");
         assert_eq!(classify_from(Some(own), Some(own)), HolderFlavor::ThisBuild);
         assert_eq!(
             classify_from(
-                Some(Path::new("/Users/k/.local/share/prime-agent/prime-agent")),
-                Some(Path::new("/opt/pa/prime-agent"))
+                Some(Path::new("/Users/k/.local/share/mixin-agent/mixin-agent")),
+                Some(Path::new("/opt/pa/mixin-agent"))
             ),
             HolderFlavor::ThisBuild
         );
@@ -605,30 +597,30 @@ Session: ts01ab";
         assert_eq!(
             classify_from(
                 Some(Path::new(
-                    "/Users/k/.local/share/prime-agent.old.123/prime-agent"
+                    "/Users/k/.local/share/mixin-agent.old.123/mixin-agent"
                 )),
-                Some(Path::new("/opt/pa/prime-agent"))
+                Some(Path::new("/opt/pa/mixin-agent"))
             ),
             HolderFlavor::ThisBuild
         );
-        // The pre-takeover install dir: still this product.
+        // The legacy Rust install dir: still this product's build.
         assert_eq!(
             classify_from(
-                Some(Path::new("/opt/pa/prime-agent-rust")),
-                Some(Path::new("/opt/pa/prime-agent"))
+                Some(Path::new("/opt/pa/prime-agent-rust/prime-agent")),
+                Some(Path::new("/opt/pa/mixin-agent/mixin-agent"))
             ),
             HolderFlavor::ThisBuild
         );
         // A cargo dev build: the /target/ shape names this product.
         assert_eq!(
             classify_from(
-                Some(Path::new("/w/repo/target/release/prime-agent")),
+                Some(Path::new("/w/repo/target/release/mixin-agent")),
                 Some(own)
             ),
             HolderFlavor::ThisBuild
         );
-        // The deployed TS release binary, and the preserved legacy tree
-        // after the takeover reads the same.
+        // The deployed TS release binary, and the preserved legacy tree,
+        // read the same.
         assert_eq!(
             classify_from(
                 Some(Path::new(
@@ -654,11 +646,11 @@ Session: ts01ab";
             HolderFlavor::TypeScriptProduct
         );
         // A prefix that happens to CONTAIN a `releases` component does not
-        // mis-reject the flat takeover layout.
+        // mis-reject the flat install layout.
         assert_eq!(
             classify_from(
                 Some(Path::new(
-                    "/opt/releases/user/share/prime-agent/prime-agent"
+                    "/opt/releases/user/share/mixin-agent/mixin-agent"
                 )),
                 Some(own)
             ),
@@ -667,7 +659,55 @@ Session: ts01ab";
         assert_eq!(
             classify_from(
                 Some(Path::new(
-                    "/Users/k/.local/share/prime-agent.old.123/prime-agent (deleted)"
+                    "/Users/k/.local/share/mixin-agent.old.123/mixin-agent (deleted)"
+                )),
+                Some(own)
+            ),
+            HolderFlavor::ThisBuild
+        );
+        // The TypeScript product's own install layout (`share/prime-agent`)
+        // is the TS product now, not this build.
+        assert_eq!(
+            classify_from(
+                Some(Path::new("/opt/pa/share/prime-agent/prime-agent")),
+                Some(own)
+            ),
+            HolderFlavor::TypeScriptProduct
+        );
+        // The managed install layout (`releases/<...>/mixin-agent`) and a
+        // Homebrew keg are this build.
+        assert_eq!(
+            classify_from(
+                Some(Path::new(
+                    "/Users/k/.local/share/mixin-agent/releases/0.2.0-linux-x64-abc/mixin-agent"
+                )),
+                Some(own)
+            ),
+            HolderFlavor::ThisBuild
+        );
+        assert_eq!(
+            classify_from(
+                Some(Path::new(
+                    "/opt/homebrew/Cellar/mixin-agent/1.0.0/libexec/mixin-agent"
+                )),
+                Some(own)
+            ),
+            HolderFlavor::ThisBuild
+        );
+        assert_eq!(
+            classify_from(
+                Some(Path::new(
+                    "/opt/homebrew/Caskroom/mixin-agent/1.0.0/mixin-agent"
+                )),
+                Some(own)
+            ),
+            HolderFlavor::ThisBuild
+        );
+        // The Windows payload carries the `.exe` suffix.
+        assert_eq!(
+            classify_from(
+                Some(Path::new(
+                    "C:/Users/k/.local/share/mixin-agent/mixin-agent.exe"
                 )),
                 Some(own)
             ),
@@ -689,7 +729,7 @@ Session: ts01ab";
             classify_from(Some(Path::new("/usr/local/bin/prime-agent")), Some(own)),
             HolderFlavor::TypeScriptProduct
         );
-        // A TS binary one level deeper than the takeover layout never
+        // A TS binary one level deeper than the flat install layout never
         // claims this product.
         assert_eq!(
             classify_from(
@@ -715,8 +755,8 @@ Session: ts01ab";
             classify_from(Some(Path::new("/usr/bin/less")), Some(own)),
             HolderFlavor::AnotherProcess
         );
-        // The own-exe equality wins even under the prime-agent substring.
-        let dev = Path::new("/w/repo/target/debug/prime-agent");
+        // The own-exe equality wins even under a shared substring.
+        let dev = Path::new("/w/repo/target/debug/mixin-agent");
         assert_eq!(classify_from(Some(dev), Some(dev)), HolderFlavor::ThisBuild);
     }
 

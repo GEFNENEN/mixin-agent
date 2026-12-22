@@ -11,7 +11,7 @@
 
 //! End-to-end verifier for the eval/verifiers composition over the headless
 //! session: the CLI autonomous flags drive a print/json session with a
-//! verifier gate command (the composition is the `prime-agent` binary
+//! verifier gate command (the composition is the `mixin-agent` binary
 //! itself). The gate outcome must surface as durable session rows and
 //! structured json events, and the exit code follows the TS print-mode
 //! contract.
@@ -26,7 +26,7 @@ fn isolated_home() -> tempfile::TempDir {
 }
 
 fn run(home: &Path, args: &[&str], script: &Value) -> (String, String, i32) {
-    let bin = env!("CARGO_BIN_EXE_prime-agent");
+    let bin = env!("CARGO_BIN_EXE_mixin-agent");
     let output = Command::new(bin)
         .args(args)
         .env("HOME", home)
@@ -100,7 +100,7 @@ fn always_failing_verifier(home: &Path) -> PathBuf {
 }
 
 fn session_files(home: &Path) -> Vec<PathBuf> {
-    let dir = home.join(".prime/agent/sessions");
+    let dir = home.join(".mixin-agent").join("sessions");
     let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
         .map(|entries| {
             entries

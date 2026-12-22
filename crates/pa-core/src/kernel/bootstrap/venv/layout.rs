@@ -31,7 +31,8 @@ pub fn kernel_venv_dir() -> PathBuf {
 
 /// The default kernel venv under `home`, used when no override is set.
 pub(crate) fn home_kernel_venv_dir(home: &Path) -> PathBuf {
-    home.join(".prime").join("agent").join("kernel-venv")
+    home.join(pa_types::platform::dirs::CONFIG_DIR_NAME)
+        .join("kernel-venv")
 }
 
 fn unix_ms(time: std::time::SystemTime) -> u128 {
@@ -90,12 +91,15 @@ pub(crate) fn remove_retired_venvs(venv: &Path) {
     }
 }
 
+/// The XDG data-dir fallback for a kernel venv: `$XDG_DATA_HOME/mixin-agent/
+/// kernel-venv` (the XDG base-dir convention uses the plain application name,
+/// not the hidden `CONFIG_DIR_NAME` home dotdir).
 fn xdg_kernel_venv_dir() -> PathBuf {
     let data_home = match std::env::var("XDG_DATA_HOME") {
         Ok(value) if !value.is_empty() => expand_home(&value),
         _ => home_dir().join(".local").join("share"),
     };
-    data_home.join("prime").join("agent").join("kernel-venv")
+    data_home.join("mixin-agent").join("kernel-venv")
 }
 
 pub(crate) fn resolve_writable_kernel_venv_dir() -> anyhow::Result<PathBuf> {

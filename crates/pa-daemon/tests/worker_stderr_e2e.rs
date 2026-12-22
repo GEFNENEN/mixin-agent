@@ -230,7 +230,7 @@ fn worker_stderr_lands_in_the_per_worker_log_and_prunes_retention() {
 #[test]
 fn never_ready_worker_failure_carries_the_captured_stderr_tail() {
     // Under /tmp: a TMPDIR too long for a socket path (macOS's default) makes
-    // the socket dir fall back to the real /tmp/prime-agent-<uid>, which exists.
+    // the socket dir fall back to the real /tmp/mixin-agent-<uid>, which exists.
     let dir = tempfile::TempDir::new_in("/tmp").expect("temp dir");
     let socket = dir.path().join("daemon.sock");
     let agent_dir = dir.path().join("agent");

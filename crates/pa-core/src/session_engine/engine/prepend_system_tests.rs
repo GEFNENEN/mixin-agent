@@ -16,7 +16,7 @@ async fn assert_prepend_case(case: PrependCase) {
         let tmp = tempfile::tempdir().unwrap();
         let cwd = tmp.path().join("project");
         let agent_dir = tmp.path().join("agent");
-        std::fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
+        std::fs::create_dir_all(cwd.join(".mixin-agent")).unwrap();
         std::fs::create_dir_all(&agent_dir).unwrap();
         if case.custom_system {
             std::fs::write(agent_dir.join("SYSTEM.md"), "CUSTOM_SYSTEM_SENTINEL").unwrap();
@@ -25,7 +25,7 @@ async fn assert_prepend_case(case: PrependCase) {
             std::fs::write(agent_dir.join("PREPEND_SYSTEM.md"), content).unwrap();
         }
         if let Some(content) = case.project {
-            std::fs::write(cwd.join(".prime/agent/PREPEND_SYSTEM.md"), content).unwrap();
+            std::fs::write(cwd.join(".mixin-agent").join("PREPEND_SYSTEM.md"), content).unwrap();
         }
         let model = Model {
             id: "m".into(),
@@ -67,7 +67,7 @@ async fn assert_prepend_case(case: PrependCase) {
             if case.custom_system {
                 assert!(prompt.starts_with("CUSTOM_SYSTEM_SENTINEL"));
             } else {
-                assert!(prompt.starts_with("# prime-agent harness"));
+                assert!(prompt.starts_with("# mixin-agent harness"));
             }
         } else {
             assert!(

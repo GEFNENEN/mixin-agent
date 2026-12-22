@@ -252,7 +252,7 @@ fn a_foreign_lease_holder_rejects_the_create_with_the_hold_refusal() {
         "the rejection names the holder's active session: {error}"
     );
     assert!(
-        error.contains("prime-agent --daemon-socket <socket> --resume 'foreign01ab3c'"),
+        error.contains("mixin-agent --daemon-socket <socket> --resume 'foreign01ab3c'"),
         "the continue path is the exact attach command: {error}"
     );
     assert!(
@@ -266,7 +266,7 @@ fn a_foreign_lease_holder_rejects_the_create_with_the_hold_refusal() {
     // This test process runs a build of this product, so the holder classification
     // reads as another Rust build, never the TypeScript product.
     assert!(
-        error.starts_with("This session is currently open in another Rust build of Prime Agent"),
+        error.starts_with("This session is currently open in another Rust build of Mixin Agent"),
         "the holder is classified, not guessed: {error}"
     );
     assert!(

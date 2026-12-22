@@ -247,7 +247,7 @@ fn daemon_attached_command(
     socket: &std::path::Path,
     args: &[&str],
 ) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_prime-agent"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mixin-agent"));
     command
         .args(args)
         .arg("--daemon-socket")
@@ -267,7 +267,7 @@ fn daemon_attached_command(
 
 /// The sandbox's single worker descriptor.
 fn worker_descriptor(home: &std::path::Path) -> Value {
-    std::fs::read_dir(home.join(".prime/agent/daemon-workers"))
+    std::fs::read_dir(home.join(".mixin-agent").join("daemon-workers"))
         .expect("descriptor instances")
         .flatten()
         .flat_map(|instance| {
@@ -324,7 +324,7 @@ const TIMEOUT: Duration = Duration::from_mins(1);
 
 /// Assert a settled turn's stop reason, printing the whole response
 /// envelope on mismatch: an `internal_error`'s failure text (the
-/// `prime-agent turn failed: <failure>` message) is otherwise lost — the
+/// `mixin-agent turn failed: <failure>` message) is otherwise lost — the
 /// `stopReason: null` arms of `assert_eq!` show only the null.
 fn assert_end_turn(response: &Value) {
     assert_eq!(
@@ -357,8 +357,8 @@ fn acp_initialize_matches_the_ts_golden() {
     // ACP MCP server admission is served, so the http capability is advertised.
     assert_eq!(capabilities["mcpCapabilities"], json!({ "http": true }));
     let info = &result["agentInfo"];
-    assert_eq!(info["name"], "prime-agent");
-    assert_eq!(info["title"], "Prime Agent");
+    assert_eq!(info["name"], "mixin-agent");
+    assert_eq!(info["title"], "Mixin Agent");
     assert_eq!(
         result["_meta"],
         json!({ "ai.primeintellect.prime-agent": {}, "steering": { "supported": true } })
@@ -556,7 +556,7 @@ fn acp_error_shapes_match_the_ts_goldens() {
     assert_eq!(response["error"]["code"], -32603);
     assert_eq!(
         response["error"]["data"]["details"],
-        "prime-agent ACP mode hosts one session per connection; start another prime-agent process for a second session"
+        "mixin-agent ACP mode hosts one session per connection; start another mixin-agent process for a second session"
     );
 
     // Unknown method (ts-errors.jsonl).
@@ -688,7 +688,7 @@ fn acp_mcp_admission_rejects_a_second_session_only_when_open() {
     assert_eq!(second_response["error"]["message"], "Internal error");
     assert_eq!(
         second_response["error"]["data"]["details"],
-        "prime-agent ACP mode hosts one session per connection; start another prime-agent process for a second session"
+        "mixin-agent ACP mode hosts one session per connection; start another mixin-agent process for a second session"
     );
     let close = client.request("session/close", &json!({ "sessionId": session_id }));
     let (close_response, _) = client.wait_response(close, TIMEOUT);
@@ -914,7 +914,7 @@ fn acp_mode_daemon_unreachable_exits_1_without_fallback() {
         "the startup failure is an error line: {stderr}"
     );
     assert!(
-        stderr.contains("Timed out waiting for the Prime Agent daemon to start"),
+        stderr.contains("Timed out waiting for the Mixin Agent daemon to start"),
         "the daemon never became reachable: {stderr}"
     );
 }
@@ -2435,7 +2435,7 @@ fn acp_daemon_attached_forwards_cli_session_options() {
 }
 
 /// Spawn with compaction settings written into the worker's agent dir
-/// (`<home>/.prime/agent`: the worker inherits the child's HOME).
+/// (`<home>/.mixin-agent`: the worker inherits the child's HOME).
 fn spawn_with_compaction_settings(
     args: &[&str],
     script: &serde_json::Value,
@@ -2443,9 +2443,9 @@ fn spawn_with_compaction_settings(
     keep_recent_tokens: u64,
 ) -> AcpChild {
     let home = tempfile::TempDir::new().unwrap();
-    std::fs::create_dir_all(home.path().join(".prime/agent")).expect("agent dir");
+    std::fs::create_dir_all(home.path().join(".mixin-agent")).expect("agent dir");
     std::fs::write(
-        home.path().join(".prime/agent/settings.json"),
+        home.path().join(".mixin-agent").join("settings.json"),
         json!({
             "compaction": {
                 "enabled": true,
@@ -2722,8 +2722,8 @@ fn kernel_python() -> Option<std::path::PathBuf> {
         return Some(explicit);
     }
     let candidate = std::path::PathBuf::from(std::env::var("HOME").map_or_else(
-        |_| "/home/ubuntu/.prime/agent/kernel-venv/bin/python".to_string(),
-        |home| format!("{home}/.prime/agent/kernel-venv/bin/python"),
+        |_| "/home/ubuntu/.mixin-agent/kernel-venv/bin/python".to_string(),
+        |home| format!("{home}/.mixin-agent/kernel-venv/bin/python"),
     ));
     if candidate.exists() {
         return Some(candidate);
@@ -2965,9 +2965,9 @@ fn cell_lane(cell_sleep_secs: u64, kernel_python: &std::path::Path) -> AcpChild 
     let home = tempfile::TempDir::new().unwrap();
     let socket = home.path().join("daemon.sock");
     std::fs::write(home.path().join("worker-script.json"), script.to_string()).unwrap();
-    std::fs::create_dir_all(home.path().join(".prime/agent")).unwrap();
+    std::fs::create_dir_all(home.path().join(".mixin-agent")).unwrap();
     std::fs::write(
-        home.path().join(".prime/agent/settings.json"),
+        home.path().join(".mixin-agent").join("settings.json"),
         json!({ "pythonCellTimeoutMs": 300 }).to_string(),
     )
     .unwrap();
@@ -2977,7 +2977,7 @@ fn cell_lane(cell_sleep_secs: u64, kernel_python: &std::path::Path) -> AcpChild 
         // (the cell wait budget) cannot escape the tempdir.
         .env(
             "PRIME_AGENT_CODING_AGENT_DIR",
-            home.path().join(".prime/agent"),
+            home.path().join(".mixin-agent"),
         )
         .spawn()
         .expect("binary present");
@@ -3110,10 +3110,10 @@ fn run_split_turn_bash_await_lane(settings: Option<Value>, wake_custom_type: &st
     // default — both completions queue as one coalesced inbox arrival
     // row); the kill switch (`agentInbox.enabled: false`) restores the
     // direct full-row steering the `[bash-done]` wake rides instead.
-    std::fs::create_dir_all(home.path().join(".prime/agent")).unwrap();
+    std::fs::create_dir_all(home.path().join(".mixin-agent")).unwrap();
     if let Some(settings) = settings {
         std::fs::write(
-            home.path().join(".prime/agent/settings.json"),
+            home.path().join(".mixin-agent").join("settings.json"),
             settings.to_string(),
         )
         .unwrap();
@@ -3125,7 +3125,7 @@ fn run_split_turn_bash_await_lane(settings: Option<Value>, wake_custom_type: &st
         // settings reads (the kill switch lane below) outside the tempdir.
         .env(
             "PRIME_AGENT_CODING_AGENT_DIR",
-            home.path().join(".prime/agent"),
+            home.path().join(".mixin-agent"),
         )
         .spawn()
         .expect("binary present");
@@ -3471,7 +3471,7 @@ fn acp_daemon_attached_close_stop_failure_fences_the_session() {
     let (refused_response, _) = client.wait_response(refused, TIMEOUT);
     assert_eq!(
         refused_response["error"]["data"]["details"],
-        "prime-agent ACP mode hosts one session per connection; start another prime-agent process for a second session",
+        "mixin-agent ACP mode hosts one session per connection; start another mixin-agent process for a second session",
         "the close-failed session keeps the single-session slot: {refused_response}"
     );
 
@@ -3738,7 +3738,7 @@ fn acp_rapid_thinking_text_toolcall_burst_preserves_all_streamed_bytes() {
 
     let home = tempfile::TempDir::new().unwrap();
     let socket = home.path().join("daemon.sock");
-    let agent_dir = home.path().join(".prime/agent");
+    let agent_dir = home.path().join(".mixin-agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
     std::fs::write(
         agent_dir.join("models.json"),
@@ -3765,7 +3765,7 @@ fn acp_rapid_thinking_text_toolcall_burst_preserves_all_streamed_bytes() {
     )
     .unwrap();
 
-    let child = Command::new(env!("CARGO_BIN_EXE_prime-agent"))
+    let child = Command::new(env!("CARGO_BIN_EXE_mixin-agent"))
         .args([
             "--mode",
             "acp",
@@ -4100,7 +4100,7 @@ fn acp_http_interception_headers_usage_and_semantic_edges_correlate() {
     });
 
     let home = tempfile::TempDir::new().unwrap();
-    let agent_dir = home.path().join(".prime/agent");
+    let agent_dir = home.path().join(".mixin-agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
     let models = json!({
         "providers": {
@@ -4128,7 +4128,7 @@ fn acp_http_interception_headers_usage_and_semantic_edges_correlate() {
     std::fs::write(agent_dir.join("models.json"), models.to_string()).unwrap();
 
     let socket = home.path().join("daemon.sock");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_prime-agent"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mixin-agent"));
     cmd.args([
         "--mode",
         "acp",
@@ -4431,9 +4431,9 @@ fn awaited_snapshot_lane(sleep_secs: u64, kernel_python: &std::path::Path) -> Ac
     let home = tempfile::TempDir::new().unwrap();
     let socket = home.path().join("daemon.sock");
     std::fs::write(home.path().join("worker-script.json"), script.to_string()).unwrap();
-    std::fs::create_dir_all(home.path().join(".prime/agent")).unwrap();
+    std::fs::create_dir_all(home.path().join(".mixin-agent")).unwrap();
     std::fs::write(
-        home.path().join(".prime/agent/settings.json"),
+        home.path().join(".mixin-agent").join("settings.json"),
         json!({ "bashAwaitTimeoutMs": 400 }).to_string(),
     )
     .unwrap();
@@ -4441,7 +4441,7 @@ fn awaited_snapshot_lane(sleep_secs: u64, kernel_python: &std::path::Path) -> Ac
         .env("PRIME_AGENT_KERNEL_PYTHON", kernel_python)
         .env(
             "PRIME_AGENT_CODING_AGENT_DIR",
-            home.path().join(".prime/agent"),
+            home.path().join(".mixin-agent"),
         )
         .spawn()
         .expect("binary present");

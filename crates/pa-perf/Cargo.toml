@@ -1,6 +1,6 @@
 # pa-perf: the performance corpus generator + bench harness (dev/CI tooling).
 # Top of the dependency graph: nothing depends on it, and it never ships —
-# the release lanes build only `-p pa-cli --bin prime-agent`.
+# the release lanes build only `-p pa-cli --bin mixin-agent`.
 [package]
 name = "pa-perf"
 version.workspace = true

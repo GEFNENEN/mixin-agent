@@ -1,4 +1,4 @@
-//! The Hindsight bridge behind the hidden `prime-agent hindsight-hook
+//! The Hindsight bridge behind the hidden `mixin-agent hindsight-hook
 //! prompt|stop` entry: the Rust replacement for the JavaScript
 //! `before_agent_start` / `agent_end` extensions after the Rust build
 //! stopped loading JS extensions.
@@ -71,7 +71,7 @@ pub async fn handle(kind: HookKind, stdin: &str) -> Option<String> {
 /// behavior).
 fn state_root() -> PathBuf {
     pa_types::platform::dirs::agent_dir().map_or_else(
-        || std::env::temp_dir().join("prime-agent-hindsight"),
+        || std::env::temp_dir().join("mixin-agent-hindsight"),
         |dir| dir.join("hindsight"),
     )
 }

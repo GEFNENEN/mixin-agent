@@ -831,7 +831,7 @@ class FactoryHelpTest(unittest.TestCase):
             flat,
         )
         self.assertIn(
-            "`prime-agent factory list | import | export` manages them: list shows "
+            "`mixin-agent factory list | import | export` manages them: list shows "
             "what loads (broken folders print as warnings), import checks the spec "
             "like a stored one so an invalid machine never persists, and export "
             "copies a library MACHINE.md verbatim to a fresh path (an existing "

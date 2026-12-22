@@ -1,14 +1,14 @@
 #!/bin/sh
-# install-rust.sh — one-command installer for the Rust build of Prime Agent.
+# install-rust.sh — one-command installer for the Rust build of Mixin Agent.
 #
-# THE KEYWORD TAKEOVER: the Rust port installs under the product keyword
-# PRIME-AGENT — the launcher lands at ~/.local/bin/prime-agent, the payload
-# at ~/.local/share/prime-agent/, and users type `prime-agent`. The old
-# prime-agent-rust layout (a TS-safe side-by-side name) is migrated: the
+# THE PRODUCT KEYWORD: Mixin Agent installs under the keyword mixin-agent —
+# the launcher lands at ~/.local/bin/mixin-agent, the payload at
+# ~/.local/share/mixin-agent/, and users type `mixin-agent`. The old
+# prime-agent-rust layout (this product's pre-rename name) is migrated: the
 # share tree moves to the new name with a one-generation .old rollback, and
 # this script's own launcher replaces the prime-agent-rust one it wrote in
 # past installs. The FILENAME stays install-rust.sh deliberately: the
-# curl|sh URL and the update entry points (`prime-agent update`, the TUI
+# curl|sh URL and the update entry points (`mixin-agent update`, the TUI
 # /update — both run this script with no arguments) already point at it, and
 # the filename is invisible to users; the command they type is what
 # changed.
@@ -19,95 +19,58 @@
 # assets on the latest release, and the tarballs + SHA256SUMS live on the
 # v<version> release, all under the same download base).
 #
-# THE TYPESCRIPT TAKEOVER (this script is also the uninstall path for the
-# TS product — one installer owns the keyword's lifecycle):
-#   1. BOTH DAEMONS ARE STOPPED CLEANLY, NEVER KILLED (--force alone may
-#      signal one that will not stop), but only AFTER the new payload and
-#      launcher are published — the retirement steps (daemon stops, npm
-#      uninstall) never leave the machine without a
-#      working prime-agent if the install aborts mid-way. The probed
-#      candidates: the TS daemon's default socket
-#      (${TMPDIR:-/tmp}/prime-agent-$(id -u)/daemon.sock),
-#      PRIME_AGENT_DAEMON_SOCKET when a profile exported it (the
-#      non-default socket the first field install had), and this
-#      product's own pinned rust socket. The daemon that answers a
-#      candidate is classified by IDENTITY first — a hello whose
-#      runtime build id is this product's ("pa-daemon-rs-<version>",
-#      carried since the port) is OUR daemon of any build (the update
-#      flow: the running daemon holds the old binary and venv state, the
-#      update needs it down, the next invocation boots the new daemon —
-#      the summary's next-step line says so) — then by the protocol-7
-#      SCHEMA FAMILY: the family prefix minus this product's own hash is
-#      the TypeScript daemon of ANY version (the second field install
-#      answered schema-30-f908f493c9e1 where the last-known id was
-#      schema-29-a5c9d20f8b13; an exact-hash check left it running); the
-#      pinned rust socket is ours by construction, no classification at
-#      all (an installer older than the daemon build must still stop
-#      it). THE SELF-SOCKET REFUSAL: a candidate that equals the daemon
-#      DRIVING this very install (the internal supervisor-socket
-#      variable a daemon exports to its workers) is never probed at all
-#      — the suite that killed the fleet daemon twice ran exactly that
-#      shape — unless PRIME_AGENT_STOP_LIVE_DAEMON=1 overrides for a
-#      deliberate in-daemon update (--force does not); an operator shell
-#      never carries the internal variable, so the field contract is
-#      unchanged.
-#      Every daemon so identified is shut down REGARDLESS of busy-ness (the
-#      field ruling: an install that leaves the old daemon up is the
-#      takeover bug), by an ESCALATING ladder that sends no signal to any
-#      pid without --force: the graceful `shutdown` request (force:false), a 5s
-#      confirm poll, then the forced request (force:true) and a
-#      DRAIN-SCALED second poll (2s per reported session over a 5s
-#      floor — the field measured a 46-worker drain at ~49s, and a fixed
-#      5s poll reported the dying daemon as a stop-failure) — every
-#      request is the daemon's own shutdown over its socket, and the
-#      sessions' state stays on disk for the Rust side. The install then
-#      VERIFIES every stopped socket is down (the socket stops
-#      answering) and reports what was stopped in the summary; a daemon
-#      that would not go down — or answers an unrecognized schema, or
+# COEXISTENCE WITH THE OFFICIAL PRODUCT: this installer only manages its own
+# install ($PREFIX/share/mixin-agent + $PREFIX/bin/mixin-agent, and the
+# pre-rename own layout share/prime-agent-rust it migrates). The official
+# TypeScript product's install is never stopped, moved, or removed: its
+# daemon answers as "foreign" (reported, never commanded), its tree is not
+# touched, its npm package is not uninstalled.
+#   1. THIS PRODUCT'S DAEMON IS STOPPED CLEANLY, NEVER KILLED (--force alone
+#      may signal one that will not stop), and only AFTER the new payload and
+#      launcher are published — a failed install never leaves the machine
+#      without a working mixin-agent. The probed candidates:
+#      PRIME_AGENT_DAEMON_SOCKET when a profile exported it, and this
+#      product's own pinned rust socket. The daemon that answers a candidate
+#      is classified by IDENTITY first — a hello whose runtime build id is
+#      this product's ("mixin-daemon-rs-<version>") is OUR daemon of any
+#      build — then by the protocol-7 SCHEMA FAMILY: a TypeScript daemon on a
+#      candidate reads as "foreign" and is reported, never stopped. THE
+#      SELF-SOCKET REFUSAL: a candidate that equals the daemon DRIVING this
+#      very install (the internal supervisor-socket variable a daemon exports
+#      to its workers) is never probed at all unless
+#      PRIME_AGENT_STOP_LIVE_DAEMON=1 overrides for a deliberate in-daemon
+#      update (--force does not).
+#      Every daemon so identified is shut down REGARDLESS of busy-ness, by an
+#      ESCALATING ladder that sends no signal to any pid without --force: the
+#      graceful `shutdown` request (force:false), a 5s confirm poll, then the
+#      forced request (force:true) and a DRAIN-SCALED second poll (2s per
+#      reported session over a 5s floor — the field measured a 46-worker
+#      drain at ~49s, and a fixed 5s poll reported the dying daemon as a
+#      stop-failure) — every request is the daemon's own shutdown over its
+#      socket, and the sessions' state stays on disk for the next daemon.
+#      The install then VERIFIES every stopped socket is down (the socket
+#      stops answering) and reports what was stopped in the summary; a
+#      daemon that would not go down — or answers an unrecognized schema, or
 #      will not greet — is a LOUD warning naming it and the manual stop
 #      command (never a silent nothing-was-done), and a machine with no
 #      daemon anywhere says so (every candidate is reported — no silent
 #      skips). An unreadable session count never skips the stop.
-#   2. THE TS FILES ARE PRESERVED, NOT DELETED (the pi_agent_rust
-#      `legacy-pi` precedent: rollback stays possible). What the TS
-#      installer actually created, researched from its install.sh: a
-#      managed root at ${XDG_DATA_HOME:-~/.local/share}/prime-agent
-#      (marked by .managed = prime-agent-native-v1, holding releases/<v>/
-#      trees and its own bin/prime-agent symlink), a public
-#      ~/.local/bin/prime-agent symlink into it, an optional global npm
-#      package, and an optional standalone node at
-#      ~/.local/share/prime-agent-node. The takeover:
-#        - a TS managed root occupying THIS script's target
-#          ($PREFIX/share/prime-agent) moves to
-#          $PREFIX/share/prime-agent-legacy (kept verbatim; rollback =
-#          rename back and re-link the public bin symlink);
-#        - the public ~/.local/bin/prime-agent is REPLACED by this
-#          script's launcher (the keyword is ours now);
-#        - the TS npm package is uninstalled (exact package `prime-agent`
-#          only; the restore command is printed with the recorded version);
-#        - the standalone node dir is LEFT in place (it is a runtime, not
-#          the product binary/package — the user can remove it by hand).
-#   3. WHY DAEMON CONFLICTS ARE GONE AFTER THIS INSTALL: the launcher
-#      pins a rust-only daemon socket
-#      (${TMPDIR:-/tmp}/prime-agent-rust-$(id -u)/daemon.sock) — a
-#      different path than the TS daemon's own — so BY DEFAULT this CLI
-#      and the TS daemon never meet (each product's default socket is its
-#      own), and the install-time stop-when-idle above retires a TS daemon
-#      cleanly instead of orphaning one. Explicit overrides can still point
-#      anywhere (--daemon-socket > PRIME_AGENT_DAEMON_SOCKET > the pinned
-#      default — the product's documented contract; a foreign-schema daemon
-#      behind an override reads as stale, the same behavior in both
-#      products). Default pin + clean stop: out of the box, the two
-#      daemons cannot fight over a socket after install.
+#   2. THE DAEMON SOCKET IS COLLISION-FREE BY DEFAULT: the launcher pins this
+#      product's own daemon socket
+#      (${TMPDIR:-/tmp}/mixin-agent-$(id -u)/daemon.sock on unix, a named pipe
+#      on Windows) — a different path than the TypeScript daemon's own
+#      (${TMPDIR:-/tmp}/prime-agent-$(id -u)/daemon.sock), so the two products
+#      cannot fight over a socket on one machine. Explicit overrides still
+#      point anywhere (--daemon-socket > PRIME_AGENT_DAEMON_SOCKET > the
+#      pinned default — the product's documented contract).
 #      Together with the kernel pre-warm below (uv + the Python venv at
 #      install time), a fresh install's FIRST session works out of the
 #      box, online or offline.
 #
-# THE SHARED STORE IS NEVER TOUCHED: ~/.prime/agent/ (sessions, leases,
-# config) is read and written by BOTH products by design — the same
-# sessions appear in either — and this installer never creates, renames,
-# migrates, or deletes anything under it. guard_preserved() aborts the
-# install if any computed path (prefix, bin, share, stage, rollback)
+# THE AGENT STORE IS NEVER TOUCHED: ~/.mixin-agent/ (sessions, leases,
+# config) belongs to this product, and this installer never creates,
+# renames, migrates, or deletes anything under it. guard_preserved() aborts
+# the install if any computed path (prefix, bin, share, stage, rollback)
 # falls under the store.
 #
 # Config (env with defaults):
@@ -118,8 +81,8 @@
 #   PRIME_AGENT_VERSION           pin an exact version instead of reading
 #                                  the channel pointer
 #   PRIME_AGENT_RUST_PREFIX       install prefix (default: ~/.local; the
-#                                  launcher lands at $PREFIX/bin/prime-agent,
-#                                  the payload at $PREFIX/share/prime-agent/)
+#                                  launcher lands at $PREFIX/bin/mixin-agent,
+#                                  the payload at $PREFIX/share/mixin-agent/)
 #   PRIME_AGENT_UV_BIN_DIR         uv install dir (default: ~/.local/bin)
 #
 # THE CHANNEL (GitHub Releases form): the script reads the channel pointer
@@ -133,11 +96,10 @@
 #
 # Usage: install-rust.sh [--update] — both entry points install the
 # channel's current version; the script is idempotent (a re-run replaces
-# the payload, keeps one .old rollback generation, and re-runs the
-# takeover steps as no-ops when there is nothing left to take over).
+# the payload and keeps one .old rollback generation).
 # install-rust.sh --rollback republishes that kept generation, and
 # install-rust.sh --archive <path> publishes a local release archive
-# instead of a channel download (`prime-agent update --rollback` and
+# instead of a channel download (`mixin-agent update --rollback` and
 # `--archive` run the copy of this script bundled into the binary).
 #
 # PREREQUISITES: curl + sh (+ the network for the download). The installer
@@ -163,30 +125,30 @@ die() { echo "install-rust.sh: $1" >&2; exit 1; }
 
 usage() {
   cat <<'USAGE'
-install-rust.sh — install the Rust build of Prime Agent under the prime-agent keyword.
+install-rust.sh — install the Rust build of Mixin Agent under the mixin-agent keyword.
 
-The launcher lands at $PRIME_AGENT_RUST_PREFIX/bin/prime-agent and the payload at
-$PRIME_AGENT_RUST_PREFIX/share/prime-agent/ (default prefix ~/.local). The installed
-TypeScript product is taken over: its daemon is stopped with its own shutdown request,
-its native install is preserved under share/prime-agent-legacy, and its npm package is
-uninstalled (the restore command is printed). ~/.prime/agent (the shared session store)
-is never touched. Both the default and --update install the channel's current version.
+The launcher lands at $PRIME_AGENT_RUST_PREFIX/bin/mixin-agent and the payload at
+$PRIME_AGENT_RUST_PREFIX/share/mixin-agent/ (default prefix ~/.local). This installer
+only manages its own install: another product's daemon (the official TypeScript one)
+is never stopped and its files are never moved or removed.
+~/.mixin-agent (the agent store) is never touched. Both the default and --update
+install the channel's current version.
 
 Needs curl + sh (+ the network): the installer bootstraps its own Python via
 uv — no system python3 required. It also pre-warms the Python kernel (uv +
-`prime-agent --prime-agent-bootstrap`); offline, that step degrades to a
+`mixin-agent --prime-agent-bootstrap`); offline, that step degrades to a
 warning and the first session bootstraps the kernel itself — it needs the
 network once.
 
 Options:
   --update    accepted alias; identical to a plain run
-  --force     if a Prime Agent daemon (TypeScript or Rust) is still up after the
-              shutdown requests and the drain wait, send it SIGTERM, then SIGKILL.
-              Never applies to the daemon this install runs under.
+  --force     if this product's daemon is still up after the shutdown requests and
+              the drain wait, send it SIGTERM, then SIGKILL. Never applies to the
+              daemon this install runs under.
               (from a pipe: curl -fsSL <url>/install.sh | sh -s -- --force)
   --verbose   the detail also goes to stdout, not just fd 3 (no animation)
   --rollback  restore the previous version the last install kept
-              (share/prime-agent.old.*); the replaced version is kept in
+              (share/mixin-agent.old.*); the replaced version is kept in
               its place, so a second --rollback undoes the first
   --archive <path>
               install a local mixin-agent-<version>-<platform>.tar.gz
@@ -221,7 +183,7 @@ USAGE
 
 # --- arguments ---------------------------------------------------------------
 # No positional arguments. --update is an accepted alias identical to the
-# default run (the update entry points, `prime-agent update` and the TUI
+# default run (the update entry points, `mixin-agent update` and the TUI
 # /update, run this script with no arguments) because the flow is idempotent
 # by construction. --verbose folds the fd-3 progress detail onto stdout
 # (PRIME_AGENT_RUST_VERBOSE=1 does the same).
@@ -250,7 +212,7 @@ elif [ -x /c/Windows/System32/tasklist.exe ]; then
 fi
 # THE HANDOFF PARENT WAIT: the Windows update command spawns THIS script
 # and exits precisely so its own payload image stops locking
-# <prefix>/share/prime-agent for the publish below — but a fast child
+# <prefix>/share/mixin-agent for the publish below — but a fast child
 # could reach that rename while the parent still lives. The handoff sets
 # the parent's pid here; the payload touch happens many steps below, and
 # this bounded wait (the parent is normally gone in milliseconds) makes
@@ -263,7 +225,7 @@ if [ -n "${PRIME_AGENT_INSTALLER_PARENT_PID:-}" ] && [ -n "$TASKLIST" ]; then
           /FI "PID eq ${PRIME_AGENT_INSTALLER_PARENT_PID}" 2>/dev/null \
         | grep -qw "${PRIME_AGENT_INSTALLER_PARENT_PID}"; do
     parent_waits=$((parent_waits + 1))
-    [ "$parent_waits" -gt 300 ] && die "the prime-agent process that started this installer (pid ${PRIME_AGENT_INSTALLER_PARENT_PID}) is still running after 30s; the payload it holds cannot be replaced while it lives — stop that process and re-run"
+    [ "$parent_waits" -gt 300 ] && die "the mixin-agent process that started this installer (pid ${PRIME_AGENT_INSTALLER_PARENT_PID}) is still running after 30s; the payload it holds cannot be replaced while it lives — stop that process and re-run"
     sleep 0.1 2>/dev/null || sleep 1
   done
 fi
@@ -419,7 +381,7 @@ function compose(   n, line, label, detail, ppath, total, got, cmd, filled, bar,
   line = ""
   if ((getline line < brandf) < 0) line = ""
   close(brandf)
-  R[n++] = " " TX "Installing " BOLD "PRIME" RESET TX ITAL " Agent" RESET (line == "" ? "" : "  " DIM line RESET)
+  R[n++] = " " TX "Installing " BOLD "Mixin" RESET TX ITAL " Agent" RESET (line == "" ? "" : "  " DIM line RESET)
   R[n++] = ""
   while ((getline line < logf) > 0) R[n++] = line
   close(logf)
@@ -504,7 +466,7 @@ BEGIN {
 # BANNER_AWK_END
 '
 
-dl="$(mktemp -d "${TMPDIR:-/tmp}/prime-agent-download.XXXXXX")"
+dl="$(mktemp -d "${TMPDIR:-/tmp}/mixin-agent-download.XXXXXX")"
 # The renderer's inputs: the active step (label, detail, the file being
 # downloaded, its size), the finished lines, the title's version text, and
 # the stop flag. Warnings wait in ui_notes and print in full once the
@@ -584,7 +546,7 @@ title() {
   if [ -n "$ui_pid" ]; then
     printf '%s\n' "$1" > "$ui_brand"
   else
-    printf ' %sInstalling PRIME Agent%s  %s%s%s\n\n' "$C_BOLD" "$C_RESET" "$C_DIM" "$1" "$C_RESET" >&2
+    printf ' %sInstalling Mixin Agent%s  %s%s%s\n\n' "$C_BOLD" "$C_RESET" "$C_DIM" "$1" "$C_RESET" >&2
   fi
 }
 # step_start <label>: the step is running (the spinner row on a terminal;
@@ -655,8 +617,6 @@ tilde() {
     *) printf '%s' "$1" ;;
   esac
 }
-ts_takeover_from=""
-ts_takeover_undo=""
 migrated_note=""
 # The renderer always restores the cursor and line wrap when it stops; the
 # trap stops it on every exit path (an INT/TERM exits through it too).
@@ -694,7 +654,7 @@ publish_window_restore() {
     if mv "${publish_parked}" "${share_dir}" 2>/dev/null; then
       publish_parked=""
     else
-      echo "warning: could not restore the previous prime-agent payload from ${publish_parked}; restore it with: mv '${publish_parked}' '${share_dir}'" >&2
+      echo "warning: could not restore the previous mixin-agent payload from ${publish_parked}; restore it with: mv '${publish_parked}' '${share_dir}'" >&2
     fi
   fi
 }
@@ -776,7 +736,7 @@ fetch() {
 # the x86_64 build is the MSVC target. The Windows-native route is
 # install.ps1 (irm | iex); this arm keeps the sh one-liner working for
 # Git Bash users. Every later section reads WINDOWS / BINARY_NAME (the
-# path spellings, the payload check, the launcher, the takeover gates).
+# path spellings, the payload check, the launcher, the pre-install gates).
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 WINDOWS="no"
@@ -799,12 +759,12 @@ under Git Bash/MSYS2/Cygwin — uname MINGW*_NT*/MSYS_NT*/CYGWIN_NT* — or
 through install.ps1 in PowerShell)"
     ;;
 esac
-# The staged binary name: the MSVC build ships prime-agent.exe; the
+# The staged binary name: the MSVC build ships mixin-agent.exe; the
 # extraction check, the launcher, and the manifest row all name it.
 if [ "$WINDOWS" = "yes" ]; then
-  BINARY_NAME="prime-agent.exe"
+  BINARY_NAME="mixin-agent.exe"
 else
-  BINARY_NAME="prime-agent"
+  BINARY_NAME="mixin-agent"
 fi
 
 # --- glibc floor (Linux) ------------------------------------------------------
@@ -905,7 +865,7 @@ case "$VERSION" in
     ;;
 esac
 step_clear
-say "installing prime-agent ${VERSION} from the ${CHANNEL} channel (${CHANNEL_PLATFORM})"
+say "installing mixin-agent ${VERSION} from the ${CHANNEL} channel (${CHANNEL_PLATFORM})"
 title "${VERSION} (${CHANNEL})"
 elif [ "$MODE" = archive ]; then
 # --- --archive: a local release archive ------------------------------------------
@@ -913,7 +873,7 @@ elif [ "$MODE" = archive ]; then
 # comes from the name. The channel download and its checksum checks are
 # skipped: the operator named the payload (the tarball must still contain an
 # executable payload binary, checked at extraction). On Windows a drive-letter
-# path (the C:\... form `prime-agent update --archive` passes) goes to the
+# path (the C:\... form `mixin-agent update --archive` passes) goes to the
 # POSIX form first: the name below splits on /, and tar reads C: as a host.
   if [ "$WINDOWS" = "yes" ] && command -v cygpath >/dev/null 2>&1; then
     archive_posix="$(cygpath -u "$ARCHIVE")" || die "could not resolve the archive path ${ARCHIVE}"
@@ -935,7 +895,7 @@ elif [ "$MODE" = archive ]; then
     *[!0-9A-Za-z.-]*) die "invalid version in the archive name ${archive_name}: ${VERSION}" ;;
   esac
   asset="$ARCHIVE"
-  say "installing prime-agent ${VERSION} from the local archive ${ARCHIVE}"
+  say "installing mixin-agent ${VERSION} from the local archive ${ARCHIVE}"
   title "${VERSION} (local archive)"
   step_ok "Using the local archive" "$(tilde "$ARCHIVE")"
 fi
@@ -951,8 +911,8 @@ fi
 # fixed install path (~/.local/bin/uv), never under this installer's
 # prefix — so the store guard still runs before the FIRST PREFIX-DERIVED
 # write, which is the invariant that matters. THE STORE-ALIAS FALLBACK:
-# ~/.local/bin can still resolve INSIDE the shared session store (the
-# alias shape: a user symlinked ~/.local into ~/.prime/agent), which
+# ~/.local/bin can still resolve INSIDE the session store (the
+# alias shape: a user symlinked ~/.local into ~/.mixin-agent), which
 # would put the astral installer's write under the store before the
 # guard runs — so when the default target resolves there, uv goes to
 # THIS install's prefix bin dir instead (the payload-adjacent fallback)
@@ -965,7 +925,7 @@ fi
 # directory that does not exist yet - the normal shape at install time)
 # must still resolve through its nearest EXISTING ancestor: the old
 # single-level probe returned the unresolved spelling, and a parent
-# symlink into the shared store would slip the containment check (the
+# symlink into the store would slip the containment check (the
 # bots' finding) - the uv binary would then be created THROUGH the
 # symlink, inside the store. The parent/base split rides parameter
 # expansion alone (no dirname/basename: the bare-machine PATH of the
@@ -990,10 +950,10 @@ physical_path() {
     printf '%s/%s' "$(physical_path "$phys_parent")" "$phys_base"
   fi
 }
-uv_store_root="$(physical_path "${HOME}/.prime/agent")"
+uv_store_root="$(physical_path "${HOME}/.mixin-agent")"
 uv_default_root="$(physical_path "${HOME}/.local")"
 # The store-alias detection runs FIRST so the discovery guards below can
-# read it in every branch (a uv found INSIDE the shared store must never
+# read it in every branch (a uv found INSIDE the store must never
 # carry uv's own python writes back into it).
 uv_under_store="no"
 case "${uv_default_root}/" in
@@ -1061,13 +1021,13 @@ else
   uv_bin_dir="${HOME}/.local/bin"
   if [ "$uv_under_store" = "yes" ]; then
     uv_bin_dir="${PREFIX}/bin"
-    say "uv target: ${HOME}/.local resolves inside the shared session store;"
+    say "uv target: ${HOME}/.local resolves inside the session store;"
     say "  uv installs payload-adjacent at ${uv_bin_dir} instead"
   fi
 fi
 # THE FALLBACK'S OWN GUARD (the store guard cannot cover this write: the
 # astral install runs BEFORE the guard does): the computed target must
-# itself resolve OUTSIDE the shared store. The default prefix under the
+# itself resolve OUTSIDE the store. The default prefix under the
 # alias shape IS the store (~/.local is the alias), and a
 # PRIME_AGENT_RUST_PREFIX pointing into the store (refused by the guard
 # only later) must not become the uv target either. With no safe target,
@@ -1080,7 +1040,7 @@ case "${uv_target_root}/" in
   "${uv_store_root}/"*) uv_target_unsafe="yes" ;;
 esac
 if [ "$uv_target_unsafe" = "yes" ]; then
-  note "warning: the uv target ${uv_bin_dir} resolves inside the shared session"
+  note "warning: the uv target ${uv_bin_dir} resolves inside the session"
   note "  store (a PRIME_AGENT_RUST_PREFIX pointing into the store, or the"
   note "  default prefix under the ~/.local alias); uv is NOT installed from"
   note "  here — the store is never written by this installer"
@@ -1140,7 +1100,7 @@ elif [ -x "${HOME}/.local/bin/${uv_name}" ] && [ "$uv_under_store" = "no" ]; the
   # canonical ~/.local/bin still serves this install (no duplicate
   # download into the knob's dir). THE STORE-ALIAS GUARD (the reviewer's
   # finding): under the ~/.local-alias-into-the-store shape that uv IS
-  # inside the shared store - selecting it would carry uv's own python
+  # inside the store - selecting it would carry uv's own python
   # writes back into the store, so the fallback refuses it and the flow
   # installs payload-adjacent instead.
   uv_bin="${HOME}/.local/bin/${uv_name}"
@@ -1152,12 +1112,12 @@ else
   # the computed target is passed EXPLICITLY — the default path
   # (~/.local/bin) in the normal case, the prefix bin dir under the store
   # alias — which also overrides any inherited value pointing into the
-  # shared session store (it would place uv there BEFORE the store guard
+  # session store (it would place uv there BEFORE the store guard
   # runs).
   # The download attempt is CHANNEL-install machinery on Windows: the
   # rollback and the archive never reach a UVPY consumer there — every
   # path they take resolves through physical_path (the store guard, the
-  # prefix), and the daemon ladder and the TS uninstall are unix-only —
+  # prefix), and the daemon ladder is unix-only —
   # so a ps1-installed machine with no Python and no network can still
   # restore its previous generation or install a local archive (the
   # modes are local BY DESIGN; the channel manifest's JSON parsing is
@@ -1239,9 +1199,9 @@ uv with:
 python3 required), or install python3 yourself and re-run"
 fi
 
-# --- the preserve invariant: guard the shared store ---------------------------
-# ~/.prime/agent is shared by both products BY DESIGN (sessions, leases,
-# config). No step of this installer may write, rename, or delete under it.
+# --- the preserve invariant: guard the agent store ---------------------------
+# ~/.mixin-agent is this product's agent store (sessions, leases, config).
+# No step of this installer may write, rename, or delete under it.
 # guard_preserved aborts when a target path resolves under the store —
 # the realistic trigger is a mis-set PRIME_AGENT_RUST_PREFIX.
 # Resolved like PREFIX below: when $HOME is a symlink, a PREFIX spelled in the
@@ -1252,17 +1212,17 @@ fi
 # which would make every later MSYS-form comparison miss; the sh-native
 # physical_path() keeps the guard's spellings consistent end to end.
 if [ "$WINDOWS" = "yes" ]; then
-  PRESERVED_STORE="$(physical_path "${HOME}/.prime/agent")"
+  PRESERVED_STORE="$(physical_path "${HOME}/.mixin-agent")"
 else
-  PRESERVED_STORE="$("$UVPY" -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${HOME}/.prime/agent")"
+  PRESERVED_STORE="$("$UVPY" -I -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "${HOME}/.mixin-agent")"
 fi
 guard_preserved() {
   for guarded_path in "$@"; do
     case "$guarded_path" in
       "$PRESERVED_STORE"|"$PRESERVED_STORE"/*)
-        die "refusing to touch ${guarded_path}: the shared session store
-${PRESERVED_STORE} (sessions, leases, config — shared with the TypeScript
-product by design) must never be created, migrated, or deleted"
+        die "refusing to touch ${guarded_path}: the agent store
+${PRESERVED_STORE} (sessions, leases, config) must never be created,
+migrated, or deleted"
         ;;
     esac
   done
@@ -1300,7 +1260,7 @@ case "$PREFIX" in
     ;;
 esac
 # Resolve PREFIX FULLY (symlinks included) BEFORE creating anything under
-# it: a prefix whose spelling hides a symlink into the shared store must
+# it: a prefix whose spelling hides a symlink into the store must
 # abort before mkdir -p ever writes there, not after. Windows resolves in
 # the MSYS form (the guard's ruling above).
 # The sentinel X rides both resolvers: a resolved path that ENDS in a
@@ -1331,7 +1291,7 @@ esac
 guard_preserved "$PREFIX" "${PREFIX}/share" "${PREFIX}/bin"
 mkdir -p "${PREFIX}/share" "${PREFIX}/bin"
 # The guard must also see THROUGH symlinked child roots: a ${PREFIX}/share or
-# ${PREFIX}/bin that is a symlink into the shared store would otherwise let
+# ${PREFIX}/bin that is a symlink into the store would otherwise let
 # the publish write under it while every lexical check passes. Resolving the
 # children (not refusing them) keeps legitimate out-of-store symlinked roots
 # installable while the resolved paths go through the same guard. Windows
@@ -1346,15 +1306,14 @@ for install_root in "${PREFIX}/share" "${PREFIX}/bin"; do
   fi
 done
 
-share_dir="${PREFIX}/share/prime-agent"
+share_dir="${PREFIX}/share/mixin-agent"
 bin_dir="${PREFIX}/bin"
-launcher="${bin_dir}/prime-agent"
+launcher="${bin_dir}/mixin-agent"
 old_layout_dir="${PREFIX}/share/prime-agent-rust"
-legacy_dir="${PREFIX}/share/prime-agent-legacy"
-lock_link="${PREFIX}/share/.prime-agent-install.lock"
+lock_link="${PREFIX}/share/.mixin-agent-install.lock"
 legacy_lock="${PREFIX}/share/.prime-agent-rust-install.lock"
-generations_record="${PREFIX}/share/.prime-agent-install-generations"
-guard_preserved "$share_dir" "$launcher" "$old_layout_dir" "$legacy_dir" "$lock_link"
+generations_record="${PREFIX}/share/.mixin-agent-install-generations"
+guard_preserved "$share_dir" "$launcher" "$old_layout_dir" "$lock_link"
 
 # --- --rollback: the newest kept generation ------------------------------------
 # The rollback source is the newest generation in the generations record (the
@@ -1383,14 +1342,14 @@ if [ "$MODE" = rollback ]; then
   if [ -f "$generations_record" ]; then
     while IFS= read -r recorded; do
       case "$recorded" in
-        "${PREFIX}/share/prime-agent.old."*) ;;
+        "${PREFIX}/share/mixin-agent.old."*) ;;
         *) continue ;;
       esac
       [ -d "$recorded" ] && [ -x "${recorded}/${BINARY_NAME}" ] || continue
       # The normalized marker read covers recorded entries too: a ps1-
       # marked live tree this script moved aside in a ROLLBACK becomes a
       # recorded generation, and its encoding rides with it.
-      case "$(marker_text "${recorded}/.prime-agent-install" \
+      case "$(marker_text "${recorded}/.mixin-agent-install" \
                  | head -n 1)" in
         "install-rust.sh channel "*) ;;
         *) continue ;;
@@ -1399,7 +1358,7 @@ if [ "$MODE" = rollback ]; then
     done < "$generations_record"
   fi
   # The Windows-native installer's slot: install.ps1 keeps ITS replaced
-  # payload at the un-suffixed `prime-agent.old` and never writes the
+  # payload at the un-suffixed `mixin-agent.old` and never writes the
   # generations record (its own one-generation bookkeeping; its recovery
   # is a printed manual Move-Item), so a ps1-updated machine has no
   # recorded entry — but the CLI still sees an installer-owned payload,
@@ -1416,10 +1375,10 @@ if [ "$MODE" = rollback ]; then
   # name — the record's entries are exactly the slots this script wrote
   # and swept, so it stays authoritative whenever it answers. The slot
   # serves the machines the record never covered.
-  ps1_slot="${PREFIX}/share/prime-agent.old"
+  ps1_slot="${PREFIX}/share/mixin-agent.old"
   if [ -z "$rollback_from" ] \
      && [ -d "$ps1_slot" ] && [ -x "${ps1_slot}/${BINARY_NAME}" ] \
-     && case "$(marker_text "${ps1_slot}/.prime-agent-install" \
+     && case "$(marker_text "${ps1_slot}/.mixin-agent-install" \
                  | head -n 1)" in
           "install-rust.sh channel "*) true ;;
           *) false ;;
@@ -1444,10 +1403,10 @@ if [ "$MODE" = rollback ]; then
   # The channel/version lines come from the normalized marker: the slot's
   # marker can be a ps1-encoded write (see marker_text); a record entry's
   # marker is this script's own ASCII, so the normalization is a no-op.
-  marker="$(marker_text "${rollback_from}/.prime-agent-install")"
+  marker="$(marker_text "${rollback_from}/.mixin-agent-install")"
   CHANNEL="$(printf '%s\n' "$marker" | sed -n '1s/^install-rust.sh channel //p')"
   VERSION="$(printf '%s\n' "$marker" | sed -n '2s/^version //p')"
-  say "rolling back to prime-agent ${VERSION} (${rollback_from})"
+  say "rolling back to mixin-agent ${VERSION} (${rollback_from})"
   title "${VERSION} (rollback)"
   step_ok "Found the previous version" "${VERSION}"
 fi
@@ -1504,7 +1463,7 @@ ROW_PY
            sleep 1
            VERSION="$(read_channel_version)"
            [ -n "$VERSION" ] || die "could not resolve the latest ${CHANNEL} version from ${BASE_URL}/releases/latest/download/${CHANNEL}"
-           say "installing prime-agent ${VERSION} from the ${CHANNEL} channel (${CHANNEL_PLATFORM})"
+           say "installing mixin-agent ${VERSION} from the ${CHANNEL} channel (${CHANNEL_PLATFORM})"
            continue
          fi
          die "the ${CHANNEL} channel manifest is not usable: ${BASE_URL}/releases/latest/download/${CHANNEL_MANIFEST} (${manifest_err})"; }
@@ -1558,15 +1517,12 @@ say "checksum verified: ${asset_name} (${VERSION}, the ${CHANNEL} channel)"
 step_ok "Verified"
 fi
 
-# --- the TypeScript takeover, step 1: stop BOTH daemons ALWAYS ----------------
-# THE ALWAYS-STOP CONTRACT (PR1's field ruling, hardened + the second
-# field install's evidence): the TS daemon is shut down REGARDLESS of
-# busy-ness — the Rust daemon owns the store after this install, and the
-# TS sessions' state is on disk for the Rust side to resume what the
-# user resumes — and THIS PRODUCT'S OWN daemon is stopped too (the
-# operator's update ruling: a running rust daemon holds the old binary
-# and venv state; the update needs it down, and the next invocation
-# boots the new daemon — the summary's next-step line says so).
+# --- the daemon stop: THIS PRODUCT'S OWN daemon, always ------------------------
+# THE ALWAYS-STOP CONTRACT: THIS PRODUCT'S OWN daemon is stopped REGARDLESS of
+# busy-ness (the operator's update ruling: a running rust daemon holds the old
+# binary and venv state; the update needs it down, and the next invocation
+# boots the new daemon — the summary's next-step line says so). Another
+# product's daemon (the official TypeScript one) is never stopped.
 # The stop is ESCALATING but still clean: the graceful `shutdown`
 # request first (force:false — the daemon's own stop path), a confirm
 # poll, then a forced `shutdown` request (force:true) if the graceful
@@ -1575,50 +1531,57 @@ fi
 # even the forced request is the daemon's own shutdown request over its
 # socket. With --force, a daemon still up after the full drain wait
 # gets SIGTERM, then SIGKILL, sent to the supervisor pid its hello names,
-# and only after that pid's command line proves it is a Prime Agent
+# and only after that pid's command line proves it is a Mixin Agent
 # daemon (a stale or fake responder never gets another process killed). An
 # unreadable session count never skips the stop (the ladder runs with
 # the count unknown).
-# THE CLASSIFICATION (the second field install's evidence: the friend's
-# TS daemon answered schema protocol-7-schema-30-f908f493c9e1 where the
-# installer expected protocol-7-schema-29-a5c9d20f8b13 — the exact-hash
-# check classified it as foreign and the install stopped nothing): the
-# TS daemon is the protocol-7 SCHEMA FAMILY minus this product's own
-# hash — the family match catches every TS version. The pinned rust
-# socket is OUR daemon by construction (no schema inspection; the
-# pinned path is the identity). A daemon that answers neither shape, or
-# will not greet, is NEVER silently skipped: the LOUD warning names it
-# and the manual stop command.
-# THE CANDIDATES (no silent skips): the TS daemon's default socket,
-# PRIME_AGENT_DAEMON_SOCKET when a profile exported it, and this
-# product's pinned rust socket. Every outcome is REPORTED (a say/note
-# line, plus a summary line for the stops) — a daemon that would not go
-# down is a LOUD warning, and the install ALWAYS verifies every stopped
-# socket is DOWN before the summary prints (a --listening re-check; the
-# socket stops answering).
-# ts_stop_summary accumulates the summary line(s); the success block
-# prints them with the other takeover facts.
-# WINDOWS (uname MINGW*/MSYS/CYGWIN): the TypeScript product never shipped a
-# Windows build, so no TS daemon, native install, or npm package can exist
-# here - the whole TS-takeover ladder below is a no-op by construction, and
-# this product's daemon runs a NAMED PIPE the unix-socket probe cannot see.
-# The Windows daemon stop is the product's own `shutdown` command, run in
-# the install section BEFORE the publish (a Windows process holds its
-# binary open - the payload swap needs the daemon down first; the unix
-# flow stops daemons after the publish, which a Windows file lock refuses).
-ts_stop_summary=""
-ts_stop_found_any=""
-ts_stop_refused=""
-ts_stop_rust_stopped=""
+# THE CLASSIFICATION: identity before schema — a hello carrying this
+# product's runtime build id (mixin-daemon-rs-*, or the pre-rename
+# pa-daemon-rs-*) is OUR daemon of any build; the pinned rust socket is
+# ours by construction (no schema inspection; the pinned path is the
+# identity); a schema in the protocol-7 family other than this product's
+# own exact hash is the TypeScript product and reads as foreign (reported,
+# never stopped); anything else is unrecognized. A daemon that answers
+# neither shape, or will not greet, is NEVER silently skipped: the LOUD
+# warning names it and the manual stop command.
+# THE CANDIDATES (no silent skips): PRIME_AGENT_DAEMON_SOCKET when a
+# profile exported it, this product's own pinned socket, and the pre-rename
+# Rust install's socket (share/prime-agent-rust, `pa-daemon-rs-*` build
+# ids — still this product's own). Another product's daemon (the official
+# TypeScript build) is never stopped: the fork only owns its own install.
+# Every outcome is REPORTED (a say/note line, plus a summary line for the
+# stops) — a daemon that would not go down is a LOUD warning, and the
+# install ALWAYS verifies every stopped socket is DOWN before the summary
+# prints (a --listening re-check; the socket stops answering).
+# daemon_stop_summary accumulates the summary line(s); the success block
+# prints them with the other install facts.
+# WINDOWS (uname MINGW*/MSYS/CYGWIN): this product's daemon runs a NAMED PIPE
+# the unix-socket probe cannot see, so the unix-socket ladder below is a
+# no-op by construction. The Windows daemon stop is the product's own
+# `shutdown` command, run in the install section BEFORE the publish (a
+# Windows process holds its binary open - the payload swap needs the daemon
+# down first; the unix flow stops daemons after the publish, which a Windows
+# file lock refuses).
+daemon_stop_summary=""
+daemon_stop_found_any=""
+daemon_stop_refused=""
+daemon_stop_rust_stopped=""
 windows_stop_summary=""
-ts_socket="${TMPDIR:-/tmp}/prime-agent-$(id -u)/daemon.sock"
-rust_socket="${TMPDIR:-/tmp}/prime-agent-rust-$(id -u)/daemon.sock"
 # The launcher pins /tmp when the TMPDIR path exceeds the non-Linux
 # 103-byte sun_path limit (pa-daemon socket_dir() owns the rule); the
 # stop probe must look where the launcher actually pinned.
-if [ "$OS" != "Linux" ] && [ "$(printf '%s' "$rust_socket" | wc -c)" -gt 103 ]; then
-  rust_socket="/tmp/prime-agent-rust-$(id -u)/daemon.sock"
-fi
+pinned_daemon_socket() {
+  _socket="${TMPDIR:-/tmp}/$1-$(id -u)/daemon.sock"
+  if [ "$OS" != "Linux" ] && [ "$(printf '%s' "$_socket" | wc -c)" -gt 103 ]; then
+    _socket="/tmp/$1-$(id -u)/daemon.sock"
+  fi
+  printf '%s\n' "$_socket"
+}
+rust_socket="$(pinned_daemon_socket mixin-agent)"
+# The pre-rename Rust install (share/prime-agent-rust, build id
+# pa-daemon-rs-*) pinned its daemon at this socket: the installer still
+# migrates that tree, so its daemon is stopped for the update too.
+legacy_rust_socket="$(pinned_daemon_socket prime-agent-rust)"
 env_socket="${PRIME_AGENT_DAEMON_SOCKET:-}"
 # THE TILDE EXPANSION (the CLI's own spelling: the products' clients
 # expand a leading ~/ in PRIME_AGENT_DAEMON_SOCKET before connecting, so
@@ -1650,23 +1613,16 @@ esac
 # THE CANDIDATES ride named variables, never a space-joined list (the
 # bots' finding): a socket path containing whitespace would word-split
 # into phantom candidates (and an unquoted iteration would glob too), so
-# the probe list is the three named paths probed in order — the TS
-# default socket, a profile-exported env socket, this product's pinned
-# rust socket — deduped by string equality, each probed exactly once.
-# ts_candidate_report names every candidate for the no-silent-skips
+# the probe list is the named paths probed in order — a profile-exported
+# env socket, this product's pinned rust socket, the pre-rename Rust
+# install's socket — deduped by string equality, each probed exactly once.
+# daemon_candidate_report names every candidate for the no-silent-skips
 # ruling (a report string may carry the spaces; the probes do not).
-ts_candidate_report="$ts_socket"
+daemon_candidate_report="$rust_socket, $legacy_rust_socket"
 env_socket_probe="no"
-if [ -n "$env_socket" ] && [ "$env_socket" != "$ts_socket" ] && [ "$env_socket" != "$rust_socket" ]; then
+if [ -n "$env_socket" ] && [ "$env_socket" != "$rust_socket" ] && [ "$env_socket" != "$legacy_rust_socket" ]; then
   env_socket_probe="yes"
-  ts_candidate_report="$ts_candidate_report, $env_socket"
-fi
-# The pin is probed as OURS whenever it is not the TS default; an env
-# export pointing AT the pin is the same socket (one probe, as ours).
-rust_socket_probe="no"
-if [ "$rust_socket" != "$ts_socket" ]; then
-  rust_socket_probe="yes"
-  ts_candidate_report="$ts_candidate_report, $rust_socket"
+  daemon_candidate_report="$env_socket, $daemon_candidate_report"
 fi
 # The daemon probe rides a FILE, not a heredoc inside a command
 # substitution: macOS ships bash 3.2 as /bin/sh, and its POSIX-mode parser
@@ -1680,7 +1636,7 @@ cat > "$probe_py" <<'PROBE_PY'
 import json, os, select, signal, socket, subprocess, sys, time
 
 path = sys.argv[-1]
-kind = "ts"
+kind = "classify"
 listening_only = False
 force = False
 restart_launcher = ""
@@ -1720,8 +1676,9 @@ def progress(detail, label=None):
         progress_out.write((" %s  (%s)" % (label, detail) if label is not None else "   " + detail) + "\n")
 
 # The classification ladder, identity before schema: a hello whose
-# runtime build id is this product's ("pa-daemon-rs-<version>", carried by
-# every rust build since the port) is OUR daemon of ANY build; below that,
+# runtime build id is this product's ("mixin-daemon-rs-<version>", and the
+# pre-rename `pa-daemon-rs-<version>` — see LEGACY_RUST_BUILD_ID_PREFIX) is
+# OUR daemon of ANY build; below that,
 # the two products share the protocol-7 schema FAMILY
 # ("protocol-7-schema-<revision>-<hash>"): the TypeScript product's id
 # moves with every TS release (the field install answered
@@ -1731,8 +1688,15 @@ def progress(detail, label=None):
 # shapes is the TypeScript daemon of ANY version; anything else is
 # unrecognized (the loud warning).
 TS_SCHEMA_FAMILY = "protocol-7-schema-"
-RUST_SCHEMA_ID = "protocol-7-schema-30-8e4b17c2a9f5"
-RUST_BUILD_ID_PREFIX = "pa-daemon-rs-"
+RUST_SCHEMA_ID = "protocol-7-schema-31-8a8a7105aeeb"
+RUST_BUILD_ID_PREFIX = "mixin-daemon-rs-"
+# The hello build id of the pre-rename Rust daemon (pa-daemon-rs-*): its
+# identity still marks it as this product's daemon.
+LEGACY_RUST_BUILD_ID_PREFIX = "pa-daemon-rs-"
+
+def is_rust_build_id(build_id):
+    return isinstance(build_id, str) and (build_id.startswith(RUST_BUILD_ID_PREFIX) or build_id.startswith(LEGACY_RUST_BUILD_ID_PREFIX))
+
 HELLO_TIMEOUT_S = 1.5
 PROBE_TIMEOUT_S = 5.0
 STOP_CONFIRM_TIMEOUT_S = 5.0
@@ -1841,7 +1805,7 @@ def classify_hello(value):
     runtime = value.get("runtime")
     build_id = runtime.get("buildId") if isinstance(runtime, dict) else None
     schema = value.get("schemaId")
-    if isinstance(build_id, str) and build_id.startswith(RUST_BUILD_ID_PREFIX):
+    if is_rust_build_id(build_id):
         return "rust"
     if schema == RUST_SCHEMA_ID:
         return "rust"
@@ -1901,16 +1865,18 @@ if hello is None:
 schema = hello.get("schemaId")
 runtime = hello.get("runtime")
 build_id = runtime.get("buildId") if isinstance(runtime, dict) else None
-if kind == "ts":
-    # The TS candidates classify by IDENTITY first, then by schema: a
-    # hello carrying this product's runtime build id is OUR daemon of any
-    # build (a user's PRIME_AGENT_DAEMON_SOCKET override pointing at a
-    # running Rust daemon — the update flow stops it too, whatever its
-    # schema hash; the field's stale rust daemon was twice mislabeled TS
-    # by the hash-only guess); below that the family prefix is the
-    # TypeScript daemon of any version, this product's own exact hash
-    # stays ours, and anything else is unrecognized.
-    if isinstance(build_id, str) and build_id.startswith(RUST_BUILD_ID_PREFIX):
+if kind == "classify":
+    # The classified candidates (an env socket and the pre-rename Rust
+    # socket) classify by IDENTITY first, then by schema: a hello carrying
+    # this product's runtime build id (mixin-daemon-rs-*, or the pre-rename
+    # pa-daemon-rs-*) is OUR daemon of any build (a user's
+    # PRIME_AGENT_DAEMON_SOCKET override pointing at a running Rust daemon —
+    # the update flow stops it too, whatever its schema hash; the field's
+    # stale rust daemon was twice mislabeled TS by the hash-only guess);
+    # below that the family prefix is the TypeScript daemon of any version,
+    # this product's own exact hash stays ours, and anything else is
+    # unrecognized.
+    if is_rust_build_id(build_id):
         owner = "rust"
     else:
         if not isinstance(schema, str):
@@ -1935,6 +1901,12 @@ else:
 # connection so a busy daemon never parks the probe on a held socket.
 sock.close()
 
+if kind == "classify" and owner == "ts":
+    # Another product's daemon (the official TypeScript build): this installer
+    # only manages its own install — report it and never stop it.
+    print("foreign:0")
+    sys.exit(0)
+
 # The daemon's session count, for the report. The count is REPORT-ONLY:
 # an unreadable list never skips the stop — the ladder runs with the
 # count unknown ("?").
@@ -1949,7 +1921,7 @@ if request_replaced:
     print("%s:replaced:%s" % (owner, count_label))
     sys.exit(0)
 
-# THE ESCALATING LADDER (the always-stop contract, for BOTH daemons — no
+# THE ESCALATING LADDER (the always-stop contract for this product's daemon — no
 # signal to any pid at any step unless --force, see kill_supervisor):
 #   1. the graceful shutdown request (force:false) — the clean stop an
 #      idle daemon settles on immediately;
@@ -2040,18 +2012,17 @@ if stopped_within(drain_confirm_timeout_s()):
 
 # --force only: signal the supervisor pid the daemon's own hello named.
 # The pid is re-read from a fresh hello on the same socket, and it is
-# signalled only when its command line is a Prime Agent daemon (the Rust
-# and TS shapes are both `<...prime-agent...> --mode daemon`, the npm
-# build runs `node <...prime-agent...> --mode daemon`): a stale or fake
-# responder advertising some other pid never gets that process killed.
+# signalled only when its command line is this product's daemon (the
+# payload binary `mixin-agent`, or the pre-rename `prime-agent-rust`
+# path — both run `--mode daemon`): a stale or fake responder advertising
+# some other pid never gets that process killed.
 # Only the supervisor is signalled. Both products start each worker in
 # its own process group, and a signal that lands mid-shutdown is a forced
 # exit in both, so workers the drain has not stopped yet are left behind.
 # The next Rust daemon on the pinned socket finishes, adopts, or retires
 # a Rust daemon's leftovers, which is why the signal waits out the full
-# drain window. A TS daemon still up here never acted on the forced
-# request (one already shutting down exits at once on it); its leftover
-# workers fall to their own supervisor-lost exit.
+# drain window. A daemon classified foreign is never commanded and so never
+# reaches this path.
 def command_line(pid):
     try:
         with open("/proc/%d/cmdline" % pid, "rb") as handle:
@@ -2059,7 +2030,7 @@ def command_line(pid):
     except OSError:
         pass
     # Python 3.3+ spelling (the installer may run a system python3); any
-    # failure means "not a Prime Agent daemon", never a crash.
+    # failure means "not a Mixin Agent daemon", never a crash.
     try:
         import subprocess
         out = subprocess.check_output(["ps", "-p", str(pid), "-o", "command="],
@@ -2069,8 +2040,8 @@ def command_line(pid):
         return []
     return out.split()
 
-def is_prime_agent_daemon(args):
-    named = any("prime-agent" in arg for arg in args[:2])
+def is_product_daemon(args):
+    named = any("mixin-agent" in arg or "prime-agent-rust" in arg for arg in args[:2])
     daemon_mode = "--mode=daemon" in args or any(
         args[i] == "--mode" and args[i + 1] == "daemon" for i in range(len(args) - 1))
     return named and daemon_mode
@@ -2082,7 +2053,7 @@ def is_prime_agent_daemon(args):
 #                on a fresh connection;
 #   undelivered  no signal was sent: os.kill refused (e.g. permission);
 #   no-pid       no signal was sent: the hello named no usable pid;
-#   not-daemon   no signal was sent: the named pid is not a Prime Agent daemon;
+#   not-daemon   no signal was sent: the named pid is not a Mixin Agent daemon;
 #   failed       SIGTERM and SIGKILL were sent and the daemon stayed up.
 def kill_supervisor():
     try:
@@ -2094,15 +2065,15 @@ def kill_supervisor():
         return "unverified"
     current = wait_hello(sock)
     sock.close()
-    if current is None or (kind == "ts" and classify_hello(current) != owner):
+    if current is None or (kind == "classify" and classify_hello(current) != owner):
         progress("could not re-identify the daemon on its socket; not signalled")
         return "unverified"
     pid = current.get("supervisorPid")
     if not isinstance(pid, int) or pid <= 1 or pid in (os.getpid(), os.getppid()):
         progress("the daemon names no usable pid; not signalled")
         return "no-pid"
-    if not is_prime_agent_daemon(command_line(pid)):
-        progress("pid %d is not a Prime Agent daemon; not signalled" % pid)
+    if not is_product_daemon(command_line(pid)):
+        progress("pid %d is not a mixin-agent daemon; not signalled" % pid)
         return "not-daemon"
     signalled = False
     for sig, wait_s, name in ((signal.SIGTERM, FORCE_TERM_WAIT_S, "SIGTERM"),
@@ -2169,13 +2140,13 @@ stop_daemon_candidate() {
     note "! Left the daemon this install runs under running (${socket_path}):"
     note "  stopping it would also end this install and every session it runs."
     note "  Set PRIME_AGENT_STOP_LIVE_DAEMON=1 to stop it on purpose."
-    ts_stop_summary="${ts_stop_summary}daemon: skipped the live daemon socket ${socket_path} (this install runs under it; PRIME_AGENT_STOP_LIVE_DAEMON=1 stops it)
+    daemon_stop_summary="${daemon_stop_summary}daemon: skipped the live daemon socket ${socket_path} (this install runs under it; PRIME_AGENT_STOP_LIVE_DAEMON=1 stops it)
 "
-    ts_stop_refused="yes"
+    daemon_stop_refused="yes"
     return 0
   fi
   if [ -e "$socket_path" ]; then
-    # The probe reports its own progress ("Stopping the TypeScript daemon
+    # The probe reports its own progress ("Stopping the Rust daemon
     # (2 sessions)" + "up to 14s") before each wait, so a long drain is
     # never silent: into the spinner's file on a terminal, as plain lines
     # on fd 4 (stderr) otherwise.
@@ -2187,16 +2158,12 @@ stop_daemon_candidate() {
     verdict="absent"
   fi
   case "$verdict" in
-    ts:*:*|rust:*:*) ;;
+    rust:*:*|foreign:*) ;;
     *) step_clear ;;
   esac
   daemon_owner="${verdict%%:*}"
-  daemon_name="the TypeScript daemon"
-  daemon_title="TypeScript daemon"
-  if [ "$daemon_owner" = rust ]; then
-    daemon_name="the Rust daemon"
-    daemon_title="previous Rust daemon"
-  fi
+  daemon_name="the Rust daemon"
+  daemon_title="previous Rust daemon"
   sessions="${verdict##*:}"
   case "$sessions" in
     1) sessions_label="1 session" ;;
@@ -2205,29 +2172,29 @@ stop_daemon_candidate() {
   esac
   case "$verdict" in
     rust:restarted:*)
-      ts_stop_found_any="yes"
+      daemon_stop_found_any="yes"
       if [ "$sessions" = 0 ]; then
         step_ok "Restarted the ${daemon_title}"
       else
         step_ok "Restarted the ${daemon_title}" "${sessions_label} resumed"
       fi
-      ts_stop_summary="${ts_stop_summary}rust daemon: restarted on ${socket_path} for this update (${sessions_label}; the new daemon resumed them)
+      daemon_stop_summary="${daemon_stop_summary}rust daemon: restarted on ${socket_path} for this update (${sessions_label}; the new daemon resumed them)
 "
       ;;
     rust:restarted-failures:*)
-      ts_stop_found_any="yes"
+      daemon_stop_found_any="yes"
       step_fail "Restarted the ${daemon_title}" "not every session resumed"
       note "! The new daemon did not resume every session; the transcripts stay"
       note "  saved. Reopen them from Agents View."
-      ts_stop_summary="${ts_stop_summary}rust daemon: WARNING restarted on ${socket_path} for this update, but not every session resumed (${sessions_label}; the transcripts stay saved)
+      daemon_stop_summary="${daemon_stop_summary}rust daemon: WARNING restarted on ${socket_path} for this update, but not every session resumed (${sessions_label}; the transcripts stay saved)
 "
       ;;
-    ts:stopped:*|ts:stopped-forced:*|ts:stopped-killed:*|rust:stopped:*|rust:stopped-forced:*|rust:stopped-killed:*|rust:stopped-restart:*)
-      ts_stop_found_any="yes"
+    rust:stopped:*|rust:stopped-forced:*|rust:stopped-killed:*|rust:stopped-restart:*)
+      daemon_stop_found_any="yes"
       last_stop_recorded="yes"
       if [ "$daemon_owner" = rust ]; then
         last_stop_was_rust="yes"
-        ts_stop_rust_stopped="yes"
+        daemon_stop_rust_stopped="yes"
       fi
       case "$verdict" in
         *:stopped-forced:*) how="forced"; how_long="forced after the graceful request; no signal sent" ;;
@@ -2240,24 +2207,33 @@ stop_daemon_candidate() {
       else
         step_ok "Stopped the ${daemon_title}" "${sessions_label}${how:+, $how}"
       fi
-      ts_stop_summary="${ts_stop_summary}${daemon_owner} daemon: stopped on ${socket_path} (${sessions_label}; ${how_long}; verified down)
+      daemon_stop_summary="${daemon_stop_summary}${daemon_owner} daemon: stopped on ${socket_path} (${sessions_label}; ${how_long}; verified down)
 "
       ;;
-    ts:replaced:*|rust:replaced:*)
-      ts_stop_found_any="yes"
+    foreign:*)
+      # Another product's daemon (the official TypeScript build) — never
+      # stopped: this installer only manages its own install.
+      step_clear
+      daemon_stop_found_any="yes"
+      note "another product's daemon is listening on ${socket_path}; left running"
+      daemon_stop_summary="${daemon_stop_summary}daemon: left another product's daemon on ${socket_path} running (this installer only manages its own install)
+"
+      ;;
+    rust:replaced:*)
+      daemon_stop_found_any="yes"
       step_fail "Stopping the ${daemon_title}" "a different daemon took its socket"
       note "! A different daemon took ${socket_path} mid-stop (${daemon_name} was"
       note "  identified there); nothing was stopped and the newcomer was never"
       note "  commanded. Stop it with:"
-      todo "prime-agent shutdown --force"
-      ts_stop_summary="${ts_stop_summary}daemon: WARNING replaced on ${socket_path} (the classified ${daemon_name} was swapped mid-stop; the replacement was never commanded; stop it by hand: prime-agent shutdown --force)
+      todo "mixin-agent shutdown --force"
+      daemon_stop_summary="${daemon_stop_summary}daemon: WARNING replaced on ${socket_path} (the classified ${daemon_name} was swapped mid-stop; the replacement was never commanded; stop it by hand: mixin-agent shutdown --force)
 "
       ;;
-    ts:stop-failed:*|rust:stop-failed:*|ts:kill-*:*|rust:kill-*:*)
-      ts_stop_found_any="yes"
+    rust:stop-failed:*|rust:kill-*:*)
+      daemon_stop_found_any="yes"
       case "$verdict" in
         *:kill-failed:*) stop_failed_reason="--force sent SIGTERM and SIGKILL and it stayed up" ;;
-        *:kill-not-daemon:*) stop_failed_reason="--force sent no signal: the pid it names is not a Prime Agent daemon" ;;
+        *:kill-not-daemon:*) stop_failed_reason="--force sent no signal: the pid it names is not a mixin-agent daemon" ;;
         *:kill-no-pid:*) stop_failed_reason="--force sent no signal: its hello names no usable pid" ;;
         *:kill-undelivered:*) stop_failed_reason="--force could not deliver a signal to its pid" ;;
         *:kill-*) stop_failed_reason="--force sent no signal: it could not re-identify the daemon on its socket" ;;
@@ -2270,43 +2246,43 @@ stop_daemon_candidate() {
       case "$verdict" in
         *:kill-*)
           note "  Stop it with this, or kill the process on ${socket_path}:"
-          manual_stop="stop it by hand: prime-agent shutdown --force, or kill the process listening on ${socket_path}"
+          manual_stop="stop it by hand: mixin-agent shutdown --force, or kill the process listening on ${socket_path}"
           ;;
         *)
           note "  Re-run the installer with --force to kill it, or stop it with:"
-          manual_stop="re-run the installer with --force to kill it, or stop it by hand: prime-agent shutdown --force"
+          manual_stop="re-run the installer with --force to kill it, or stop it by hand: mixin-agent shutdown --force"
           ;;
       esac
-      todo "prime-agent shutdown --force"
-      ts_stop_summary="${ts_stop_summary}daemon: WARNING still running on ${socket_path} (${daemon_name}, ${sessions_label}; the graceful and forced requests did not bring it down; ${stop_failed_reason}; ${manual_stop})
+      todo "mixin-agent shutdown --force"
+      daemon_stop_summary="${daemon_stop_summary}daemon: WARNING still running on ${socket_path} (${daemon_name}, ${sessions_label}; the graceful and forced requests did not bring it down; ${stop_failed_reason}; ${manual_stop})
 "
       ;;
     unrecognized:*)
       schema_id="${verdict#unrecognized:}"
-      ts_stop_found_any="yes"
+      daemon_stop_found_any="yes"
       note "! An unknown daemon is listening on ${socket_path} (schema ${schema_id});"
       note "  nothing was stopped. Stop it with:"
-      todo "prime-agent shutdown --force"
-      ts_stop_summary="${ts_stop_summary}daemon: WARNING unrecognized on ${socket_path} (schema ${schema_id}; left running; stop it by hand: prime-agent shutdown --force)
+      todo "mixin-agent shutdown --force"
+      daemon_stop_summary="${daemon_stop_summary}daemon: WARNING unrecognized on ${socket_path} (schema ${schema_id}; left running; stop it by hand: mixin-agent shutdown --force)
 "
       ;;
     no-hello|no-schema)
-      ts_stop_found_any="yes"
+      daemon_stop_found_any="yes"
       note "! Something is listening on ${socket_path} but did not greet as a"
       note "  daemon; nothing was stopped. Stop it with:"
-      todo "prime-agent shutdown --force"
-      ts_stop_summary="${ts_stop_summary}daemon: WARNING unidentified on ${socket_path} (no daemon hello; left running; stop it by hand: prime-agent shutdown --force)
+      todo "mixin-agent shutdown --force"
+      daemon_stop_summary="${daemon_stop_summary}daemon: WARNING unidentified on ${socket_path} (no daemon hello; left running; stop it by hand: mixin-agent shutdown --force)
 "
       ;;
     stale)
       say "no daemon answers on ${socket_path} (a stale socket file was left alone)"
       ;;
     probe-error|"")
-      ts_stop_found_any="yes"
+      daemon_stop_found_any="yes"
       note "! Could not check ${socket_path} for a running daemon; nothing was"
       note "  stopped. If one is running there, stop it with:"
-      todo "prime-agent shutdown --force"
-      ts_stop_summary="${ts_stop_summary}daemon: WARNING unprobed on ${socket_path} (nothing was stopped; stop it by hand: prime-agent shutdown --force)
+      todo "mixin-agent shutdown --force"
+      daemon_stop_summary="${daemon_stop_summary}daemon: WARNING unprobed on ${socket_path} (nothing was stopped; stop it by hand: mixin-agent shutdown --force)
 "
       ;;
     absent)
@@ -2316,33 +2292,20 @@ stop_daemon_candidate() {
 }
 
 # The stop itself runs in the COMPLETION section after the publish (below):
-# a failed install must never leave the machine with its TS daemon stopped
-# and no Rust replacement published.
+# a failed install must never leave the machine with its daemon stopped and
+# no Rust replacement published.
 
 
-# --- the TypeScript takeover, step 2: the files -------------------------------
-# ts_managed_root: the directory the TS installer owns (its .managed marker).
-ts_managed_root="${XDG_DATA_HOME:-${HOME}/.local/share}/prime-agent"
-ts_managed() {
-  [ -f "$1/.managed" ] && [ "$(cat "$1/.managed" 2>/dev/null)" = "prime-agent-native-v1" ]
-}
-
-# The pre-takeover layout's ownership shape: the old installer always
-# published the binary beside prime-agent-runtime/ (RELEASE_ASSETS) — the
-# move AND the leftover sweep use the same rule, so a tree one path refuses
-# is never deleted by the other.
-ts_owned_old_layout() {
+# --- the pre-takeover layout's ownership shape ---------------------------------
+# The old Rust installer always published the binary beside prime-agent-runtime/
+# (RELEASE_ASSETS) — the move AND the leftover sweep use the same rule, so a
+# tree one path refuses is never deleted by the other. Another product's tree
+# (the official TypeScript managed root or an upstream install) is never at
+# these paths: this installer only owns its own install layout.
+rust_owned_old_layout() {
   [ -x "$1/prime-agent" ] \
-    && [ -d "$1/prime-agent-runtime" ] \
-    && ! ts_managed "$1"
+    && [ -d "$1/prime-agent-runtime" ]
 }
-
-# A TS managed root elsewhere (XDG_DATA_HOME) does not block this install and
-# is left in place — only the keyword is taken over.
-if [ "$ts_managed_root" != "$share_dir" ] && [ -d "$ts_managed_root" ] && ts_managed "$ts_managed_root"; then
-  say "note: a TypeScript native install also lives at ${ts_managed_root}"
-  say "  (XDG_DATA_HOME); it does not occupy ${share_dir} and was left in place."
-fi
 
 # --- install ---------------------------------------------------------------------
 # Extract to a staging dir inside the prefix (same filesystem, so the final
@@ -2357,7 +2320,7 @@ fi
 # instead. The old tree is renamed ASIDE first and removed only after the
 # new stage is in place, so the live tree is never rm'd while the launcher
 # still points into it. The renamed-aside tree is KEPT as a one-generation
-# rollback (prime-agent.old.<pid>); the next successful install sweeps it.
+# rollback (mixin-agent.old.<pid>); the next successful install sweeps it.
 # A rollback publishes the kept generation itself as the stage: it already
 # carries its payload and its marker.
 if [ -n "$rollback_from" ]; then
@@ -2365,7 +2328,7 @@ if [ -n "$rollback_from" ]; then
   stage="$rollback_from"
 else
 step_start "Installing"
-stage="$(mktemp -d "${PREFIX}/share/prime-agent.stage.XXXXXX")"
+stage="$(mktemp -d "${PREFIX}/share/mixin-agent.stage.XXXXXX")"
 guard_preserved "$stage"
 # A bad tarball (a malformed --archive is the realistic one) leaves no
 # stage behind: the cleanup trap is not armed yet.
@@ -2530,11 +2493,11 @@ if [ "${PRIME_AGENT_ARCHIVE_CHECK:-}" = "1" ]; then
 fi
 # The ownership marker: the share tree this script publishes carries it, so
 # later installs recognize the tree as theirs BY MARKER, not by shape — an
-# unrelated directory that happens to contain a `prime-agent` entry is never
+# unrelated directory that happens to contain a `mixin-agent` entry is never
 # adopted, moved aside, or swept (the refusal below sends it back to the
 # user instead).
 printf 'install-rust.sh channel %s\nversion %s\n' "$CHANNEL" "$VERSION" \
-  > "${stage}/.prime-agent-install"
+  > "${stage}/.mixin-agent-install"
 fi
 
 # A lock left by the pre-takeover installer (name .prime-agent-rust-install.lock):
@@ -2564,7 +2527,7 @@ fi
 # a lock is never auto-stolen, and when the holder does not show as live
 # the message stays conditional (the manual-recovery contract of the link).
 if [ "$WINDOWS" = "yes" ]; then
-  lock_dir="${PREFIX}/share/.prime-agent-install.lock.d"
+  lock_dir="${PREFIX}/share/.mixin-agent-install.lock.d"
   pid_waits=0
   until mkdir "$lock_dir" 2>/dev/null; do
     # Digits only: install.ps1's Set-Content ends the pid line with CRLF.
@@ -2579,9 +2542,9 @@ if [ "$WINDOWS" = "yes" ]; then
     if [ -n "$held_by" ] && [ -n "$TASKLIST" ] \
        && MSYS2_ARG_CONV_EXCL='*' "$TASKLIST" /FI "PID eq ${held_by}" /NH 2>/dev/null \
           | grep -qw "$held_by"; then
-      { [ -z "${rollback_from:-}" ] && rm -rf "$stage"; die "another prime-agent installer (Windows pid ${held_by}) is publishing to ${PREFIX}; retry when it finishes"; }
+      { [ -z "${rollback_from:-}" ] && rm -rf "$stage"; die "another mixin-agent installer (Windows pid ${held_by}) is publishing to ${PREFIX}; retry when it finishes"; }
     fi
-    { [ -z "${rollback_from:-}" ] && rm -rf "$stage"; die "a publication lock (Windows pid ${held_by:-unknown}) is held at ${lock_dir}. If no prime-agent installer (install-rust.sh or install.ps1) is running, it is stale (a crashed install); remove it and retry:
+    { [ -z "${rollback_from:-}" ] && rm -rf "$stage"; die "a publication lock (Windows pid ${held_by:-unknown}) is held at ${lock_dir}. If no mixin-agent installer (install-rust.sh or install.ps1) is running, it is stale (a crashed install); remove it and retry:
   rm -rf \"${lock_dir}\""; }
   done
   printf '%s\n' "$(cat "/proc/$$/winpid" 2>/dev/null || echo $$)" > "$lock_dir/pid"
@@ -2599,7 +2562,7 @@ fi
 # THE WINDOWS DAEMON STOP, after the lock, before the publish (a Windows
 # process holds its own binary open, so the old-tree rename-aside below
 # fails while a daemon runs). THE TRUSTED STOP: the previous payload's OWN
-# BINARY (the marked share tree's prime-agent.exe), never the launcher - an
+# BINARY (the marked share tree's mixin-agent.exe), never the launcher - an
 # unowned regular file at ${launcher} is precisely the untrusted-execution
 # shape (the ownership check that later preserves it has not run yet), and
 # exec'ing it would hand a foreign command the installer's inherited
@@ -2607,13 +2570,13 @@ fi
 # with no marked payload yet (a fresh install) has no daemon the stop could
 # reach - that absence is the normal fresh-install path.
 if [ "$WINDOWS" = "yes" ] \
-   && [ -f "${share_dir}/.prime-agent-install" ] \
+   && [ -f "${share_dir}/.mixin-agent-install" ] \
    && [ -f "${share_dir}/${BINARY_NAME}" ]; then
   say "stopping the running Rust daemon before the publish (a Windows"
   say "  process holds its binary open - the payload swap needs it down)"
   # THE SCRIPTED FORM: the CLI's bare `shutdown` prompts for confirmation
   # in an interactive terminal and REFUSES a non-interactive one ("Shutdown
-  # requires confirmation in an interactive terminal. Use prime-agent
+  # requires confirmation in an interactive terminal. Use mixin-agent
   # shutdown --force") - the installer's context is the scripted one, so
   # --force is the documented non-interactive stop (the daemon's own forced
   # shutdown drains its workers with its internal budgets).
@@ -2621,36 +2584,17 @@ if [ "$WINDOWS" = "yes" ] \
     windows_stop_summary="daemon: stopped cleanly for this update (the forced shutdown request, the scripted non-interactive form)"
     say "the running daemon was shut down (the next invocation boots the new one)"
   else
-    windows_stop_summary="daemon: WARNING no shutdown answer (if a daemon is running, stop it by hand: prime-agent shutdown --force)"
+    windows_stop_summary="daemon: WARNING no shutdown answer (if a daemon is running, stop it by hand: mixin-agent shutdown --force)"
     note "! No daemon answered the shutdown request. If one is running, stop it and re-run:"
-    todo "prime-agent shutdown --force"
+    todo "mixin-agent shutdown --force"
   fi
 fi
 launcher_tmp=""
-npm_launcher_backup=""
 cmd_tmp=""
 preserved_cmd_file=""
 windows_installed=""
-displaced_ts_root=""
 preserved_launcher=""
 migrated_old_layout=""
-migrated_old_layout=""
-# Defined before the EXIT trap is armed: on_exit calls it.
-restore_ts_root() {
-  if [ -n "$displaced_ts_root" ]; then
-    if [ -d "$share_dir" ]; then
-      # The half-installed Rust payload occupies the TS root's old path: it
-      # is disposable (a re-download restores it); the TS tree is not.
-      rm -rf "$share_dir"
-    fi
-    if mv "$displaced_ts_root" "$share_dir" 2>/dev/null; then
-      echo "note: the TypeScript install was restored to ${share_dir} — the install did not complete" >&2
-    else
-      echo "warning: could not restore the TypeScript install from ${displaced_ts_root}; restore it with: mv '${displaced_ts_root}' '${share_dir}'" >&2
-    fi
-    displaced_ts_root=""
-  fi
-}
 on_exit() {
   # The renderer stops first, so the restore notes print below its frame.
   ui_stop
@@ -2658,12 +2602,6 @@ on_exit() {
   # to publish into share_dir while this one still restores state — the
   # restore would delete that fresh payload (cross-installer data loss).
   publish_window_restore
-  # npm may have unlinked the public command before an interrupted uninstall.
-  # Restore the saved native launcher before releasing the publication lock.
-  if [ -n "${npm_launcher_backup:-}" ]; then
-    mv -f "$npm_launcher_backup" "$launcher" 2>/dev/null \
-      || echo "warning: restore the native launcher from ${npm_launcher_backup} to ${launcher}" >&2
-  fi
   [ -n "$launcher_tmp" ] && rm -f "$launcher_tmp" 2>/dev/null || true
   [ -n "${cmd_tmp:-}" ] && rm -f "$cmd_tmp" 2>/dev/null || true
   # The extraction stage is disposable on every failed path: a successful
@@ -2675,32 +2613,32 @@ on_exit() {
     rm -rf "$stage" 2>/dev/null || true
   fi
   # The user's unowned command file goes home if the Rust launcher never
-  # went live (the same restore discipline as the displaced TS tree): a
+  # went live (the same restore discipline as the preserved command file): a
   # failed launcher write must not leave the machine without ANY
-  # prime-agent command.
+  # mixin-agent command.
   if [ -n "$preserved_launcher" ]; then
     if mv "$preserved_launcher" "$launcher" 2>/dev/null; then
-      echo "note: the existing prime-agent command was restored to ${launcher} — the install did not complete" >&2
+      echo "note: the existing mixin-agent command was restored to ${launcher} — the install did not complete" >&2
     fi
     preserved_launcher=""
   fi
   # The Windows .cmd twin's own preserve slot rides the same restore
   # discipline (a failed install returns the user's unowned command).
   if [ -n "${preserved_cmd_file:-}" ]; then
-    if mv "$preserved_cmd_file" "${bin_dir}/prime-agent.cmd" 2>/dev/null; then
-      echo "note: the existing prime-agent.cmd was restored to ${bin_dir}/prime-agent.cmd — the install did not complete" >&2
+    if mv "$preserved_cmd_file" "${bin_dir}/mixin-agent.cmd" 2>/dev/null; then
+      echo "note: the existing mixin-agent.cmd was restored to ${bin_dir}/mixin-agent.cmd — the install did not complete" >&2
     fi
     preserved_cmd_file=""
   fi
   # THE FAILED-INSTALL DAEMON NOTE (the Windows stop-before-publish ruling):
   # a failed install has restored every FILE it displaced, but a daemon
   # stopped for the swap stays stopped — the sessions' state is on disk and
-  # the next prime-agent invocation boots the old payload's daemon again;
+  # the next mixin-agent invocation boots the old payload's daemon again;
   # the note names that recovery so the summary never leaves the user
   # guessing (the bots' finding).
   if [ "$WINDOWS" = "yes" ] && [ -n "$windows_stop_summary" ] && [ "${windows_installed:-}" != "yes" ]; then
     echo "note: the daemon stopped for this failed install stays down until the next" >&2
-    echo "  prime-agent invocation boots it from the restored payload" >&2
+    echo "  mixin-agent invocation boots it from the restored payload" >&2
   fi
   # A migrated old-layout tree goes home the same way: the pre-takeover
   # launcher (bin/prime-agent-rust) still points at the old name until this
@@ -2712,12 +2650,11 @@ on_exit() {
     fi
     migrated_old_layout=""
   fi
-  restore_ts_root
   rm -f "$lock_link"
   # The Windows lock arm (the mkdir lock directory): the link removal is a
   # no-op there, the directory removal is the release.
   if [ "$WINDOWS" = "yes" ]; then
-    rm -rf "${PREFIX}/share/.prime-agent-install.lock.d"
+    rm -rf "${PREFIX}/share/.mixin-agent-install.lock.d"
   fi
   rm -rf "$dl"
 }
@@ -2733,18 +2670,18 @@ fi
 # Sweep rollback generations from PREVIOUS installs (both name eras) before
 # this run creates its own — exactly one .old generation survives each install.
 # A generation is swept only when BOTH hold: it carries this installer's
-# .prime-agent-install marker AND its exact path is in the generations record
-# (${PREFIX}/share/.prime-agent-install-generations — written when the slot was
+# .mixin-agent-install marker AND its exact path is in the generations record
+# (${PREFIX}/share/.mixin-agent-install-generations — written when the slot was
 # created, OUTSIDE the payload tree). The marker alone proves the TREE is a
 # payload, not that the SLOT is a rollback generation: a user who COPIES the
 # payload into the namespace (marker and all) keeps their copy. Pre-takeover-era
 # crash leftovers (prime-agent-rust.old.*, never stamped) are left in place —
 # harmless, and the user's to remove. A rollback's source generation is the
 # payload being published, never swept.
-for sweep_dir in "${PREFIX}"/share/prime-agent.old.* "${PREFIX}"/share/prime-agent-rust.old.*; do
+for sweep_dir in "${PREFIX}"/share/mixin-agent.old.* "${PREFIX}"/share/prime-agent-rust.old.*; do
   [ -d "$sweep_dir" ] || continue
   [ "$sweep_dir" != "$rollback_from" ] || continue
-  [ -f "${sweep_dir}/.prime-agent-install" ] || continue
+  [ -f "${sweep_dir}/.mixin-agent-install" ] || continue
   grep -qxF -- "$sweep_dir" "$generations_record" 2>/dev/null || continue
   # Best-effort: an un-sweepable generation (a mounted dir, a permission
   # wall) must not abort the install — the leftover is harmless.
@@ -2754,53 +2691,22 @@ for sweep_dir in "${PREFIX}"/share/prime-agent.old.* "${PREFIX}"/share/prime-age
   fi
 done
 
-# The TypeScript takeover, inside the lock: preserve a TS managed root that
-# occupies this installer's share dir under a legacy name (Pi's legacy-pi
-# precedent), never delete it. Rollback = rename back and re-link the
-# public bin symlink. The keyword changes hands either way: the launcher
-# write below replaces the TS public symlink. While the displaced tree sits
-# in the legacy slot, `displaced_ts_root` names it: every failure from here
-# until the Rust launcher is live puts it BACK (restore_ts_root, wired into
-# the EXIT trap), so a half-finished install never leaves the machine with
-# no working prime-agent — the TS public symlink keeps resolving the whole
-# time and the TS tree returns to its original path if this install dies.
-if [ -d "$share_dir" ] && ts_managed "$share_dir"; then
-  preserved_to="$legacy_dir"
-  if [ -e "$preserved_to" ]; then preserved_to="$(fresh_slot "$legacy_dir")"; fi
-  guard_preserved "$preserved_to"
-  mv "$share_dir" "$preserved_to" \
-    || die "could not preserve the TypeScript install at ${share_dir}; nothing was deleted — resolve and re-run"
-  displaced_ts_root="$preserved_to"
-  say "the TypeScript native install at ${share_dir} was preserved at:"
-  say "  ${preserved_to}"
-  # The rollback runs AFTER this install, when ${share_dir} holds the
-  # Rust payload: it moves that payload aside first (a plain mv onto an
-  # existing directory would nest the TS tree inside it), and it stays one
-  # copy-pasteable line.
-  rust_aside="$(fresh_slot "${share_dir}.rust-rollback")"
-  ts_takeover_from="$preserved_to"
-  ts_takeover_undo="mv '${share_dir}' '${rust_aside}' && mv '${preserved_to}' '${share_dir}' && ln -snf '${share_dir}/bin/prime-agent' '${launcher}'"
-  say "  rollback: ${ts_takeover_undo}"
-fi
-
-# Refuse to take ownership of a share dir that is neither this installer's
-# marked payload tree nor the TS managed root (the TS installer's own rule:
-# never adopt a nonempty directory you do not own). Only a tree carrying the
-# .prime-agent-install marker is claimed — an unowned tree is never moved
-# aside, where the next install's rollback sweep would delete it.
+# Refuse to take ownership of a share dir that is not this installer's marked
+# payload tree (never adopt a nonempty directory you do not own). Only a tree
+# carrying the .mixin-agent-install marker is claimed — an unowned tree is
+# never moved aside, where the next install's rollback sweep would delete it.
 if [ -d "$share_dir" ]; then
-  if [ -f "${share_dir}/.prime-agent-install" ]; then
+  if [ -f "${share_dir}/.mixin-agent-install" ]; then
     :   # this installer's own previous tree: the normal update path below
   elif [ -z "$(ls -A "$share_dir" 2>/dev/null)" ]; then
     rmdir "$share_dir"
   else
-    die "refusing to take ownership of ${share_dir}: it is neither this
-installer's marked payload tree (.prime-agent-install) nor the TypeScript
-installer's managed root; move it aside and re-run"
+    die "refusing to take ownership of ${share_dir}: it is not this
+installer's marked payload tree (.mixin-agent-install); move it aside and re-run"
   fi
 fi
 
-old="$(fresh_slot "${PREFIX}/share/prime-agent.old")"
+old="$(fresh_slot "${PREFIX}/share/mixin-agent.old")"
 guard_preserved "$old"
 had_share_dir=0
 # Migration from the pre-takeover layout: an old share/prime-agent-rust tree
@@ -2812,7 +2718,7 @@ if [ -d "$old_layout_dir" ] && [ ! -d "$share_dir" ]; then
   # shape check is not proof of ownership, so nothing the sweep can
   # auto-delete ever rides on it. The migrated tree is PRESERVED in its
   # .old slot (the user removes it when they are done with the rollback).
-  if ! ts_owned_old_layout "$old_layout_dir"; then
+  if ! rust_owned_old_layout "$old_layout_dir"; then
     # Not our tree and not the publish target: leave it in place and
     # continue — an unrecognized or partial directory at the old name must
     # not block installing into ${share_dir} (the same rule the leftover
@@ -2842,7 +2748,7 @@ if [ -d "$share_dir" ]; then
   # The slot is a rollback generation this installer created: record its
   # exact path so the next install's sweep can tell it from a user-made
   # copy of the payload (the record rides OUTSIDE the tree).
-  printf '%s\n' "$old" >> "${PREFIX}/share/.prime-agent-install-generations"
+  printf '%s\n' "$old" >> "${PREFIX}/share/.mixin-agent-install-generations"
 fi
 if ! mv "$stage" "$share_dir"; then
   if [ "$had_share_dir" = 1 ] && [ -d "$old" ]; then
@@ -2860,7 +2766,7 @@ windows_installed="yes"
 # prime-agent-runtime/) — a tree the migration would refuse is never
 # deleted here either; it is left in place with a note instead. Best-effort:
 # the payload is already live, so an un-removable leftover warns, not dies.
-if [ -d "$old_layout_dir" ] && ts_owned_old_layout "$old_layout_dir"; then
+if [ -d "$old_layout_dir" ] && rust_owned_old_layout "$old_layout_dir"; then
   if ! rm -rf "$old_layout_dir" 2>/dev/null; then
     note "warning: could not remove the superseded ${old_layout_dir} tree; remove it by hand"
   else
@@ -2877,14 +2783,14 @@ fi
 # rides ../share/ from wherever the prefix placed the binary), the
 # per-user socket suffix runs at launch, and a prefix containing shell
 # syntax can never end up reparsed inside this generated script.
-# The launcher REPLACES whatever occupied ~/.local/bin/prime-agent — on a
-# TS machine that path was the TS installer's public symlink; the keyword
-# is the Rust port's now (the TS tree itself was preserved above). An
+# The launcher REPLACES whatever occupied ~/.local/bin/mixin-agent. An
 # UNOWNED regular file at the path is not silently destroyed: it is moved
 # aside first, so nothing this script did not write is ever lost.
 # Old npm TUIs may have captured `node <prefix>/bin/prime-agent` before
-# updating. Keep that npm-owned JS symlink executable by Node when npm and
-# Rust share a prefix. The bridge delegates directly to the native payload.
+# updating: that npm bin symlink is a different path and is never touched
+# here. If a bridge-owned symlink occupies THIS launcher path instead (npm
+# and Rust sharing a prefix), keep it executable by Node — the bridge
+# delegates directly to the native payload.
 preserve_npm_launcher=no
 if [ "${PRIME_AGENT_PRESERVE_NPM_BRIDGE:-0}" = 1 ] \
    && [ -n "${PRIME_AGENT_NPM_BRIDGE_ENTRYPOINT:-}" ] \
@@ -2894,66 +2800,62 @@ if [ "${PRIME_AGENT_PRESERVE_NPM_BRIDGE:-0}" = 1 ] \
 fi
 if [ "$preserve_npm_launcher" != yes ] && { [ -e "$launcher" ] || [ -L "$launcher" ]; }; then
   if [ -L "$launcher" ]; then
-    say "replacing the prime-agent command symlink (was: $(readlink "$launcher" 2>/dev/null || true));"
-    say "  the keyword is the Rust port's now"
+    say "replacing the mixin-agent command symlink (was: $(readlink "$launcher" 2>/dev/null || true));"
+    say "  replaced by the Mixin Agent launcher"
   elif [ -f "$launcher" ] && grep -q 'launcher written by install-rust.sh' "$launcher" 2>/dev/null; then
     :   # this installer's own previous launcher (a REGULAR file — the
     :   # marker grep never opens a special file): plain replace below
   else
-    preserved_cmd_path="$(fresh_slot "${bin_dir}/prime-agent.pre-takeover")"
+    preserved_cmd_path="$(fresh_slot "${bin_dir}/mixin-agent.pre-takeover")"
     mv "$launcher" "$preserved_cmd_path" \
       || die "could not preserve the existing file at ${launcher}; resolve it and re-run"
     preserved_launcher="$preserved_cmd_path"
-    note "note: an unrelated prime-agent command existed at ${launcher};"
+    note "note: an unrelated mixin-agent command existed at ${launcher};"
     note "  it was preserved at ${preserved_cmd_path}"
   fi
 fi
-launcher_tmp="$(mktemp "${bin_dir}/.prime-agent.XXXXXX")"
+launcher_tmp="$(mktemp "${bin_dir}/.mixin-agent.XXXXXX")"
 if [ "$WINDOWS" = "yes" ]; then
-  # The Git Bash launcher: execs the payload's prime-agent.exe. NO daemon
-  # socket pin — this product's Windows daemon endpoint is the fixed named
-  # pipe (pa-daemon platform/paths), which is rust-only by construction:
-  # the TypeScript product never shipped a Windows build, so the unix
-  # cohabitation pin (a rust-only socket path that never collides with a
-  # TS daemon) has no TS daemon to avoid here.
+  # The Git Bash launcher: execs the payload's mixin-agent.exe. NO daemon
+  # socket pin — Windows has no unix socket: this product's daemon
+  # endpoint is the fixed named pipe (pa-daemon platform/paths), and the
+  # TypeScript product never shipped a Windows build to coexist with.
   cat > "$launcher_tmp" <<'EOF'
 #!/bin/sh
-# prime-agent — launcher written by install-rust.sh.
-export PRIME_AGENT_CODING_AGENT_DIR="${PRIME_AGENT_CODING_AGENT_DIR:-$HOME/.prime/agent}"
-exec "$(dirname "$0")/../share/prime-agent/prime-agent.exe" "$@"
+# mixin-agent — launcher written by install-rust.sh.
+export PRIME_AGENT_CODING_AGENT_DIR="${PRIME_AGENT_CODING_AGENT_DIR:-$HOME/.mixin-agent}"
+exec "$(dirname "$0")/../share/mixin-agent/mixin-agent.exe" "$@"
 EOF
 else
   cat > "$launcher_tmp" <<'EOF'
 #!/bin/sh
-# prime-agent — launcher written by install-rust.sh.
-# The session store is shared with the TypeScript product BY DESIGN: both
-# read and write the same $HOME/.prime/agent (sessions and their leases),
-# so the same sessions appear in both products. The env keeps the TS
-# product's default while allowing the usual overrides.
-export PRIME_AGENT_CODING_AGENT_DIR="${PRIME_AGENT_CODING_AGENT_DIR:-$HOME/.prime/agent}"
-# This daemon's OWN socket: the products share the store, NOT the daemon —
-# their daemon schema ids differ, so without this pin the Rust CLI would
-# treat the TypeScript daemon as stale and shut it down when idle. This
-# build honors the env (flag > env > default). The default is per-user
-# (the uid suffix) and rust-only: it never collides with the TypeScript
-# daemon's own ${TMPDIR}/prime-agent-$(id -u) socket, so after the
-# installer's clean TS-daemon stop the two daemons cannot fight again.
-# An npm migration restores the running TS daemon into its existing namespace.
+# mixin-agent — launcher written by install-rust.sh.
+# The session store is this product's own: the fork does not share state
+# with the TypeScript product (that one keeps $HOME/.prime/agent). The env
+# allows the usual overrides; an inherited PRIME_AGENT_CODING_AGENT_DIR
+# still wins when the user set it on purpose.
+export PRIME_AGENT_CODING_AGENT_DIR="${PRIME_AGENT_CODING_AGENT_DIR:-$HOME/.mixin-agent}"
+# This daemon's OWN socket: even with separate stores, a TypeScript install
+# on the same machine runs its own daemon, and the daemon schema ids differ.
+# This build honors the env (flag > env > default). The default is per-user
+# (the uid suffix) and its own namespace: it never collides with the
+# TypeScript daemon's own ${TMPDIR}/prime-agent-$(id -u) socket, so the two
+# daemons cannot fight each other.
 # The durable marker survives payload replacement and later curl updates.
 if [ -f "$(dirname "$0")/../share/.prime-agent-npm-bridge/legacy-daemon-socket" ]; then
   export PRIME_AGENT_DAEMON_SOCKET="${PRIME_AGENT_DAEMON_SOCKET:-${TMPDIR:-${TMP:-${TEMP:-/tmp}}}/prime-agent-$(id -u)/daemon.sock}"
 else
   if [ -z "${PRIME_AGENT_DAEMON_SOCKET:-}" ]; then
     # Same rule as pa-daemon socket_dir(): non-Linux sun_path caps a unix
-    # socket at 103 bytes, so a too-deep TMPDIR pins /tmp/prime-agent-rust-<uid>.
-    PRIME_AGENT_DAEMON_SOCKET="${TMPDIR:-/tmp}/prime-agent-rust-$(id -u)/daemon.sock"
+    # socket at 103 bytes, so a too-deep TMPDIR pins /tmp/mixin-agent-<uid>.
+    PRIME_AGENT_DAEMON_SOCKET="${TMPDIR:-/tmp}/mixin-agent-$(id -u)/daemon.sock"
     if [ "$(printf '%s' "$PRIME_AGENT_DAEMON_SOCKET" | wc -c)" -gt 103 ] && [ "$(uname -s)" != "Linux" ]; then
-      PRIME_AGENT_DAEMON_SOCKET="/tmp/prime-agent-rust-$(id -u)/daemon.sock"
+      PRIME_AGENT_DAEMON_SOCKET="/tmp/mixin-agent-$(id -u)/daemon.sock"
     fi
     export PRIME_AGENT_DAEMON_SOCKET
   fi
 fi
-exec "$(dirname "$0")/../share/prime-agent/prime-agent" "$@"
+exec "$(dirname "$0")/../share/mixin-agent/mixin-agent" "$@"
 EOF
 fi
 chmod 0755 "$launcher_tmp"
@@ -2972,26 +2874,26 @@ if [ "${PRIME_AGENT_USE_LEGACY_DAEMON_SOCKET:-0}" = 1 ]; then
   printf 'legacy\n' > "${PREFIX}/share/.prime-agent-npm-bridge/legacy-daemon-socket"
 fi
 # The cmd/PowerShell launcher twin (Windows only): the same
-# ../share/prime-agent payload, resolved from the .cmd's own location, so
-# `prime-agent` answers from cmd.exe and PowerShell too (the sh launcher
+# ../share/mixin-agent payload, resolved from the .cmd's own location, so
+# `mixin-agent` answers from cmd.exe and PowerShell too (the sh launcher
 # above serves Git Bash). The same unowned-file discipline as the sh
 # launcher: a foreign .cmd is preserved aside, never destroyed.
 if [ "$WINDOWS" = "yes" ]; then
-  cmd_launcher="${bin_dir}/prime-agent.cmd"
+  cmd_launcher="${bin_dir}/mixin-agent.cmd"
   if [ -f "$cmd_launcher" ] \
      && ! grep -q 'launcher written by install-rust.sh' "$cmd_launcher" 2>/dev/null; then
-    preserved_cmd_path="$(fresh_slot "${bin_dir}/prime-agent.cmd.pre-takeover")"
+    preserved_cmd_path="$(fresh_slot "${bin_dir}/mixin-agent.cmd.pre-takeover")"
     mv "$cmd_launcher" "$preserved_cmd_path" \
       || die "could not preserve the existing file at ${cmd_launcher}; resolve it and re-run"
     preserved_cmd_file="$preserved_cmd_path"
     note "note: an unrelated ${cmd_launcher} existed; it was preserved at ${preserved_cmd_path}"
   fi
-  cmd_tmp="$(mktemp "${bin_dir}/.prime-agent-cmd.XXXXXX")"
+  cmd_tmp="$(mktemp "${bin_dir}/.mixin-agent-cmd.XXXXXX")"
   cat > "$cmd_tmp" <<'EOF'
 @echo off
-rem prime-agent - launcher written by install-rust.sh.
-if not defined PRIME_AGENT_CODING_AGENT_DIR set "PRIME_AGENT_CODING_AGENT_DIR=%USERPROFILE%\.prime\agent"
-"%~dp0..\share\prime-agent\prime-agent.exe" %*
+rem mixin-agent - launcher written by install-rust.sh.
+if not defined PRIME_AGENT_CODING_AGENT_DIR set "PRIME_AGENT_CODING_AGENT_DIR=%USERPROFILE%\.mixin-agent"
+"%~dp0..\share\mixin-agent\mixin-agent.exe" %*
 EOF
   mv -f "$cmd_tmp" "$cmd_launcher"
   # The takeover stands for the .cmd twin too: the preserved aside slot is
@@ -3000,10 +2902,8 @@ EOF
   # clobber the fresh .cmd at exit).
   preserved_cmd_file=""
 fi
-# The Rust launcher is live: the takeover stands — the displaced TS tree
-# stays in its legacy slot (with the printed rollback commands) and the
-# preserved command file stays in its aside slot.
-displaced_ts_root=""
+# The Mixin Agent launcher is live: the preserved command file stays in its aside
+# slot (nothing is restored on the success path).
 preserved_launcher=""
 migrated_old_layout=""
 
@@ -3012,7 +2912,7 @@ migrated_old_layout=""
 old_launcher="${bin_dir}/prime-agent-rust"
 if [ -f "$old_launcher" ] && grep -q 'launcher written by install-rust.sh' "$old_launcher" 2>/dev/null; then
   rm -f "$old_launcher"
-  say "removed the old ${old_launcher} launcher (the keyword is prime-agent now)"
+  say "removed the old ${old_launcher} launcher (the keyword is mixin-agent now)"
 fi
 if [ -n "$rollback_from" ]; then
   step_ok "Restored the previous version" "${VERSION}"
@@ -3020,50 +2920,44 @@ else
   step_ok "Installed"
 fi
 
-# --- the TypeScript takeover completes AFTER the publish ----------------------
-# The TS-side steps that RETIRE the old command — the always-stop daemon
-# pass and the npm uninstall — run only once this install has published its
-# payload and launcher: a failed install (a refused share dir, a live lock,
-# a failed swap) must never leave the machine without a working prime-agent.
-# The TS native tree's move to the legacy name cannot be deferred (it
-# occupies this installer's publish path); it runs inside the lock with its
-# own restore-on-failure and printed rollback instead.
-# Every candidate is probed by its named variable (the default TS
-# socket, the profile-exported PRIME_AGENT_DAEMON_SOCKET, this product's
-# pinned rust socket) — no silent skips, except the one the self-socket
-# refusal protects, and no word-split iteration: each named path is
-# passed QUOTED, exactly once, so a socket path containing whitespace
-# stays one candidate (the bots' finding). The TS candidates classify by
-# identity first, then the schema family; the pinned rust socket is OUR
-# daemon by construction (the update flow: a running rust daemon holds
-# the old binary and venv state, the update needs it down, the next
-# invocation boots the new daemon).
+# --- the daemon stop completes AFTER the publish ------------------------------
+# The stop runs only once this install has published its payload and
+# launcher: a failed install (a refused share dir, a live lock, a failed
+# swap) must never leave the machine without a working mixin-agent.
+# Every candidate is probed by its named variable (the profile-exported
+# PRIME_AGENT_DAEMON_SOCKET, this product's pinned rust socket, the
+# pre-rename Rust install's socket) — no silent
+# skips, except the one the self-socket refusal protects, and no word-split
+# iteration: each named path is passed QUOTED, exactly once, so a socket path
+# containing whitespace stays one candidate (the bots' finding). The env
+# candidate classifies by identity first, then the schema family (a
+# TypeScript daemon reads as foreign and is left running); the pinned rust
+# socket is OUR daemon by construction (the update flow: a running rust
+# daemon holds the old binary and venv state, the update needs it down, the
+# next invocation boots the new daemon).
 last_stop_recorded=""
 last_stop_was_rust=""
-# WINDOWS: no TS daemon can exist (the TS product never shipped a Windows
-# build) and this product's daemon runs a named pipe - the unix-socket
-# ladder below never applies. The Windows daemon stop already ran, before
-# the publish (the file-lock ruling).
+# WINDOWS: this product's daemon runs a named pipe - the unix-socket ladder
+# below never applies. The Windows daemon stop already ran, before the
+# publish (the file-lock ruling).
 # The historical npm updater launches its restart coordinator through the
 # migration bridge. That coordinator must capture the TS restart manifest
 # before stopping the old daemon; the bridge explicitly transfers that duty.
 if [ "$WINDOWS" != "yes" ] && [ "${PRIME_AGENT_DEFER_DAEMON_STOP:-0}" != 1 ]; then
-  stop_daemon_candidate "$ts_socket" ts
-  ts_stop_stopped_ts="$last_stop_recorded"
-  ts_stop_was_rust_ts="$last_stop_was_rust"
   if [ "$env_socket_probe" = "yes" ]; then
-    stop_daemon_candidate "$env_socket" ts
-    ts_stop_stopped_env="$last_stop_recorded"
-    ts_stop_was_rust_env="$last_stop_was_rust"
+    stop_daemon_candidate "$env_socket" classify
+    daemon_stop_stopped_env="$last_stop_recorded"
+    daemon_stop_was_rust_env="$last_stop_was_rust"
   fi
-  if [ "$rust_socket_probe" = "yes" ]; then
-    stop_daemon_candidate "$rust_socket" ours
-    ts_stop_stopped_rust="$last_stop_recorded"
-    ts_stop_was_rust_rust="$last_stop_was_rust"
-  fi
+  stop_daemon_candidate "$rust_socket" ours
+  daemon_stop_stopped_rust="$last_stop_recorded"
+  daemon_stop_was_rust_rust="$last_stop_was_rust"
+  stop_daemon_candidate "$legacy_rust_socket" classify
+  daemon_stop_stopped_legacy="$last_stop_recorded"
+  daemon_stop_was_rust_legacy="$last_stop_was_rust"
 fi
 
-# THE VERIFY (the field contract: the TS daemon is DOWN before the install
+# THE VERIFY (the field contract: a stopped daemon is DOWN before the install
 # finishes): every socket a stop verdict was recorded for is re-checked
 # once more — a daemon that came back between its confirm poll and here
 # (a restart loop, a supervisor re-exec) reads as a leftover and gets the
@@ -3077,59 +2971,20 @@ verify_stopped_socket() {
       rust_leftover="yes"
     fi
     note "! The daemon on $1 came back after it was stopped. Stop it with:"
-    todo "prime-agent shutdown --force"
-    ts_stop_summary="${ts_stop_summary}daemon: WARNING still running on $1 (it answered the post-stop verification — the earlier stop line for this socket is superseded; stop it by hand: prime-agent shutdown --force)
+    todo "mixin-agent shutdown --force"
+    daemon_stop_summary="${daemon_stop_summary}daemon: WARNING still running on $1 (it answered the post-stop verification — the earlier stop line for this socket is superseded; stop it by hand: mixin-agent shutdown --force)
 "
   fi
 }
 if [ "$WINDOWS" != "yes" ]; then
-  if [ "${ts_stop_stopped_ts:-}" = "yes" ]; then
-    verify_stopped_socket "$ts_socket" "$ts_stop_was_rust_ts"
+  if [ "${daemon_stop_stopped_env:-}" = "yes" ]; then
+    verify_stopped_socket "$env_socket" "$daemon_stop_was_rust_env"
   fi
-  if [ "${ts_stop_stopped_env:-}" = "yes" ]; then
-    verify_stopped_socket "$env_socket" "$ts_stop_was_rust_env"
+  if [ "${daemon_stop_stopped_rust:-}" = "yes" ]; then
+    verify_stopped_socket "$rust_socket" "$daemon_stop_was_rust_rust"
   fi
-  if [ "${ts_stop_stopped_rust:-}" = "yes" ]; then
-    verify_stopped_socket "$rust_socket" "$ts_stop_was_rust_rust"
-  fi
-fi
-
-# The TS npm package: uninstalled (operator directive — the Rust port owns the
-# keyword), with the restore command printed. Exact package `prime-agent`
-# only; best-effort — an npm failure warns and moves on. Windows never had
-# a TS npm install (the TS product shipped darwin/linux only), so the whole
-# step is darwin/linux. The npm migration bridge remains the package manager's
-# command entry point: removing it during its child installer would delete the
-# running launcher's files and break later package-manager updates.
-if [ "$WINDOWS" != "yes" ] && [ "${PRIME_AGENT_PRESERVE_NPM_BRIDGE:-0}" != 1 ] && command -v npm >/dev/null 2>&1; then
-  npm_root="$(npm root -g 2>/dev/null || true)"
-  if [ -n "$npm_root" ] && [ -f "${npm_root}/prime-agent/package.json" ]; then
-    ts_version="$("$UVPY" -I -c 'import json, sys
-try:
-    package = json.load(open(sys.argv[1]))
-    if package.get("name") == "prime-agent" and package.get("primeAgentRustBridge") is not True:
-        print(package.get("version", ""))
-except Exception:
-    print("")' "${npm_root}/prime-agent/package.json")"
-    if [ -n "$ts_version" ]; then
-      # npm unlinks its old bin entry even when our regular launcher has
-      # replaced that symlink. Keep a sibling copy and publish it again after
-      # uninstall (including a partial failure), without guessing npm's prefix.
-      launcher_tmp="$(mktemp "${bin_dir}/.prime-agent.XXXXXX")"
-      cp -p "$launcher" "$launcher_tmp"
-      npm_launcher_backup="$launcher_tmp"
-      launcher_tmp=""
-      step_start "Removing the TypeScript npm package"
-      if npm uninstall -g prime-agent >/dev/null 2>&1; then
-        step_ok "Removed the TypeScript npm package" "restore: npm install -g prime-agent@${ts_version}"
-      else
-        step_fail "Removing the TypeScript npm package"
-        note "! The TypeScript npm command can shadow ${launcher} on PATH. Remove it:"
-        todo "npm uninstall -g prime-agent"
-      fi
-      mv -f "$npm_launcher_backup" "$launcher"
-      npm_launcher_backup=""
-    fi
+  if [ "${daemon_stop_stopped_legacy:-}" = "yes" ]; then
+    verify_stopped_socket "$legacy_rust_socket" "$daemon_stop_was_rust_legacy"
   fi
 fi
 
@@ -3176,7 +3031,7 @@ else
     say "installing uv (the kernel venv's package manager — the command the"
     say "product's own error message names):"
   else
-    say "uv was not installed (no target outside the shared session store;"
+    say "uv was not installed (no target outside the session store;"
     say "  the first session needs uv on PATH or at ~/.local/bin/uv):"
   fi
   # The fetch and the script run are checked SEPARATELY: a plain
@@ -3185,7 +3040,7 @@ else
   # The computed uv target is passed EXPLICITLY (the default path in the
   # normal case, the payload-adjacent prefix bin dir under the store
   # alias — the store-alias fallback above), which also overrides any
-  # inherited value pointing into the shared session store.
+  # inherited value pointing into the session store.
   if [ -n "$uv_bin_dir" ] \
      && curl_out="$(curl -LsSf --proto '=https' --proto-redir '=https' \
           --connect-timeout 10 --max-time 60 --retry 2 https://astral.sh/uv/install.sh)" \
@@ -3238,28 +3093,28 @@ fi
 if version_out="$("$install_probe_launcher" --version 2>&1)"; then
   say "installed: ${version_out}"
 else
-  die "The installed prime-agent --version check failed: ${version_out}"
+  die "The installed mixin-agent --version check failed: ${version_out}"
 fi
 
 # --- the summary ---------------------------------------------------------------------
 # The renderer freezes on its last frame; the ending prints below it: the
-# result, one dim line of where things went, the takeover's undo line, and
+# result, one dim line of where things went, the rollback line, and
 # every must-do next step as an amber line plus the exact command.
 ui_stop
 say "launcher:  ${launcher}"
 say "payload:   ${share_dir}"
 if [ -d "$old" ] && grep -qxF -- "$old" "$generations_record" 2>/dev/null; then
   say "rollback:  ${old} (the previous payload, one generation; swept on the next install)"
-  say "           restore it with: prime-agent update --rollback (the live"
+  say "           restore it with: mixin-agent update --rollback (the live"
   say "            build must carry the update rollback; an older payload may not)"
 elif [ -d "$old" ]; then
   say "rollback:  ${old} (the migrated pre-takeover tree; kept — remove it by hand"
   say "            once you no longer need the rollback)"
 fi
 case "$MODE" in
-  rollback) say "source:    the kept previous version (prime-agent ${VERSION}, the ${CHANNEL} channel)" ;;
-  archive) say "source:    the local archive ${ARCHIVE} (prime-agent ${VERSION})" ;;
-  *) say "source:    the ${CHANNEL} channel at ${BASE_URL} (prime-agent ${VERSION})" ;;
+  rollback) say "source:    the kept previous version (mixin-agent ${VERSION}, the ${CHANNEL} channel)" ;;
+  archive) say "source:    the local archive ${ARCHIVE} (mixin-agent ${VERSION})" ;;
+  *) say "source:    the ${CHANNEL} channel at ${BASE_URL} (mixin-agent ${VERSION})" ;;
 esac
 if [ "$WINDOWS" = "yes" ]; then
   # The Windows stop ran before the publish (a Windows process holds its
@@ -3268,32 +3123,28 @@ if [ "$WINDOWS" = "yes" ]; then
   if [ -n "$windows_stop_summary" ]; then
     say "$windows_stop_summary"
   fi
-elif [ -n "$ts_stop_summary" ]; then
-  printf '%s' "$ts_stop_summary" | while IFS= read -r summary_line; do say "$summary_line"; done
-elif [ -z "$ts_stop_found_any" ] && [ -z "$ts_stop_refused" ]; then
+elif [ -n "$daemon_stop_summary" ]; then
+  printf '%s' "$daemon_stop_summary" | while IFS= read -r summary_line; do say "$summary_line"; done
+elif [ -z "$daemon_stop_found_any" ] && [ -z "$daemon_stop_refused" ]; then
   # No silent skips: a machine with no daemon anywhere says so, naming
   # every candidate that was probed.
-  say "daemon: none found (no daemon answered on: ${ts_candidate_report})"
+  say "daemon: none found (no daemon answered on: ${daemon_candidate_report})"
 fi
 say "next steps: the README's Install section ships inside the payload"
 say "  ${share_dir}/README.md"
-if [ "$ts_stop_rust_stopped" = "yes" ] && [ "$rust_leftover" != "yes" ]; then
+if [ "$daemon_stop_rust_stopped" = "yes" ] && [ "$rust_leftover" != "yes" ]; then
   # The update flow's half: the stopped daemon was OURS — the next
   # invocation boots the fresh payload this install just published. A
   # rust daemon that answered the post-stop verification is NOT "stopped
   # for the update": the warning line says so, and this line stays silent
   # (the bots' finding — the summary must never claim both).
   say "  the previous Rust daemon was stopped for this update — the next"
-  say "  prime-agent invocation boots the new daemon"
+  say "  mixin-agent invocation boots the new daemon"
 fi
 
 printf '\n' >&2
-printf ' %sDone.%s Run %sprime-agent%s to start.\n' "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" >&2
+printf ' %sDone.%s Run %smixin-agent%s to start.\n' "$C_BOLD" "$C_RESET" "$C_BOLD" "$C_RESET" >&2
 dim "installed to $(tilde "$share_dir") · launcher $(tilde "$launcher")"
-if [ -n "$ts_takeover_from" ]; then
-  dim "moved the TypeScript install to $(tilde "$ts_takeover_from") · undo:"
-  dim "  ${ts_takeover_undo}"
-fi
 if [ -n "$migrated_note" ]; then
   dim "$migrated_note"
 fi

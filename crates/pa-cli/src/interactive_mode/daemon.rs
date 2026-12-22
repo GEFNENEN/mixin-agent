@@ -4,6 +4,7 @@
 use anyhow::Context as _;
 
 use super::{anyhow, Command, Duration, Instant, Path, Result, Stdio};
+use crate::config::APP_NAME;
 
 const DAEMON_STARTUP_TIMEOUT_MS: u64 = 30_000;
 const DAEMON_SHUTDOWN_WAIT_MS: u64 = 5_000;
@@ -65,7 +66,7 @@ pub async fn ensure_daemon_running(socket_path: &Path, spawn_cwd: &Path) -> Resu
         DaemonProbe::Stale(client) => shutdown_stale_daemon(*client, socket_path).await?,
         DaemonProbe::Absent => {}
     }
-    let exe = std::env::current_exe().context("resolve the prime-agent executable")?;
+    let exe = std::env::current_exe().context(format!("resolve the {APP_NAME} executable"))?;
     ensure_daemon_running_with(&exe, socket_path, spawn_cwd).await
 }
 
@@ -102,9 +103,9 @@ pub async fn ensure_daemon_running_with(
             DaemonProbe::Absent => {}
         }
         if Instant::now() > deadline {
+            let socket = socket_path.display();
             return Err(anyhow!(
-                "Timed out waiting for the Prime Agent daemon to start on {}. Run: prime-agent shutdown --force, then retry the original command.",
-                socket_path.display()
+                "Timed out waiting for the Mixin Agent daemon to start on {socket}. Run: {APP_NAME} shutdown --force, then retry the original command."
             ));
         }
         tokio::time::sleep(Duration::from_millis(DAEMON_PROBE_INTERVAL_MS)).await;
@@ -137,9 +138,9 @@ async fn shutdown_stale_daemon(
     });
     client.close();
     if busy {
+        let socket = socket_path.display();
         return Err(anyhow!(
-            "An incompatible Prime Agent daemon is running on {}.\n\nRun:\n  prime-agent shutdown --force\n\nThen retry the original command (the running daemon has active work).",
-            socket_path.display()
+            "An incompatible Mixin Agent daemon is running on {socket}.\n\nRun:\n  {APP_NAME} shutdown --force\n\nThen retry the original command (the running daemon has active work)."
         ));
     }
     if let Ok((client, _)) = pa_tui::daemon_client::DaemonClient::connect(socket_path).await {
@@ -188,8 +189,9 @@ fn spawn_supervisor_detached(socket_path: &Path, spawn_cwd: &Path, exe: &Path) -
     pa_core::platform::process::set_new_session(&mut command);
     #[cfg(not(unix))]
     pa_core::platform::process::set_new_process_group(&mut command);
+    let socket = socket_path.display();
     command
         .spawn()
-        .with_context(|| format!("spawn the Prime Agent daemon on {}", socket_path.display()))?;
+        .with_context(|| format!("spawn the Mixin Agent daemon on {socket}"))?;
     Ok(())
 }

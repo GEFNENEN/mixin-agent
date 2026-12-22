@@ -221,7 +221,7 @@ impl Connection {
             (Event::ShutdownNotice, state) if !matches!(state, Connection::Recovering(_)) => {
                 *self = Connection::Recovering(ReconnectLoop::start_shutdown());
                 ConnectionEffect::Warning(
-                    "the Prime Agent daemon shut down; waiting for it to come back…".to_string(),
+                    "the Mixin Agent daemon shut down; waiting for it to come back…".to_string(),
                 )
             }
             // An unexpected loss is a daemon hiccup, not a session end: the pane keeps its
@@ -343,15 +343,15 @@ fn expiry(kind: RecoveryKind) -> ConnectionEffect {
     let (note, reason) = match kind {
         // The saved-transcript close (the session file survives on disk).
         RecoveryKind::Shutdown => (
-            "The Prime Agent daemon shut down while this window was attached. The session transcript remains saved; restart Prime Agent and reopen it from Agents View.",
+            "The Mixin Agent daemon shut down while this window was attached. The session transcript remains saved; restart Mixin Agent and reopen it from Agents View.",
             "daemon_closed",
         ),
         RecoveryKind::Lost => (
-            "could not reconnect to the daemon within 10 minutes — run `prime-agent attach` to resume.",
+            "could not reconnect to the daemon within 10 minutes — run `mixin-agent attach` to resume.",
             "daemon_reconnect_failed",
         ),
         RecoveryKind::Update => (
-            "could not reconnect to the daemon within 10 minutes — the update finished but this window is detached. Run `prime-agent attach` to resume.",
+            "could not reconnect to the daemon within 10 minutes — the update finished but this window is detached. Run `mixin-agent attach` to resume.",
             "update_reconnect_failed",
         ),
     };

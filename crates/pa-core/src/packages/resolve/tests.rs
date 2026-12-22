@@ -371,10 +371,10 @@ fn home_agents_skills_stays_user_scoped_when_cwd_is_under_home() {
     );
     let mut manager = PackageManager::new(
         fixture.temp_dir.join("scratch").join("nested"),
-        fixture.temp_dir.join(".prime").join("agent"),
+        fixture.temp_dir.join(".mixin-agent"),
         SettingsManager::create(
             fixture.temp_dir.join("scratch").join("nested"),
-            fixture.temp_dir.join(".prime").join("agent"),
+            fixture.temp_dir.join(".mixin-agent"),
         ),
     );
     let result = manager.resolve().unwrap();
@@ -442,7 +442,7 @@ fn skill_directories_respect_gitignore() {
 #[test]
 fn parent_gitignore_does_not_apply_to_auto_discovery() {
     let mut fixture = Fixture::new();
-    write(&fixture.temp_dir.join(".gitignore"), ".prime/agent\n");
+    write(&fixture.temp_dir.join(".gitignore"), ".mixin-agent\n");
 
     let project_dir = fixture.manager.cwd().join(crate::settings::CONFIG_DIR_NAME);
     let skill_path = skill_md(&project_dir.join("skills"), "auto-skill", "Auto");

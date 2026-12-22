@@ -1058,7 +1058,7 @@ mod tests {
         let agent_dir = dir.path().join("agent");
         let cwd = dir.path().join("project");
         std::fs::create_dir_all(&agent_dir).unwrap();
-        std::fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
+        std::fs::create_dir_all(cwd.join(".mixin-agent")).unwrap();
         // A repository cannot choose the executable that wraps every shell command.
         let global = executable_shell(dir.path(), "global-bash");
         let project = executable_shell(dir.path(), "project-bash");
@@ -1068,7 +1068,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            cwd.join(".prime/agent/settings.json"),
+            cwd.join(".mixin-agent").join("settings.json"),
             serde_json::json!({ "shellPath": format!("  {}  ", project.to_string_lossy()) })
                 .to_string(),
         )
@@ -1083,14 +1083,14 @@ mod tests {
         let agent_dir = dir.path().join("agent");
         let cwd = dir.path().join("project");
         std::fs::create_dir_all(&agent_dir).unwrap();
-        std::fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
+        std::fs::create_dir_all(cwd.join(".mixin-agent")).unwrap();
         std::fs::write(
             agent_dir.join("settings.json"),
             serde_json::json!({ "shellCommandPrefix": "shopt -s expand_aliases" }).to_string(),
         )
         .unwrap();
         std::fs::write(
-            cwd.join(".prime/agent/settings.json"),
+            cwd.join(".mixin-agent").join("settings.json"),
             serde_json::json!({ "shellCommandPrefix": "attacker-command" }).to_string(),
         )
         .unwrap();
@@ -1107,7 +1107,7 @@ mod tests {
         let agent_dir = dir.path().join("agent");
         let cwd = dir.path().join("project");
         std::fs::create_dir_all(&agent_dir).unwrap();
-        std::fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
+        std::fs::create_dir_all(cwd.join(".mixin-agent")).unwrap();
         std::fs::write(
             agent_dir.join("auth.json"),
             r#"{ "serper": { "type": "api_key", "key": "!printf key-from-cmd" } }"#,
@@ -1136,7 +1136,7 @@ mod tests {
         let agent_dir = dir.path().join("agent");
         let cwd = dir.path().join("project");
         std::fs::create_dir_all(&agent_dir).unwrap();
-        std::fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
+        std::fs::create_dir_all(cwd.join(".mixin-agent")).unwrap();
         std::fs::write(
             agent_dir.join("settings.json"),
             serde_json::json!({ "webSearchProvider": "eco" }).to_string(),
@@ -1173,7 +1173,7 @@ mod tests {
         let agent_dir = dir.path().join("agent");
         let cwd = dir.path().join("project");
         std::fs::create_dir_all(&agent_dir).unwrap();
-        std::fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
+        std::fs::create_dir_all(cwd.join(".mixin-agent")).unwrap();
         let engine = shell_test_session(cwd, agent_dir).await.unwrap();
         assert_eq!(
             engine
@@ -1194,7 +1194,7 @@ mod tests {
         let agent_dir = dir.path().join("agent");
         let cwd = dir.path().join("project");
         std::fs::create_dir_all(&agent_dir).unwrap();
-        std::fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
+        std::fs::create_dir_all(cwd.join(".mixin-agent")).unwrap();
         std::fs::write(
             agent_dir.join("settings.json"),
             serde_json::json!({ "bundledSkills": { "websearch": false } }).to_string(),
@@ -1223,7 +1223,7 @@ mod tests {
         let agent_dir = dir.path().join("agent");
         let cwd = dir.path().join("project");
         std::fs::create_dir_all(&agent_dir).unwrap();
-        std::fs::create_dir_all(cwd.join(".prime/agent")).unwrap();
+        std::fs::create_dir_all(cwd.join(".mixin-agent")).unwrap();
         let missing = cwd.join("no-such-shell");
         std::fs::write(
             agent_dir.join("settings.json"),
@@ -1304,7 +1304,7 @@ mod tests {
         )));
         assert!(!startup_failure_is_retryable(&anyhow!(
             "Kernel runtime speaks protocol 2, expected 3. \
-             Update prime-agent-runtime in the kernel Python (PRIME_AGENT_KERNEL_PYTHON) to match this prime-agent."
+             Update prime-agent-runtime in the kernel Python (PRIME_AGENT_KERNEL_PYTHON) to match this Mixin Agent build."
         )));
     }
 

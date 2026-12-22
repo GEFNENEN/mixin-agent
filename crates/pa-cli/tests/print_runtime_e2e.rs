@@ -18,7 +18,7 @@ use std::process::Command;
 
 fn run(args: &[&str], script: &serde_json::Value) -> (String, String, i32) {
     let home = tempfile::TempDir::new().unwrap();
-    let bin = env!("CARGO_BIN_EXE_prime-agent");
+    let bin = env!("CARGO_BIN_EXE_mixin-agent");
     let output = Command::new(bin)
         .args(args)
         .env("HOME", home.path())
@@ -147,7 +147,7 @@ fn run_in_home(
     args: &[&str],
     script: &serde_json::Value,
 ) -> (String, String, i32) {
-    let bin = env!("CARGO_BIN_EXE_prime-agent");
+    let bin = env!("CARGO_BIN_EXE_mixin-agent");
     let output = Command::new(bin)
         .args(args)
         .env("HOME", home)
@@ -168,7 +168,7 @@ fn run_in_home(
 }
 
 fn session_files(home: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let dir = home.join(".prime/agent/sessions");
+    let dir = home.join(".mixin-agent").join("sessions");
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
         .map(|entries| {
             entries
@@ -224,7 +224,7 @@ fn print_mode_goal_cap_reports_the_reason_and_exits_one() {
 /// under the agent dir's `session-leases`).
 fn leased_session_files(home: &std::path::Path) -> Vec<String> {
     let mut leased = Vec::new();
-    let Ok(entries) = std::fs::read_dir(home.join(".prime/agent/session-leases")) else {
+    let Ok(entries) = std::fs::read_dir(home.join(".mixin-agent").join("session-leases")) else {
         return leased;
     };
     for entry in entries.flatten() {
@@ -374,7 +374,7 @@ fn print_mode_resume_unknown_selector_fails_with_browse_hint() {
         "stderr: {stderr}"
     );
     assert!(
-        stderr.contains("Open prime-agent and press left-arrow to browse sessions."),
+        stderr.contains("Open mixin-agent and press left-arrow to browse sessions."),
         "stderr: {stderr}"
     );
 }
@@ -424,7 +424,7 @@ fn print_mode_thinking_clamps_to_off_for_non_reasoning_models() {
 
 /// Compaction settings into the isolated home's agent dir.
 fn write_compaction_settings(home: &std::path::Path, settings: &serde_json::Value) {
-    let agent = home.join(".prime/agent");
+    let agent = home.join(".mixin-agent");
     std::fs::create_dir_all(&agent).unwrap();
     std::fs::write(agent.join("settings.json"), settings.to_string()).unwrap();
 }
@@ -918,7 +918,7 @@ fn run_in_home_cwd(
     args: &[&str],
     script: &serde_json::Value,
 ) -> (String, String, i32) {
-    let bin = env!("CARGO_BIN_EXE_prime-agent");
+    let bin = env!("CARGO_BIN_EXE_mixin-agent");
     let output = Command::new(bin)
         .args(args)
         .env("HOME", home)
@@ -1068,7 +1068,7 @@ fn print_mode_fork_imports_a_global_session_into_this_cwd() {
 fn print_mode_fork_rejects_empty_sources_and_conflicting_flags() {
     let home = isolated_home();
     // An empty session file, addressed by path.
-    let sessions = home.path().join(".prime/agent/sessions");
+    let sessions = home.path().join(".mixin-agent").join("sessions");
     std::fs::create_dir_all(&sessions).expect("sessions dir");
     let empty = sessions.join("empty-session.jsonl");
     std::fs::write(&empty, "").expect("empty session");
@@ -1117,7 +1117,7 @@ fn print_mode_fork_rejects_empty_sources_and_conflicting_flags() {
 #[test]
 fn print_mode_warns_once_when_the_model_selection_is_inexact() {
     let home = isolated_home();
-    let agent_dir = home.path().join(".prime/agent");
+    let agent_dir = home.path().join(".mixin-agent");
     std::fs::create_dir_all(&agent_dir).unwrap();
     std::fs::write(
         agent_dir.join("models.json"),
@@ -1133,7 +1133,7 @@ fn print_mode_warns_once_when_the_model_selection_is_inexact() {
         serde_json::json!({ "retry": { "enabled": false } }).to_string(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_prime-agent"))
+    let output = Command::new(env!("CARGO_BIN_EXE_mixin-agent"))
         .args([
             "-p",
             "hi",

@@ -1,10 +1,11 @@
-//! `prime-agent prompt`: dump the fully-assembled effective system prompt with
+//! `mixin-agent prompt`: dump the fully-assembled effective system prompt with
 //! its per-layer breakdown, without starting a session or a provider.
 
 use pa_core::resources::{load_resources, LoadedResources, ResourceLoaderOptions};
 use pa_core::settings::SettingsManager;
 
 use crate::config::get_agent_dir;
+use crate::config::APP_NAME;
 
 /// The command's parsed arguments.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -48,7 +49,7 @@ pub fn run_prompt_command(args: &[String]) -> i32 {
         Err(help_request) if help_request.is_empty() => return 0,
         Err(error) => {
             eprintln!("Error: {error}");
-            eprintln!("Run `prime-agent help prompt` for usage.");
+            eprintln!("Run `{APP_NAME} help prompt` for usage.");
             return 1;
         }
     };
@@ -174,7 +175,7 @@ fn assemble_breakdown(
 }
 
 fn print_text(breakdown: &pa_core::prompts::SystemPromptBreakdown) {
-    println!("# prime-agent system prompt breakdown");
+    println!("# {APP_NAME} system prompt breakdown");
     println!();
     println!("cached prefix (static layers, byte-stable across sessions):");
     for segment in &breakdown.segments {
@@ -272,7 +273,7 @@ mod tests {
         let (breakdown, errors) =
             assemble_breakdown(dir.path(), agent_dir.path(), Some(TEXT_MODEL)).unwrap();
         assert!(errors.is_empty());
-        assert!(breakdown.assembled.starts_with("# prime-agent harness"));
+        assert!(breakdown.assembled.starts_with("# mixin-agent harness"));
         assert!(breakdown
             .assembled
             .contains("Recursive agent depth: 0 (root)"));

@@ -38,7 +38,10 @@ fn kernel_python() -> PathBuf {
     let python = std::env::var_os("PA_E2E_KERNEL_PYTHON").map_or_else(
         || {
             PathBuf::from(std::env::var("HOME").expect("HOME"))
-                .join(".prime/agent/kernel-venv/bin/python")
+                .join(".mixin-agent")
+                .join("kernel-venv")
+                .join("bin")
+                .join("python")
         },
         PathBuf::from,
     );
@@ -56,7 +59,7 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     let socket = dir.join("daemon.sock");
     let agent_dir = dir.join("agent");
     std::fs::create_dir_all(&agent_dir).expect("agent dir");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_prime-agent"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mixin-agent"));
     command
         .args(["--mode", "daemon", "--daemon-socket"])
         .arg(&socket)
@@ -77,7 +80,7 @@ fn spawn_supervisor(dir: &Path) -> Supervisor {
     ] {
         command.env_remove(var);
     }
-    let child = command.spawn().expect("spawn prime-agent --mode daemon");
+    let child = command.spawn().expect("spawn mixin-agent --mode daemon");
     let deadline = Instant::now() + Duration::from_secs(15);
     while UnixStream::connect(&socket).is_err() {
         assert!(Instant::now() < deadline, "supervisor socket never came up");

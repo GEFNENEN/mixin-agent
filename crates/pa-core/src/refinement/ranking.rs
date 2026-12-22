@@ -211,7 +211,7 @@ pub fn format_harness_state_for_prompt(
     let mut lines: Vec<String> = vec![
         "# Continual Harness State".to_string(),
         String::new(),
-        "Local continual harness entries belong to this Prime Agent session. Project continual harness entries persist across sessions in this project. Global continual harness entries persist across all Prime Agent sessions and projects.".to_string(),
+        "Local continual harness entries belong to this Mixin Agent session. Project continual harness entries persist across sessions in this project. Global continual harness entries persist across all Mixin Agent sessions and projects.".to_string(),
         "The continual harness entries below are compact summaries, not full descriptions. Use them as routing/context hints; inspect or refine the underlying continual harness entry only when detail matters.".to_string(),
         "Default to local continual harness refinement for current task progress, temporary blockers, and session coordination. Use project continual harness refinement for repository-specific facts, conventions, commands, and reusable project workflows. Use global continual harness refinement only for durable user preferences, cross-project tool/environment facts, and reusable skills/subagents that apply outside this project.".to_string(),
         "Use these continual harness prompt notes, memories, skills, and subagent specs when they are relevant. The base system prompt is immutable; prompt entries below are supplemental notes only.".to_string(),

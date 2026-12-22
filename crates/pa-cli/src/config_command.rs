@@ -1,4 +1,4 @@
-//! `prime-agent config`: the resource-configuration view — resolve session
+//! `mixin-agent config`: the resource-configuration view — resolve session
 //! resources, report settings errors, then open the interactive selector.
 
 use std::path::PathBuf;
@@ -121,7 +121,7 @@ mod tests {
         };
         let group = resource_config::ResourceGroup {
             key: "g".to_string(),
-            label: "User (~/.prime/agent/)".to_string(),
+            label: "User (~/.mixin-agent/)".to_string(),
             scope: pa_core::packages::SourceScope::User,
             origin: ResourceOrigin::TopLevel,
             source: MetadataSource::Auto,
@@ -133,7 +133,7 @@ mod tests {
         };
         let (rows, items) = selector_rows(&[group]);
         assert_eq!(rows.len(), 3);
-        assert!(matches!(&rows[0], SelectorRow::Group(label) if label == "User (~/.prime/agent/)"));
+        assert!(matches!(&rows[0], SelectorRow::Group(label) if label == "User (~/.mixin-agent/)"));
         assert!(matches!(&rows[1], SelectorRow::Subgroup(label) if label == "Skills"));
         match &rows[2] {
             SelectorRow::Item {

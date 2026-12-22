@@ -343,10 +343,10 @@ fn exe_dir_of_resolves_a_launcher_symlink() {
     let bin = root_path.join("bin");
     std::fs::create_dir_all(&libexec).unwrap();
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(libexec.join("prime-agent"), b"binary").unwrap();
-    let launcher = bin.join("prime-agent");
-    std::os::unix::fs::symlink(libexec.join("prime-agent"), &launcher).unwrap();
-    let real = libexec.join("prime-agent");
+    std::fs::write(libexec.join("mixin-agent"), b"binary").unwrap();
+    let launcher = bin.join("mixin-agent");
+    std::os::unix::fs::symlink(libexec.join("mixin-agent"), &launcher).unwrap();
+    let real = libexec.join("mixin-agent");
     assert_eq!(exe_dir_of(&launcher), Some(libexec.clone()));
     assert_eq!(exe_dir_of(&real), Some(libexec));
 }

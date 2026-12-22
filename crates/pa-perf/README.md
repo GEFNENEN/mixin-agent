@@ -1,6 +1,6 @@
 # pa-perf
 
-The prime-agent performance tooling: a deterministic corpus generator over the product's real on-disk layout, and a pty bench harness that drives the REAL release binary (`target/release/prime-agent`) headlessly. A dev/CI crate at the top of the workspace dependency graph — nothing depends on it, and it never ships (the release lanes build `-p pa-cli --bin prime-agent` only).
+The mixin-agent performance tooling: a deterministic corpus generator over the product's real on-disk layout, and a pty bench harness that drives the REAL release binary (`target/release/mixin-agent`) headlessly. A dev/CI crate at the top of the workspace dependency graph — nothing depends on it, and it never ships (the release lanes build `-p pa-cli --bin mixin-agent` only).
 
 ## Scope and non-goals
 
@@ -68,10 +68,10 @@ Same seed + same canonical path => a byte-identical tree, file mtimes included (
 ```
 # the whole suite (CI + make perf): generates the corpora, routes every
 # scenario to the corpus state it needs, writes one results/<scenario>.json
-pa-perf run --binary target/release/prime-agent --profile medium --out DIR [--runs N]
+pa-perf run --binary target/release/mixin-agent --profile medium --out DIR [--runs N]
 
 # one scenario over one corpus (investigation)
-pa-perf bench --binary target/release/prime-agent --corpus DIR --scenario S --runs 10 --json OUT
+pa-perf bench --binary target/release/mixin-agent --corpus DIR --scenario S --runs 10 --json OUT
 ```
 
 Scenarios (timed from a triggering action to an observable needle — literal paints as byte needles, cell-diffed content through a vt100 screen model; the liveness deadline only fails broken runs):
@@ -119,7 +119,7 @@ Prints the aggregate table (scenario/profile, median, p95, first-paint median, w
 
 ## Dependencies
 
-pa-perf adds ONE new third-party dependency: `vt100` (MIT), the screen model behind the content needles (the agents view's heading counts repaint as terminal cell diffs, which the raw byte stream cannot see). The crate never ships — the release lanes build `-p pa-cli --bin prime-agent` only — and `make deny` stays clean.
+pa-perf adds ONE new third-party dependency: `vt100` (MIT), the screen model behind the content needles (the agents view's heading counts repaint as terminal cell diffs, which the raw byte stream cannot see). The crate never ships — the release lanes build `-p pa-cli --bin mixin-agent` only — and `make deny` stays clean.
 
 ## CI
 

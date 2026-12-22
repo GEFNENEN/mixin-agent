@@ -1,6 +1,6 @@
 //! The telemetry on/off switch and its explanation: one resolution shared by
 //! the live client switch, the CLI opt-out check, `/telemetry`, and
-//! `prime-agent telemetry`.
+//! `mixin-agent telemetry`.
 
 use std::path::Path;
 

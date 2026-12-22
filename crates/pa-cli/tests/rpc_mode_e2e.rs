@@ -61,8 +61,8 @@ impl RpcChild {
             return explicit;
         }
         let candidate = std::path::PathBuf::from(std::env::var("HOME").map_or_else(
-            |_| "/home/ubuntu/.prime/agent/kernel-venv/bin/python".to_string(),
-            |home| format!("{home}/.prime/agent/kernel-venv/bin/python"),
+            |_| "/home/ubuntu/.mixin-agent/kernel-venv/bin/python".to_string(),
+            |home| format!("{home}/.mixin-agent/kernel-venv/bin/python"),
         ));
         assert!(
             candidate.exists(),
@@ -105,7 +105,7 @@ impl RpcChild {
             std::fs::create_dir_all(&agent_dir).unwrap();
             std::fs::write(agent_dir.join("models.json"), models.to_string()).unwrap();
         }
-        let bin = env!("CARGO_BIN_EXE_prime-agent");
+        let bin = env!("CARGO_BIN_EXE_mixin-agent");
         let mut command = Command::new(bin);
         command
             .args(args)
@@ -1223,7 +1223,7 @@ impl TimedRpcChild {
             std::fs::create_dir_all(&agent_dir).unwrap();
             std::fs::write(agent_dir.join("models.json"), models.to_string()).unwrap();
         }
-        let bin = env!("CARGO_BIN_EXE_prime-agent");
+        let bin = env!("CARGO_BIN_EXE_mixin-agent");
         let mut command = Command::new(bin);
         command
             .args(["--mode", "rpc", "--resume", fixture.to_str().unwrap()])

@@ -1,14 +1,14 @@
 //! Package command validation and help.
 
 use pa_core::packages::{PackageManager, ProgressEvent, ProgressEventKind, UserOrProject};
+use pa_types::platform::dirs::CONFIG_DIR_NAME;
 
-use crate::config::{get_agent_dir, APP_NAME, CONFIG_DIR_NAME};
-use crate::self_update::SelfUpdateOptions;
-
+use crate::config::{get_agent_dir, APP_NAME};
 use crate::public_command::{
     DAEMON_UPDATE_RESTART_COORDINATOR_FLAG, DAEMON_UPDATE_RESTART_DAEMON_FLAG,
     DAEMON_UPDATE_RESTART_ORIGIN_FLAG, DAEMON_UPDATE_RESTART_STATUS_FLAG,
 };
+use crate::self_update::SelfUpdateOptions;
 
 /// Result of running a package command: printed output is handled here, and the
 /// exit code is reported for the caller to propagate.
@@ -297,7 +297,7 @@ fn parse_package_command(args: &[String]) -> Option<PackageCommandOptions> {
             && (extensions_flag || extension_flag_source.is_some() || positional_source_not_self)
         {
             options.conflicting_options =
-                Some("--rollback only applies to Prime Agent itself".to_string());
+                Some("--rollback only applies to Mixin Agent itself".to_string());
         }
     }
 

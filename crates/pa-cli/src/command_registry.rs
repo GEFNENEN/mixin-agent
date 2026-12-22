@@ -121,7 +121,7 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         "Show or change usage telemetry",
     )
     .description(
-        "Prime Agent sends pseudonymous usage and performance metrics, never prompts, responses, tool content, file paths, or repository data. status (the default) shows whether telemetry is on and why, where it sends, and the installation id; on and off save the choice in settings.",
+        "Mixin Agent sends pseudonymous usage and performance metrics, never prompts, responses, tool content, file paths, or repository data. status (the default) shows whether telemetry is on and why, where it sends, and the installation id; on and off save the choice in settings.",
     ),
     CommandSpec::new(
         &["doctor"],
@@ -236,10 +236,10 @@ restored after its snapshot was removed starts with an empty kernel namespace.",
         "--source <url>     The https:// origin recorded as the release's install source (managed installs; required there with --archive)",
     ])
     .description(
-        "`prime-agent update` fetches the release's installer \
+        "`mixin-agent update` fetches the release's installer \
          (https://github.com/GEFNENEN/mixin-agent/releases/latest/download/install.sh) \
-         and runs it, which installs the latest Prime Agent build; your sessions and \
-         configuration (~/.prime/agent) are never touched. Restart prime-agent after \
+         and runs it, which installs the latest Mixin Agent build; your sessions and \
+         configuration (~/.mixin-agent) are never touched. Restart mixin-agent after \
          the update to run the new build.",
     ),
     CommandSpec::new(&["model"], "model list [search]", "Inspect available models"),

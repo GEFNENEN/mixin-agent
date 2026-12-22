@@ -34,11 +34,11 @@ pub fn home_dir() -> Option<PathBuf> {
 /// (byte-compatible with the TS product).
 pub const ENV_AGENT_DIR: &str = "PRIME_AGENT_CODING_AGENT_DIR";
 
-/// The agent state directory name (TS `CONFIG_DIR_NAME`, `.prime/agent`).
-pub const CONFIG_DIR_NAME: &str = ".prime/agent";
+/// The agent state directory name: the user store (`~/.mixin-agent`) and the per-project store (`<project>/.mixin-agent`).
+pub const CONFIG_DIR_NAME: &str = ".mixin-agent";
 
 /// The agent state directory: the env override with a leading `~`/`~/` expanded, else
-/// `<home>/.prime/agent`; `None` when the home directory does not resolve (each caller owns its
+/// `<home>/.mixin-agent`; `None` when the home directory does not resolve (each caller owns its
 /// fallback).
 #[must_use]
 pub fn agent_dir() -> Option<PathBuf> {
@@ -123,7 +123,7 @@ mod tests {
             (
                 &[("HOME", Some("/home/tester")), (ENV_AGENT_DIR, None)],
                 Some("/home/tester"),
-                Some("/home/tester/.prime/agent"),
+                Some("/home/tester/.mixin-agent"),
             ),
             (&[("HOME", None), (ENV_AGENT_DIR, None)], None, None),
             (&[("HOME", Some("")), (ENV_AGENT_DIR, None)], None, None),

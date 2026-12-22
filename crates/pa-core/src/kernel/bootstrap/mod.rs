@@ -100,7 +100,7 @@ impl EnsureKernelPythonOptions {
 fn format_bootstrap_failure(error: &anyhow::Error) -> anyhow::Error {
     let mut message = format!(
         "Failed to set up the Python kernel runtime. {error:#}\n\
-         First-time setup needs the bundled local runtime and internet to install uv, Python, and default Python packages; once set up, Prime Agent runs offline. \
+         First-time setup needs the bundled local runtime and internet to install uv, Python, and default Python packages; once set up, Mixin Agent runs offline. \
          An interrupted runtime upgrade needs network once more, so re-run this while online. \
          Set PRIME_AGENT_KERNEL_PYTHON to a Python with a current prime-agent-runtime and default Python packages installed to skip auto-bootstrap."
     );
@@ -108,9 +108,9 @@ fn format_bootstrap_failure(error: &anyhow::Error) -> anyhow::Error {
     // (packaged layout and source checkout), name it.
     if venv::packaged_runtime_dir().is_none() {
         let package = venv::package_dir();
+        let package_display = package.display();
         let _ = write!(message,
-            "\nThe packaged prime-agent-runtime directory was not found (looked next to the executable at {} and PI_PACKAGE_DIR); reinstall prime-agent so the kernel runtime ships beside the binary.",
-            package.display()
+            "\nThe packaged prime-agent-runtime directory was not found (looked next to the executable at {package_display} and PI_PACKAGE_DIR); reinstall mixin-agent so the kernel runtime ships beside the binary."
         );
     }
     anyhow!(message)
@@ -637,7 +637,10 @@ mod tests {
         assert_eq!(sibling_names(&venv), vec!["marker".to_string()]);
         let alias = account_home
             .path()
-            .join(".prime/agent/../agent/kernel-venv");
+            .join(".mixin-agent")
+            .join("..")
+            .join(".mixin-agent")
+            .join("kernel-venv");
         assert!(
             refuse_account_venv_under_test(&alias, Some(account_home.path())).is_err(),
             "a `..` spelling of the account venv is refused too"

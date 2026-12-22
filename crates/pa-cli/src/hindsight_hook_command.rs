@@ -1,4 +1,4 @@
-//! The hidden `prime-agent hindsight-hook prompt|stop|seed` entry.
+//! The hidden `mixin-agent hindsight-hook prompt|stop|seed` entry.
 //!
 //! The session's `turnHook` / `stopHook` settings spawn this command, so it
 //! owns the process contract: read all of stdin, print only the hook JSON

@@ -156,7 +156,7 @@ impl PackageManager {
         self.resolve_package_sources(package_sources, &mut accumulator, on_missing)?;
 
         let global_base_dir = self.agent_dir().to_path_buf();
-        let project_base_dir = self.cwd().join(super::super::CONFIG_DIR_NAME);
+        let project_base_dir = self.cwd().join(crate::settings::CONFIG_DIR_NAME);
 
         for resource_type in RESOURCE_TYPES {
             let project_entries = settings_array(&project, resource_type);

@@ -557,8 +557,8 @@ pub fn initialize_result(product_version: &str) -> InitializeResult {
             },
         },
         agent_info: AgentInfo {
-            name: "prime-agent".to_string(),
-            title: "Prime Agent".to_string(),
+            name: "mixin-agent".to_string(),
+            title: "Mixin Agent".to_string(),
             version: product_version.to_string(),
         },
         meta: {
@@ -588,7 +588,7 @@ mod tests {
                     "mcpCapabilities": { "http": true },
                     "sessionCapabilities": { "close": {}, "list": {} },
                 },
-                "agentInfo": { "name": "prime-agent", "title": "Prime Agent", "version": "9.9.9" },
+                "agentInfo": { "name": "mixin-agent", "title": "Mixin Agent", "version": "9.9.9" },
                 "_meta": {
                     "ai.primeintellect.prime-agent": {},
                     "steering": { "supported": true },
