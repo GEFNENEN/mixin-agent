@@ -486,16 +486,19 @@ def gnu_build_id(path: Path) -> str:
 
 def decoder_facts(args: argparse.Namespace) -> dict | None:
     if args.target.endswith("-unknown-linux-gnu"):
-        if args.binary is None or args.decoder is None:
-            fail("Linux release requires explicit --binary shipped ELF and "
-                 "--decoder from split_debug.py")
-        if debug_sections(resolve_binary(args)):
+        if args.binary is None:
+            fail("Linux release requires explicit --binary shipped ELF")
+        binary = resolve_binary(args)
+        if debug_sections(binary):
             fail(f"Linux shipped ELF still has DWARF: {args.binary}")
+        if args.decoder is None:
+            # The fork release pipeline ships no split-debug sidecar; the
+            # DWARF-free shipped ELF is the whole Linux release payload.
+            return None
         expected = f"mixin-agent-{args.version}-{TARGET_ALIASES[args.target]}.debug.gz"
         decoder = args.decoder
         if decoder.name != expected or not decoder.is_file():
             fail(f"missing required Linux decoder {expected}")
-        binary = resolve_binary(args)
         with tempfile.TemporaryDirectory(prefix="mixin-agent-decoder-") as tmp:
             uncompressed = Path(tmp) / "mixin-agent.debug"
             try:

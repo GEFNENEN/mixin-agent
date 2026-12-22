@@ -808,7 +808,7 @@ class PackerGates(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("requires --decoder", result.stderr)
 
-    def test_linux_assembler_requires_split_binary_and_decoder(self):
+    def test_linux_assembler_gates_dwarf_and_decoder(self):
         base = ["--repo-root", str(self.repo.root), "--version", "9.9.9",
                 "--target", HOST_TARGET, "--runtime-dir", str(self.repo.root / "runtime"),
                 "--catalog-assets", str(self.assets), "--out-dir", str(self.tmp / "invalid")]
@@ -825,7 +825,7 @@ class PackerGates(unittest.TestCase):
         self.assertEqual(split.returncode, 0, split.stderr)
         wrong_decoder = wrong_dir / self.repo.decoder.name
         for flags, error in (([], "requires explicit --binary"),
-                             (["--binary", str(self.repo.binary)], "requires explicit --binary"),
+                             (["--binary", str(self.repo.raw_binary)], "still has DWARF"),
                              (["--binary", str(self.repo.raw_binary),
                                "--decoder", str(self.repo.decoder)], "still has DWARF"),
                              (["--binary", str(self.repo.binary),
@@ -834,6 +834,24 @@ class PackerGates(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, flags)
             self.assertIn(error, result.stderr)
         self.assertFalse(list((self.tmp / "invalid").glob("*.tar.gz")))
+
+    def test_linux_assembler_accepts_a_dwarf_free_binary_without_decoder(self):
+        # The fork pipeline ships no split-debug sidecar: a DWARF-free
+        # shipped ELF assembles on its own, with no decoder in the manifest.
+        out = self.tmp / "dist-no-decoder"
+        args = ["--repo-root", str(self.repo.root), "--version", "9.9.9",
+                "--target", HOST_TARGET, "--binary", str(self.repo.binary),
+                "--runtime-dir", str(self.repo.root / "runtime"),
+                "--catalog-assets", str(self.assets), "--out-dir", str(out)]
+        result = run_cli(ASSEMBLER, args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = json.loads((out / "manifest.json").read_text())
+        self.assertNotIn("decoders", manifest)
+        self.assertEqual([b["platform"] for b in manifest["binaries"]],
+                         [HOST_ARCHIVE_PLATFORM])
+        verify = run_cli(VERIFIER, ["--dist-dir", str(out), "--version", "9.9.9",
+                                   "--target", HOST_TARGET])
+        self.assertEqual(verify.returncode, 0, verify.stderr)
 
 
 if __name__ == "__main__":
