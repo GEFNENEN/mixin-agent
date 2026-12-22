@@ -310,6 +310,13 @@ pub trait SessionEngine: Send + Sync {
         None
     }
 
+    /// Pin the create-time resolution as the session's own selection: the
+    /// fresh create wrote [`Self::creation_model`] into the session file, so
+    /// a later global default change (another session's model or thinking
+    /// switch) must resolve future creates only, never this session. Engines
+    /// without a live selection ignore this.
+    fn pin_creation_selection(&self, _provider: &str, _model_id: &str) {}
+
     /// Tell the engine which session file the worker owns (the
     /// conversation-log path and the session-local harness dir).
     fn set_session_file(&self, path: std::path::PathBuf) {

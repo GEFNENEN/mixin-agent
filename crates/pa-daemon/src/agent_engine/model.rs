@@ -119,6 +119,8 @@ impl AgentSessionEngine {
             }
             *current = initial;
         }
+        self.creation_model_pinned
+            .store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The create-time session-model restore (see
@@ -425,18 +427,7 @@ impl AgentSessionEngine {
             return level;
         }
         let model = self.resolve_model();
-        let selection = self.current_selection();
-        let requested = selection
-            .thinking
-            .or_else(|| {
-                let settings =
-                    pa_core::settings::SettingsManager::create(self.cwd(), &self.config.agent_dir);
-                settings
-                    .get_default_thinking_level()
-                    .map(pa_core::settings::ThinkingLevelSetting::model_level)
-            })
-            // TS `DEFAULT_THINKING_LEVEL`.
-            .unwrap_or(pa_types::ai::ModelThinkingLevel::Medium);
+        let requested = self.requested_thinking();
         let resolved = match model {
             Ok(model) => pa_ai::models::clamp_thinking_level(&model, requested),
             Err(_) => pa_types::ai::ModelThinkingLevel::Off,
@@ -446,6 +437,22 @@ impl AgentSessionEngine {
             .write()
             .expect("effective thinking lock") = Some(resolved);
         resolved
+    }
+
+    /// The level the session asks for before the model clamp: the explicit
+    /// selection, then the settings default, then "medium"
+    /// (TS `DEFAULT_THINKING_LEVEL`).
+    pub(super) fn requested_thinking(&self) -> pa_types::ai::ModelThinkingLevel {
+        self.current_selection()
+            .thinking
+            .or_else(|| {
+                let settings =
+                    pa_core::settings::SettingsManager::create(self.cwd(), &self.config.agent_dir);
+                settings
+                    .get_default_thinking_level()
+                    .map(pa_core::settings::ThinkingLevelSetting::model_level)
+            })
+            .unwrap_or(pa_types::ai::ModelThinkingLevel::Medium)
     }
 
     /// Bind the selection's explicit key to the provider it was configured

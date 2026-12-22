@@ -188,6 +188,10 @@ pub struct AgentSessionEngine {
     /// The authoritative model selection: the process fallback, re-bound when
     /// a create carries explicit wire flags.
     selection: std::sync::RwLock<EngineModelSelection>,
+    /// The selection's model half is the pinned create-time resolution (not
+    /// an explicit create flag or a `/model` switch): the startup fallback
+    /// warning stays on the record until the user moves on.
+    creation_model_pinned: std::sync::atomic::AtomicBool,
     /// An explicit request output cap for this session (the hidden review
     /// child's connection-level budget). `None` keeps each model's own
     /// advertised budget.

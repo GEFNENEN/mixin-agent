@@ -404,3 +404,156 @@ async fn persisted_create_after_no_session_create_clears_ephemeral_board_path() 
     let killed = worker.dispatch("kill", &json!({})).await;
     assert!(killed.success, "{killed:?}");
 }
+
+fn pin_worker(
+    dir: &std::path::Path,
+    agent_dir: &std::path::Path,
+    session_id: &str,
+) -> std::sync::Arc<Worker> {
+    std::sync::Arc::new(Worker::new(
+        WorkerConfig {
+            socket_path: dir.join(format!("{session_id}.sock")),
+            supervisor_socket_path: PathBuf::new(),
+            token: "pin-test".into(),
+            worker_instance_id: String::new(),
+            active_session_id: session_id.into(),
+            agent_dir: agent_dir.to_path_buf(),
+            recovery_journal_path: dir.join(format!("{session_id}.jsonl")),
+            telemetry_disabled: Some(true),
+            script: None,
+        },
+        None,
+    ))
+}
+
+async fn create_pin_session(
+    worker: &Worker,
+    dir: &std::path::Path,
+    sessions: &std::path::Path,
+    name: &str,
+) {
+    let created = worker
+        .dispatch(
+            "create",
+            &json!({
+                "cwd": dir,
+                "sessionDir": sessions,
+                "name": name,
+            }),
+        )
+        .await;
+    assert!(created.success, "create failed: {created:?}");
+}
+
+async fn state_model_and_thinking(worker: &Worker) -> (String, String) {
+    let state = worker.dispatch("get_state", &json!({})).await;
+    assert!(state.success, "{state:?}");
+    let data = state.data.unwrap();
+    (
+        data["model"]["id"].as_str().unwrap().to_string(),
+        data["thinkingLevel"].as_str().unwrap().to_string(),
+    )
+}
+
+/// A switch in one session (`set_model` / `set_thinking_level`) rewrites the
+/// global defaults for future creates; a session created earlier with no
+/// explicit flags keeps the model and thinking level it was created with.
+#[tokio::test]
+async fn another_sessions_switch_never_drifts_a_created_sessions_model_or_thinking() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let agent_dir = dir.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    // One custom provider signed in through models.json with two reasoning
+    // models, so both the model default and the thinking default discriminate.
+    std::fs::write(
+        agent_dir.join("models.json"),
+        json!({
+            "providers": {
+                "battery": {
+                    "api": "openai-completions",
+                    "baseUrl": "http://127.0.0.1:9",
+                    "apiKey": "sk-battery",
+                    "models": [
+                        {
+                            "id": "mock-a",
+                            "name": "Mock A",
+                            "api": "openai-completions",
+                            "contextWindow": 128_000,
+                            "maxTokens": 4096,
+                            "reasoning": true
+                        },
+                        {
+                            "id": "mock-b",
+                            "name": "Mock B",
+                            "api": "openai-completions",
+                            "contextWindow": 128_000,
+                            "maxTokens": 4096,
+                            "reasoning": true
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut settings = pa_core::settings::SettingsManager::create(dir.path(), &agent_dir);
+    settings
+        .set_default_model_and_provider("battery", "mock-a")
+        .unwrap();
+    settings
+        .set_default_thinking_level(pa_core::settings::ThinkingLevelSetting::from_model_level(
+            pa_types::ai::ModelThinkingLevel::High,
+        ))
+        .unwrap();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+
+    let a = pin_worker(dir.path(), &agent_dir, "pin-session-a");
+    let b = pin_worker(dir.path(), &agent_dir, "pin-session-b");
+    create_pin_session(&a, dir.path(), &sessions, "pin-a").await;
+    create_pin_session(&b, dir.path(), &sessions, "pin-b").await;
+    assert_eq!(
+        state_model_and_thinking(&b).await,
+        ("mock-a".to_string(), "high".to_string())
+    );
+
+    // Session A switches model and thinking level: both handlers persist the
+    // global defaults new creates read.
+    let switched = a
+        .dispatch(
+            "set_model",
+            &json!({
+                "activeSessionId": "pin-session-a",
+                "provider": "battery",
+                "modelId": "mock-b",
+            }),
+        )
+        .await;
+    assert!(switched.success, "set_model failed: {switched:?}");
+    let thinking = a
+        .dispatch(
+            "set_thinking_level",
+            &json!({ "activeSessionId": "pin-session-a", "level": "low" }),
+        )
+        .await;
+    assert!(thinking.success, "set_thinking_level failed: {thinking:?}");
+    assert_eq!(
+        state_model_and_thinking(&a).await,
+        ("mock-b".to_string(), "low".to_string())
+    );
+
+    // B keeps its own pinned selection.
+    assert_eq!(
+        state_model_and_thinking(&b).await,
+        ("mock-a".to_string(), "high".to_string())
+    );
+
+    // A create after the switch takes the new defaults.
+    let c = pin_worker(dir.path(), &agent_dir, "pin-session-c");
+    create_pin_session(&c, dir.path(), &sessions, "pin-c").await;
+    assert_eq!(
+        state_model_and_thinking(&c).await,
+        ("mock-b".to_string(), "low".to_string())
+    );
+}
