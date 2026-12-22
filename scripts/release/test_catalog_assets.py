@@ -95,7 +95,11 @@ class RecordingServer:
                 self.send_response(status)
                 for name, value in headers.items():
                     self.send_header(name, value)
-                self.send_header("content-length", str(len(body)))
+                # A route may advertise its own Content-Length (the oversized
+                # /huge route does): a second header is a conflicting pair
+                # that newer http.client versions reject outright.
+                if not any(name.lower() == "content-length" for name in headers):
+                    self.send_header("content-length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
 
