@@ -125,6 +125,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           base_sha="$(git rev-parse HEAD)"
           git checkout -q -b "release/v${INPUT_VERSION}"
+          git add Cargo.toml Cargo.lock
           git commit -q -m "release: v${INPUT_VERSION}" -m "Version bump cut by the release workflow off the main tip ${base_sha}. Merging this PR publishes v${INPUT_VERSION} (publish job: 5-target build, GitHub release assets, latest.json, tag v${INPUT_VERSION})."
           echo "release/v${INPUT_VERSION} at $(git rev-parse HEAD) (base ${base_sha})"
       - name: Push the release branch
