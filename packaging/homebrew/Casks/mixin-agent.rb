@@ -5,8 +5,8 @@
 # The sha256 stanzas are refreshed per release from SHA256SUMS.
 cask "mixin-agent" do
   version "0.1.0"
-  sha256 arm:   "<sha256 from SHA256SUMS>",
-         x86_64: "<sha256 from SHA256SUMS>"
+  sha256 arm:   "af2c8537fe4eabfbb7f23faf148096e9190d40a74458173a896aca0055aa566c",
+         intel: "b2230604e06680ff5cc5b1ae89cab687b61d1afa4a2976358055a68a7b56164b"
 
   on_arm do
     url "https://github.com/GEFNENEN/mixin-agent/releases/download/v#{version}/mixin-agent-#{version}-darwin-arm64.tar.gz"
