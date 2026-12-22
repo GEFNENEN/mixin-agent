@@ -206,7 +206,7 @@ jobs:
       - run: cargo fmt --all --check
 
   migration-packaging:
-    name: historical upgrade packaging
+    name: npm bridge packaging
     needs: trust
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -215,9 +215,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Verify native and npm compatibility packaging
+      - name: Verify npm bridge packaging
         run: |
-          python3 scripts/release/test_native_compat.py
           python3 scripts/release/test_npm_bridge.py
 
   clippy-test:

@@ -62,7 +62,6 @@ from pathlib import Path
 
 # The bundled-catalog validation gate (same release-scripts directory).
 from bundle_catalog import BUNDLED_CATALOG_FILES, validate_bundled_catalog_dir
-from native_compat import stage_native_compat
 
 # Tarball-root payload order mirrors the TS `binaryAssets` list so the
 # installer lane can extract both distributions identically. The binary
@@ -402,8 +401,6 @@ def stage_tree(staging: Path, args: argparse.Namespace, stamped_version: str | N
         manifest["commit"] = args.sha
     (staging / "package.json").write_text(json.dumps(manifest, indent=2) + "\n")
     payload.append("package.json")
-    if "-windows-" not in args.target:
-        payload.extend(stage_native_compat(staging))
     # The payload guard runs on the staged tree BEFORE packing: a decoder
     # sidecar staged by a later change fails here, not in the field.
     fail_if_decoder_in_tree(staging)
