@@ -1,6 +1,6 @@
 # pa-telemetry
 
-Modular telemetry: the event schema, queueing/batching, sinks, and the pseudonymous installation identity for Prime Agent product analytics.
+Modular telemetry: the event schema, queueing/batching, sinks, and the pseudonymous installation identity for Mixin Agent product analytics.
 
 ## Scope
 
