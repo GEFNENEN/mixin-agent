@@ -74,6 +74,6 @@
 
 - 2026-12-27：合入 `upstream/main` @ `1e2bfc6b20`（12 个提交，`6da6223c12..1e2bfc6b20`，merge commit `6105c0adc8`）；补记此前漏记的 `61de637450`（合入 `883cedda5`，2026-12-18）与 `ba378265e7`（合入 `6da6223c12`，2026-12-19）。
 - 冲突处理保留 Mixin 身份与 fork 补丁，同时接纳上游新行为：#5 turnHook 与 #4658 refresh-context hook 并存；#8 updateGuard 适配 `with_manager`；#26/#27 的运行中/provider boundary 自动压缩交给 #4658 `arm_auto_compaction`，fork 保留队列 pump 的 idle 阈值压缩并移除 prompt admission 前的重复调用；#28 provider headers 移入 `run_session_command` 的 handle guard 内；#46-#49 合并上游 `shed`/`read_session_info_backfilled`/`read_rows`；#51-#53 合入上游 #4529 快照 MAC 与 `restore_failure`。
-- 改名债清理：`install.rs` build-id 测试路径恢复 `mixin-agent`；`snapshot.rs` 临时目录前缀、`snapshot_mac.rs` `DOMAIN_TAG`、`npm.rs` 夹具名统一为 Mixin Agent；`pa-tui` 文案/README/share 临时目录及 `rpc/session/tests.rs` 合并后字段同步。
+- 改名债清理：`install.rs` build-id 测试路径恢复 `mixin-agent`；`snapshot.rs` 临时目录前缀、`snapshot_mac.rs` `DOMAIN_TAG`、`npm.rs` 夹具名统一为 Mixin Agent；`resources/mod.rs` 新增 prompt 冲突测试改用 `CONFIG_DIR_NAME` 扁平目录；`pa-tui` 文案/README/share 临时目录及 `rpc/session/tests.rs` 合并后字段同步。
 - 行尾：先以 `d6b50f067d` 只做 5 个冲突文件的 CRLF→LF 归一；其余 62 个 CRLF 文件（含 `vendor/crossterm` 等）未扩大范围，留待单独治理。
 - 未列入补丁表的 fork 提交：`6fba5d527e`（unix 测试构建/契约修复）、`e87508fe5c`（unix cfg/clippy）、`c704935b5e`（CI 契约修复）等属测试/CI/发布工程修复，release 提交（`d7d7dbabfe` 等）也不计入产品补丁。

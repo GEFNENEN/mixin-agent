@@ -683,7 +683,7 @@ mod tests {
         let _home = IsolatedHome::enter(&tmp.path().join("home"));
         let agent_dir = tmp.path().join("agent");
         let cwd = tmp.path().join("proj");
-        let project_prompts = cwd.join(".prime").join("agent").join("prompts");
+        let project_prompts = cwd.join(crate::settings::CONFIG_DIR_NAME).join("prompts");
         fs::create_dir_all(agent_dir.join("prompts")).unwrap();
         fs::create_dir_all(&project_prompts).unwrap();
         fs::write(agent_dir.join("prompts").join("fix.md"), "User fix").unwrap();
