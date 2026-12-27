@@ -161,16 +161,23 @@ async fn run_command(command: &str, timeout_ms: u64, turn: &PendingTurn) -> Opti
             return None;
         }
     };
-    {
-        let mut stdin = child.stdin.take()?;
-        if let Err(error) = stdin.write_all(payload.to_string().as_bytes()).await {
+    let mut stdin = child.stdin.take()?;
+    let payload = payload.to_string();
+    // Write stdin concurrently with collecting stdout so a hook that
+    // ignores a payload larger than the pipe buffer cannot deadlock the
+    // wait. A failed write is best-effort: the hook may already have exited
+    // without reading stdin (EPIPE), and its stdout is still the answer.
+    let write_stdin = async move {
+        if let Err(error) = stdin.write_all(payload.as_bytes()).await {
             tracing::debug!(%error, "turn hook stdin write failed");
-            return None;
         }
         // Dropping the handle closes the pipe so the hook sees EOF.
-    }
-    let waited =
-        tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output()).await;
+    };
+    let waited = tokio::time::timeout(Duration::from_millis(timeout_ms), async move {
+        let ((), output) = tokio::join!(write_stdin, child.wait_with_output());
+        output
+    })
+    .await;
     let output = match waited {
         Ok(Ok(output)) => output,
         Ok(Err(error)) => {
@@ -331,6 +338,19 @@ mod tests {
         ))
     }
 
+    /// A command that closes stdin before printing the JSON, so a payload
+    /// larger than the pipe buffer deterministically hits `EPIPE`.
+    fn closes_stdin_then_injects(payload: &str) -> String {
+        let json = format!(r#"{{"hookSpecificOutput":{{"additionalContext":"{payload}"}}}}"#);
+        #[cfg(windows)]
+        if !shell_is_bash() {
+            // cmd.exe cannot close stdin selectively; let it ignore the
+            // payload and exit after the delay.
+            return format!("ping -n 2 127.0.0.1 >nul & echo {json}");
+        }
+        format!("exec 0<&-; sleep 0.1; {}", print_json(&json))
+    }
+
     async fn run_transform(hook: &TurnHook) {
         let transform = hook.wrap_transform(Arc::new(|messages, _signal| {
             Box::pin(async move { Ok(messages) })
@@ -413,6 +433,24 @@ mod tests {
 
         // Later requests of the same run keep the injection without
         // re-running the command.
+        run_transform(&hook).await;
+        assert_eq!(resolver(), "BASE\n\nremembered");
+    }
+
+    #[tokio::test]
+    async fn a_hook_that_ignores_stdin_still_injects() {
+        let hook = echo_hook(&injected("remembered"), None);
+        let resolver = hook.resolver("BASE");
+        hook.note_turn("do the thing", "/tmp", "session-1");
+        run_transform(&hook).await;
+        assert_eq!(resolver(), "BASE\n\nremembered");
+    }
+
+    #[tokio::test]
+    async fn a_large_prompt_to_a_stdin_closing_hook_still_injects() {
+        let hook = echo_hook(&closes_stdin_then_injects("remembered"), Some(5_000));
+        let resolver = hook.resolver("BASE");
+        hook.note_turn(&"x".repeat(200_000), "/tmp", "session-1");
         run_transform(&hook).await;
         assert_eq!(resolver(), "BASE\n\nremembered");
     }
