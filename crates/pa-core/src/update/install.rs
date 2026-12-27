@@ -125,7 +125,7 @@ fn read_target(root: &Path, link: &str) -> Result<InstallTarget> {
             target_text.display()
         )
     })?;
-    let release_dir = root.join("releases").join(release_directory_name(&target));
+    let release_dir = root.join("releases").join(&target.directory);
     let executable = release_dir.join(CURRENT_LAUNCHER);
     validate_release_dir(&release_dir, &target.sha256)?;
     Ok(InstallTarget {
@@ -147,11 +147,6 @@ pub fn release_version_of(directory_name: &str) -> Option<String> {
         "../releases/{directory_name}/{CURRENT_LAUNCHER}"
     )))
     .map(|link| link.version)
-}
-
-/// The `releases/` directory name of a parsed link (`<version>-<platform>-<sha256>`).
-fn release_directory_name(link: &ReleaseLink) -> String {
-    format!("{}-{}-{}", link.version, link.platform, link.sha256)
 }
 
 /// The release a running executable lives in: its release directory and the version parsed from the
@@ -208,6 +203,8 @@ pub use crate::platform::fs::sync_directory;
 
 /// The parsed shape of a launcher link target.
 struct ReleaseLink {
+    /// The `releases/` directory name as linked (including any build-id suffix).
+    directory: String,
     version: String,
     platform: String,
     sha256: String,
@@ -225,7 +222,7 @@ fn parse_release_link(target: &Path) -> Option<ReleaseLink> {
     let directory = &text["../releases/".len()..text.len() - suffix.len()];
     let digest_start = directory.rfind('-')?;
     let mut sha256 = &directory[digest_start + 1..];
-    if sha256.len() > 64 + 1 + 6 {
+    if sha256.len() == 64 + 1 + 6 {
         // Strip the TS build-id suffix: `<64 hex>.<6 alnum>`.
         let (digest, suffix) = sha256.split_once('.')?;
         if suffix.len() != 6 || !suffix.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -245,6 +242,7 @@ fn parse_release_link(target: &Path) -> Option<ReleaseLink> {
     })?;
     let version = head.strip_suffix(&format!("-{platform}"))?;
     Some(ReleaseLink {
+        directory: directory.to_string(),
         version: version.to_string(),
         platform: platform.to_string(),
         sha256: sha256.to_string(),
@@ -331,7 +329,7 @@ pub fn read_rollback_installation(root: &Path) -> Result<Installation> {
             state_path.display()
         )
     })?;
-    let release_dir = root.join("releases").join(release_directory_name(&target));
+    let release_dir = root.join("releases").join(&target.directory);
     validate_release_dir(&release_dir, &target.sha256)?;
     let base_url = std::fs::read_to_string(release_dir.join(".install-source"))?
         .trim()
@@ -470,6 +468,15 @@ mod tests {
             "../releases/1.2.3-linux-x64-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/mixin-agent"
         ))
         .is_some());
+        let with_build_id = parse_release_link(Path::new(
+            "../releases/1.2.3-linux-x64-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.a1B2c3/mixin-agent"
+        ))
+        .expect("a TS build-id suffix parses");
+        assert!(with_build_id.directory.ends_with(".a1B2c3"));
+        assert_eq!(
+            with_build_id.sha256,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
         assert!(
             parse_release_link(Path::new("../releases/1.2.3-other-thing/mixin-agent")).is_none()
         );
