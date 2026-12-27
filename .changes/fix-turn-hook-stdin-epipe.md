@@ -1,0 +1,1 @@
+- Fixed the `turnHook` command intermittently injecting no context when the hook exited without reading stdin.
