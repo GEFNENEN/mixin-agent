@@ -5,26 +5,7 @@
 
 use super::{AgentSessionEngine, EngineModelSelection, Model, RestoredSessionModel, SessionEngine};
 
-/// Attach auth-resolved provider-request headers to a model.
-///
-/// The session's stream applies `ProviderTarget::headers` per call, so a turn
-/// needs nothing from this; the direct-call seams (slash commands, compaction,
-/// refinement, image routing) reach the provider themselves and have only the
-/// model to carry them. A provider that routes on a required header rejects the
-/// request without one: opencode-go answers `400 MissingSessionID`, which the
-/// refiner reported as an empty reply.
-pub(crate) fn model_with_headers(
-    mut model: Model,
-    headers: Option<std::collections::BTreeMap<String, String>>,
-) -> Model {
-    if let Some(headers) = headers {
-        model
-            .headers
-            .get_or_insert_with(std::collections::BTreeMap::new)
-            .extend(headers);
-    }
-    model
-}
+pub(crate) use pa_core::session_engine::provider_adapter::model_with_headers;
 
 impl AgentSessionEngine {
     /// The startup chain: the saved settings default, then the preferred

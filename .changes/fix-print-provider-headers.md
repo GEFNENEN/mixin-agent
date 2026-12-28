@@ -1,0 +1,1 @@
+- Fixed the headless print mode direct provider calls (`/compact`, `/refine`, and the turn-boundary compaction paths) to carry the live provider target's auth headers on the model, matching the RPC paths, so a provider that routes on a required header no longer rejects the summarizer or refiner call.

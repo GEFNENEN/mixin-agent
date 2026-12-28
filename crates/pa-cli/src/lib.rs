@@ -67,6 +67,8 @@ pub(crate) mod print_autonomous;
 pub(crate) mod print_boundary;
 pub(crate) mod print_daemon;
 pub(crate) mod print_goal;
+#[cfg(test)]
+mod print_provider_headers_tests;
 pub(crate) mod print_rlm;
 pub mod print_runtime;
 pub(crate) mod print_session_command;

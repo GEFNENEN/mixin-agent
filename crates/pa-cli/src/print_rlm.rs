@@ -890,6 +890,9 @@ impl RlmSubagentHost for InlineHost {
             )
             .await
             .map_err(anyhow::Error::msg)?;
+            // The child's direct-call model carries the live target's auth
+            // headers (see `direct_call_model`), like the print root's.
+            let model = headless.model_with_target_headers();
             let engine = Arc::new(headless.engine);
             let _ = child_node.engine.set(Arc::downgrade(&engine));
             let child = Arc::new(InlineChild {
@@ -897,7 +900,7 @@ impl RlmSubagentHost for InlineHost {
                 factory: request.factory.is_some(),
                 node: Arc::clone(&child_node),
                 engine: Arc::clone(&engine),
-                model: headless.model,
+                model,
                 api_key: headless.api_key,
                 retry_cancel: Arc::new(PrintRetryCancel::new()),
                 driver: Mutex::new(None),
