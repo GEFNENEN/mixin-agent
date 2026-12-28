@@ -111,7 +111,7 @@ impl Drop for RegisteredProvider {
     }
 }
 
-fn test_dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
+pub(super) fn test_dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
     let dir = tempfile::tempdir().expect("tempdir");
     let cwd = dir.path().join("project");
     let agent_dir = dir.path().join("agent");
@@ -175,7 +175,7 @@ fn seeded_manager(cwd: &Path) -> SessionManager {
     manager
 }
 
-async fn engine_with_target(
+pub(super) async fn engine_with_target(
     cwd: &Path,
     agent_dir: &Path,
     api: &'static str,
@@ -253,7 +253,7 @@ async fn engine_with_target(
     }
 }
 
-async fn rpc_state(
+pub(super) async fn rpc_state(
     handle: RpcEngineHandle,
     cwd: PathBuf,
     agent_dir: PathBuf,
