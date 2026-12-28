@@ -107,19 +107,9 @@ async fn run_session_command(
 ) -> Result<(), String> {
     // Keep the kernel alive through command execution and goal publication.
     let engine = Arc::clone(&handle.engine);
-    // The slash-command executor reaches the provider directly, so the
-    // session target's auth headers must ride on the model (the same merge
-    // `session_model` performs): a provider routing on a required header
-    // rejects the call without them.
-    let model = crate::agent_engine::model::model_with_headers(
-        handle.model.clone(),
-        handle
-            .provider_target
-            .read()
-            .expect("provider target lock")
-            .as_ref()
-            .and_then(|target| target.headers.clone()),
-    );
+    // The slash-command executor reaches the provider directly: its model
+    // must carry the session target's auth headers.
+    let model = handle.model_with_target_headers();
     let is_compact = command.name == "compact";
     // The compact frames carry the command's arguments as the
     // `customInstructions` they compact under.

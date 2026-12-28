@@ -22,12 +22,8 @@ pub(crate) async fn auto_compact_if_due(state: &Arc<RpcState>, handle: &RpcEngin
     {
         return false;
     }
-    if !handle
-        .engine
-        .session
-        .auto_compaction_due(&handle.model)
-        .await
-    {
+    let model = handle.model_with_target_headers();
+    if !handle.engine.session.auto_compaction_due(&model).await {
         return false;
     }
     // Serialize the context rebuild with `/compact` and refine. A manual
@@ -36,12 +32,7 @@ pub(crate) async fn auto_compact_if_due(state: &Arc<RpcState>, handle: &RpcEngin
         return false;
     };
     // The context may have been compacted while the lane was contested.
-    if !handle
-        .engine
-        .session
-        .auto_compaction_due(&handle.model)
-        .await
-    {
+    if !handle.engine.session.auto_compaction_due(&model).await {
         return false;
     }
     state.compacting.fetch_add(1, Ordering::SeqCst);
@@ -60,7 +51,7 @@ pub(crate) async fn auto_compact_if_due(state: &Arc<RpcState>, handle: &RpcEngin
     let outcome = handle
         .engine
         .session
-        .compact(None, &handle.model, handle.api_key.clone(), None)
+        .compact(None, &model, handle.api_key.clone(), None)
         .await;
     match &outcome {
         Ok(CompactOutcome::Ran(run)) => {

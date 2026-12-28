@@ -11,6 +11,9 @@ pub mod model_commands;
 pub mod prompt_commands;
 pub mod protocol;
 pub mod session;
+
+#[cfg(test)]
+mod provider_headers_tests;
 pub mod session_commands;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
