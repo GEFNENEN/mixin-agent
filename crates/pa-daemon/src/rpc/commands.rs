@@ -231,8 +231,10 @@ pub async fn handle_command(state: &Arc<RpcState>, command: protocol::RpcCommand
         "prompt" => prompt_commands::prompt(state, &payload).await,
         "steer" | "follow_up" => prompt_commands::steer_or_follow_up(state, &payload, name).await,
         "abort" => {
-            state.session.handle().await.engine.session.agent().abort();
+            // Suspend before the abort: the settling run on another task
+            // wakes the pump, which must already observe the suspension.
             state.pump_suspended.store(true, Ordering::SeqCst);
+            state.session.handle().await.engine.session.agent().abort();
             Ok(ResponseData::Absent)
         }
         "new_session" => new_session(state, &payload).await,

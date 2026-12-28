@@ -16,7 +16,13 @@ use super::COMPACT_FRAME_FLUSH_BUDGET;
 /// limit. Returns whether a compaction attempt ran (success, skip, or
 /// failure); the caller's turn boundary continues either way.
 pub(crate) async fn auto_compact_if_due(state: &Arc<RpcState>, handle: &RpcEngineHandle) -> bool {
+    // An aborted session is suspended until the next prompt/steer/follow-up
+    // resumes it: the aborted turn never services its settled threshold
+    // check (the daemon worker's aborted turn returns before the compaction
+    // arm), so a still over-threshold context waits for that resume instead
+    // of re-running the summarizer the abort just cancelled.
     if state.compacting.load(Ordering::SeqCst) > 0
+        || state.pump_suspended.load(Ordering::SeqCst)
         || state.session.is_replacing()
         || state.session.shutdown_fired()
     {
@@ -106,4 +112,29 @@ pub(crate) async fn auto_compact_if_due(state: &Arc<RpcState>, handle: &RpcEngin
     // A prompt/steer parked behind the compaction gate may deliver now.
     resume_pump(state);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::auto_compact_if_due;
+    use crate::rpc::provider_headers_tests::{engine_with_target, rpc_state, test_dirs};
+
+    /// Regression: an aborted turn suspends the RPC pump until the next
+    /// prompt/steer/follow-up. The pump's settled-turn threshold check must
+    /// not re-run the summarizer the abort just cancelled over a still
+    /// over-threshold, unchanged context.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_suspended_session_skips_the_threshold_compaction() {
+        let (_dir, cwd, agent_dir) = test_dirs();
+        let handle = engine_with_target(&cwd, &agent_dir, "test-rpc-suspended", None).await;
+        let (state, mut frames) = rpc_state(handle, cwd, agent_dir).await;
+        state.pump_suspended.store(true, Ordering::SeqCst);
+        let handle = state.session.handle().await;
+        let ran = auto_compact_if_due(&state, &handle).await;
+        assert!(!ran, "a suspended session runs no threshold compaction");
+        assert_eq!(state.compacting.load(Ordering::SeqCst), 0);
+        assert!(frames.try_recv().is_err(), "no compaction frame is emitted");
+    }
 }
