@@ -47,8 +47,9 @@ impl RpcState {
             handle = self.session.handle() => handle,
         };
         let engine = Arc::clone(&handle.engine);
+        let model = handle.model_with_target_headers();
         let session = &engine.session;
-        if !session.auto_compaction_enabled() || !session.auto_compaction_due(&handle.model).await {
+        if !session.auto_compaction_enabled() || !session.auto_compaction_due(&model).await {
             return None;
         }
         // An in-memory fork can hold this lane while waiting for idle.
@@ -59,7 +60,6 @@ impl RpcState {
         }
         // The turn owns its engine until idle. Release the handle so a
         // concurrent model switch cannot queue an abort behind this request.
-        let model = handle.model.clone();
         let api_key = handle.api_key.clone();
         drop(handle);
         self.compacting.fetch_add(1, Ordering::SeqCst);

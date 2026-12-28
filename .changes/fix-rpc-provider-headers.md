@@ -1,0 +1,1 @@
+- Fixed the RPC `/compact` and `/refine` commands and the RPC automatic threshold compaction paths to carry the provider target's auth headers on the model, so a provider that routes on a required header no longer rejects the summarizer or refiner call.

@@ -416,6 +416,30 @@ impl RpcSession {
     }
 }
 
+impl RpcEngineHandle {
+    /// The RPC direct-call model: the session's live model with the provider
+    /// target's auth headers merged. The direct-call seams (slash commands,
+    /// compaction, refinement) reach the provider themselves, so the model is
+    /// their only carrier for those headers (the turn path applies the same
+    /// target headers through the stream adapter). A provider that routes on a
+    /// required header rejects a header-less call (`opencode-go` answers
+    /// `400 MissingSessionID`).
+    ///
+    /// # Panics
+    ///
+    /// Panics when the provider-target lock is poisoned.
+    pub(crate) fn model_with_target_headers(&self) -> Model {
+        crate::agent_engine::model::model_with_headers(
+            self.model.clone(),
+            self.provider_target
+                .read()
+                .expect("provider target lock")
+                .as_ref()
+                .and_then(|target| target.headers.clone()),
+        )
+    }
+}
+
 /// The replacement-in-flight gate's release: clears the flag on drop so
 /// every return path of `replace_locked` releases the gate exactly once.
 struct ReplacingGate<'a>(&'a AtomicBool);

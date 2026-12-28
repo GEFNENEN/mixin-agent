@@ -395,7 +395,7 @@ async fn compact(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseData,
     // The handle guard stays held through the compaction: a replacement
     // cannot dispose the kernel or land a `set_model` mid-compaction.
     let handle = state.session.handle().await;
-    let model = handle.model.clone();
+    let model = handle.model_with_target_headers();
     let api_key = handle.api_key.clone();
     let engine = handle.engine.clone();
     // The gate arms BEFORE the turn settles, so a pump woken by the
@@ -548,7 +548,7 @@ async fn refine(state: &Arc<RpcState>, payload: &Value) -> Result<ResponseData, 
             .map(str::to_string),
     };
     let handle = state.session.handle().await;
-    let model = handle.model.clone();
+    let model = handle.model_with_target_headers();
     let api_key = handle.api_key.clone();
     let engine = handle.engine.clone();
     // Register the job against this session, then release the lease before
