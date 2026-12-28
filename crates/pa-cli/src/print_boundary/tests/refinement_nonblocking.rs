@@ -444,9 +444,11 @@ async fn a_failed_print_run_still_drains_an_in_flight_refine() {
     };
     let root_node =
         crate::print_rlm::root_node(&options, &SessionManager::in_memory(dir.path()), None);
+    let provider_target = std::sync::Arc::new(std::sync::RwLock::new(None));
     let mut run = std::pin::pin!(crate::print_runtime::run_prompts_and_emit(
         &engine,
         &planner_model,
+        &provider_target,
         None,
         &options,
         &root_node,

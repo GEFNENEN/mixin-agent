@@ -604,6 +604,7 @@ async fn print_mode_main(
     let exit = run_prompts_and_emit(
         &engine,
         &headless.model,
+        &headless.provider_target,
         headless.api_key.clone(),
         options,
         &root_node,
@@ -659,6 +660,31 @@ pub(crate) use faux::{
 /// The switchable provider target the session's stream reads per call
 /// (shared with the RPC mode, whose picker model switches swap it live).
 pub type ProviderTargetSlot = std::sync::Arc<std::sync::RwLock<Option<ProviderTarget>>>;
+
+/// The direct-call model: `model` with the live provider target's auth
+/// headers merged.
+///
+/// The session's stream applies `ProviderTarget::headers` per call, so a turn
+/// needs nothing from this; the print direct-call seams (session commands,
+/// compaction, refinement) reach the provider themselves and have only the
+/// model to carry them. A provider that routes on a required header rejects a
+/// header-less call (`opencode-go` answers `400 MissingSessionID`). Mirrors
+/// `RpcEngineHandle::model_with_target_headers` and the daemon engine's
+/// `session_model`.
+///
+/// # Panics
+///
+/// Panics when the provider-target lock is poisoned.
+pub(crate) fn direct_call_model(model: &Model, provider_target: &ProviderTargetSlot) -> Model {
+    pa_core::session_engine::provider_adapter::model_with_headers(
+        model.clone(),
+        provider_target
+            .read()
+            .expect("provider target lock")
+            .as_ref()
+            .and_then(|target| target.headers.clone()),
+    )
+}
 
 /// What one engine build varies by session: the print root (inline
 /// subagents over its node), a spawned inline child (its own model,
@@ -793,7 +819,7 @@ pub(crate) struct HeadlessEngine {
     /// RPC mode's picker switches swap it (TS `setModel`'s stream
     /// re-registration; `set_model` swaps it without rebuilding the
     /// session).
-    provider_target: ProviderTargetSlot,
+    pub(crate) provider_target: ProviderTargetSlot,
     /// The RPC mode's background-bash wake handle; `None` for the print
     /// embeddings (their wake is the node's activity notify).
     pub(crate) rpc_bash_wake: Option<Arc<Notify>>,
@@ -803,6 +829,15 @@ pub(crate) struct HeadlessEngine {
     /// The identity kernel-created heartbeats bind to; `None` when no
     /// cron store is wired.
     pub(crate) cron_active_session_id: Option<String>,
+}
+
+impl HeadlessEngine {
+    /// The direct-call model for this engine's seams: the engine's model with
+    /// the live provider target's auth headers merged
+    /// (see [`direct_call_model`]).
+    pub(crate) fn model_with_target_headers(&self) -> Model {
+        direct_call_model(&self.model, &self.provider_target)
+    }
 }
 
 /// Transfer the opened lease to its mode before fallible engine assembly.
@@ -1791,10 +1826,16 @@ fn builtin_tools(_cwd: &std::path::Path) -> Vec<Arc<dyn pa_agent::types::AgentTo
 pub(crate) async fn run_prompts_and_emit(
     engine: &std::sync::Arc<pa_core::session_engine::engine::SessionEngine>,
     model: &Model,
+    provider_target: &ProviderTargetSlot,
     api_key: Option<String>,
     options: &RunOptions,
     root_node: &std::sync::Arc<crate::print_rlm::InlineSessionNode>,
 ) -> Result<i32, String> {
+    // The print seams that reach the provider directly (session commands,
+    // compaction, refinement) have only the model to carry the live target's
+    // auth headers; the turn stream applies them per call. Merge them here so
+    // every direct call under this run sends them.
+    let model = &direct_call_model(model, provider_target);
     let json_mode = options.app_mode == AppMode::Json;
     // The provider auto-retry wiring every admitted turn runs under — the
     // daemon engine's shared loop (`run_turn_with_auto_retry`), so a
