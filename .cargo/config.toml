@@ -9,3 +9,8 @@ DO_NOT_TRACK = "1"
 # PRIME_AGENT_KERNEL_VENV to a scratch dir instead, or set this to 0 to use the
 # account venv deliberately.
 PRIME_AGENT_REFUSE_ACCOUNT_KERNEL_VENV = "1"
+
+# Keep this project's Cargo build artifacts inside the project instead of the
+# shared user-level target-dir in ~/.cargo/config.toml.
+[build]
+target-dir = "target"
