@@ -4,10 +4,11 @@
 //! only percentages/status/reset timestamps. Parsing is deliberately strict —
 //! a missing or malformed window is an error, never a fabricated zero.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-use serde::Serialize;
-
+use crate::provider_quota::{
+    is_parseable_timestamp, QuotaError, QuotaErrorKind, UsageStatus, UsageWindow, UsageWindows,
+};
 /// The DSH-current usage base. The old `zen/go/v1` base also answered the same
 /// payload during the 2026-12-05 probe; this constant can be overridden by
 /// `PRIME_AGENT_OPENCODE_GO_USAGE_BASE_URL` for tests or future migrations.
@@ -16,88 +17,20 @@ const USAGE_PATH: &str = "usage";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 
-/// One quota window's status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum UsageStatus {
-    Ok,
-    RateLimited,
-}
-
-/// One rolling/weekly/monthly window. `percent` is used percentage, 0..=100.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UsageWindow {
-    pub status: UsageStatus,
-    pub percent: f64,
-    pub resets_at: String,
-}
-
-/// The three fixed windows in one `/usage` payload.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct UsageWindows {
-    pub rolling: UsageWindow,
-    pub weekly: UsageWindow,
-    pub monthly: UsageWindow,
-}
-
-/// A fixed error category. The wire never carries an upstream body or a key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QuotaErrorKind {
-    Unauthorized,
-    Forbidden,
-    RateLimited,
-    Server,
-    Network,
-    Redirect,
-    TooLarge,
-    Parse,
-    Other,
-}
-
-/// One fixed, safe quota failure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QuotaError {
-    kind: QuotaErrorKind,
-}
-
-impl QuotaError {
-    #[must_use]
-    pub const fn kind(self) -> QuotaErrorKind {
-        self.kind
-    }
-
-    #[must_use]
-    pub const fn retryable(self) -> bool {
-        matches!(
-            self.kind,
-            QuotaErrorKind::RateLimited | QuotaErrorKind::Server | QuotaErrorKind::Network
-        )
-    }
-
-    /// A short fixed message safe for the wire. It never contains the key or
-    /// an upstream body.
-    #[must_use]
-    pub const fn message(self) -> &'static str {
-        match self.kind {
-            QuotaErrorKind::Unauthorized => "OpenCode Go quota rejected the API key",
-            QuotaErrorKind::Forbidden => "OpenCode Go quota is not available for this key",
-            QuotaErrorKind::RateLimited => "OpenCode Go quota request was rate limited",
-            QuotaErrorKind::Server => "OpenCode Go quota service is unavailable",
-            QuotaErrorKind::Network => "OpenCode Go quota request failed",
-            QuotaErrorKind::Redirect => "OpenCode Go quota redirected to another host",
-            QuotaErrorKind::TooLarge => "OpenCode Go quota response was too large",
-            QuotaErrorKind::Parse => "OpenCode Go quota response was invalid",
-            QuotaErrorKind::Other => "OpenCode Go quota request was rejected",
-        }
-    }
-}
-
 fn error(kind: QuotaErrorKind) -> QuotaError {
-    QuotaError { kind }
+    let message = match kind {
+        QuotaErrorKind::Unauthorized => "OpenCode Go quota rejected the API key",
+        QuotaErrorKind::Forbidden => "OpenCode Go quota is not available for this key",
+        QuotaErrorKind::RateLimited => "OpenCode Go quota request was rate limited",
+        QuotaErrorKind::Server => "OpenCode Go quota service is unavailable",
+        QuotaErrorKind::Network => "OpenCode Go quota request failed",
+        QuotaErrorKind::Redirect => "OpenCode Go quota redirected to another host",
+        QuotaErrorKind::TooLarge => "OpenCode Go quota response was too large",
+        QuotaErrorKind::Parse => "OpenCode Go quota response was invalid",
+        QuotaErrorKind::Other => "OpenCode Go quota request was rejected",
+    };
+    QuotaError::new(kind, message)
 }
-
 /// The configured usage base, without a trailing slash.
 #[must_use]
 pub fn usage_base() -> String {
@@ -180,9 +113,9 @@ pub fn parse_usage_json(body: &[u8]) -> Result<UsageWindows, QuotaError> {
         .and_then(serde_json::Value::as_object)
         .ok_or_else(|| error(QuotaErrorKind::Parse))?;
     Ok(UsageWindows {
-        rolling: parse_window(usage.get("rolling"))?,
-        weekly: parse_window(usage.get("weekly"))?,
-        monthly: parse_window(usage.get("monthly"))?,
+        rolling: Some(parse_window(usage.get("rolling"))?),
+        weekly: Some(parse_window(usage.get("weekly"))?),
+        monthly: Some(parse_window(usage.get("monthly"))?),
     })
 }
 
@@ -216,119 +149,10 @@ fn parse_window(value: Option<&serde_json::Value>) -> Result<UsageWindow, QuotaE
     })
 }
 
-/// A strict RFC3339-shaped timestamp check (the DSH `Date.parse` contract,
-/// without adding a date dependency). Accepts a date, `T`, seconds, optional
-/// fractional seconds, and `Z` or a numeric offset.
-#[must_use]
-pub fn is_parseable_timestamp(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.len() < 20 {
-        return false;
-    }
-    if bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || bytes[10] != b'T'
-        || bytes[13] != b':'
-        || bytes[16] != b':'
-    {
-        return false;
-    }
-    let digits = |start: usize, len: usize| -> Option<u32> {
-        bytes
-            .get(start..start + len)?
-            .iter()
-            .try_fold(0_u32, |acc, byte| {
-                byte.is_ascii_digit()
-                    .then_some(acc * 10 + u32::from(byte - b'0'))
-            })
-    };
-    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
-        digits(0, 4),
-        digits(5, 2),
-        digits(8, 2),
-        digits(11, 2),
-        digits(14, 2),
-        digits(17, 2),
-    ) else {
-        return false;
-    };
-    if year == 0 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return false;
-    }
-    if hour > 23 || minute > 59 || second > 60 {
-        return false;
-    }
-    let mut index = 19;
-    if bytes.get(index) == Some(&b'.') {
-        index += 1;
-        let start = index;
-        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
-            index += 1;
-        }
-        if index == start {
-            return false;
-        }
-    }
-    match bytes.get(index) {
-        Some(&b'Z') => index + 1 == bytes.len(),
-        Some(&b'+' | &b'-') => {
-            let offset = &bytes[index + 1..];
-            offset.len() == 5
-                && offset[2] == b':'
-                && offset[..2].iter().all(u8::is_ascii_digit)
-                && offset[3..].iter().all(u8::is_ascii_digit)
-        }
-        None => true,
-        _ => false,
-    }
-}
-
-/// Format epoch milliseconds as an RFC3339 UTC timestamp.
-#[must_use]
-pub fn iso8601_utc(epoch_ms: u64) -> String {
-    let total_seconds = epoch_ms / 1000;
-    let days = (total_seconds / 86_400) as i64;
-    let seconds_of_day = total_seconds % 86_400;
-    let (year, month, day) = civil_from_days(days);
-    let hour = seconds_of_day / 3_600;
-    let minute = (seconds_of_day % 3_600) / 60;
-    let second = seconds_of_day % 60;
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
-}
-
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let day_of_era = z - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let mut year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = if month_prime < 10 {
-        month_prime + 3
-    } else {
-        month_prime - 9
-    };
-    if month <= 2 {
-        year += 1;
-    }
-    (year, month as u32, day as u32)
-}
-
-/// Current time as the wire `fetchedAt` value.
-#[must_use]
-pub fn now_iso8601() -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_millis() as u64);
-    iso8601_utc(now)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider_quota::iso8601_utc;
 
     fn body(percent: f64) -> Vec<u8> {
         serde_json::json!({
@@ -345,10 +169,13 @@ mod tests {
     #[test]
     fn parses_the_dsh_sample() {
         let usage = parse_usage_json(&body(12.4)).unwrap();
-        assert_eq!(usage.rolling.percent, 12.4);
-        assert_eq!(usage.weekly.percent, 30.1);
-        assert_eq!(usage.monthly.status, UsageStatus::RateLimited);
-        assert_eq!(usage.monthly.percent, 100.0);
+        let rolling = usage.rolling.expect("rolling");
+        let weekly = usage.weekly.expect("weekly");
+        let monthly = usage.monthly.expect("monthly");
+        assert_eq!(rolling.percent, 12.4);
+        assert_eq!(weekly.percent, 30.1);
+        assert_eq!(monthly.status, UsageStatus::RateLimited);
+        assert_eq!(monthly.percent, 100.0);
     }
 
     #[test]
@@ -431,7 +258,7 @@ mod tests {
         );
         let base = serve_once(response, "/usage", "bearer sk-test").await;
         let usage = fetch_usage(&base, "sk-test").await.unwrap();
-        assert_eq!(usage.rolling.percent, 12.4);
+        assert_eq!(usage.rolling.expect("rolling").percent, 12.4);
     }
 
     #[tokio::test]
