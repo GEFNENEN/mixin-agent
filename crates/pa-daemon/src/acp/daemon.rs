@@ -131,10 +131,20 @@ struct ActiveTurn {
     enqueued: bool,
 }
 
+/// Only the bound session is restored on a replacement socket. The reader
+/// can observe supersedes of an Attach result before its waiter sees that id.
+struct SessionRestore {
+    generation: u64,
+    session_id: String,
+    supersedes: Vec<(String, String)>,
+}
+
 /// The ACP transport state: one hosted session at most.
 #[derive(Default)]
 pub(crate) struct DaemonAcpState {
     pub(crate) binding: DaemonBinding,
+    restore: Option<SessionRestore>,
+    fatal_tx: tokio::sync::watch::Sender<Option<String>>,
     pub(crate) session: Option<HostedSession>,
     pub(crate) session_new_in_flight: bool,
     /// Live `activeSessionId` of an in-flight `session/load` candidate attached
@@ -184,11 +194,13 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
         DaemonLink::connect_reconnecting(&options.socket_path, "acp", acp_reconnect_window())
             .await?,
     );
-    let state = Arc::new(Mutex::new(DaemonAcpState::default()));
+    let initial = DaemonAcpState::default();
     // The unrecoverable-link signal to the main loop: the consumer and the
     // reattach task send the reason, the loop exits so the host can rebuild
     // the provider instead of leaving a permanently closed ACP process.
-    let (fatal_tx, mut fatal_rx) = tokio::sync::watch::channel::<Option<String>>(None);
+    let fatal_tx = initial.fatal_tx.clone();
+    let mut fatal_rx = fatal_tx.subscribe();
+    let state = Arc::new(Mutex::new(initial));
 
     {
         let link = Arc::clone(&link);
@@ -208,21 +220,7 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
                         handle_session_event_frame(&link, &state, &frame).await;
                     }
                     LinkFrame::SessionBinding(frame) => {
-                        let previous_active_session_id = frame
-                            .get("previousActiveSessionId")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        let active_session_id = frame
-                            .get("activeSessionId")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default();
-                        handle_session_binding_frame(
-                            &link,
-                            &state,
-                            previous_active_session_id,
-                            active_session_id,
-                        )
-                        .await;
+                        handle_session_binding_frame(&link, &state, &frame).await;
                     }
                     // Heartbeats are connection-scoped, not session events,
                     // so the consumer maps the broadcast directly instead of
@@ -505,9 +503,10 @@ async fn handle_session_event_frame(
 async fn handle_session_binding_frame(
     link: &Arc<DaemonLink>,
     state: &Arc<Mutex<DaemonAcpState>>,
-    previous_active_session_id: &str,
-    active_session_id: &str,
+    frame: &Value,
 ) -> bool {
+    let previous_active_session_id = summary_str(frame, "previousActiveSessionId");
+    let active_session_id = summary_str(frame, "activeSessionId");
     if previous_active_session_id.is_empty()
         || active_session_id.is_empty()
         || previous_active_session_id == active_session_id
@@ -516,10 +515,46 @@ async fn handle_session_binding_frame(
     }
     let (link, attach_tx) = {
         let mut guard = state.lock().await;
-        let mut rebound = false;
-        if guard.binding.active_session_id == previous_active_session_id {
+        let bound = guard.binding.active_session_id == previous_active_session_id;
+        let session_id = summary_str(frame, "sessionId");
+        let same_session = !session_id.is_empty() && session_id == guard.binding.session_id;
+        if bound && !session_id.is_empty() && !same_session {
+            return false;
+        }
+        let DaemonAcpState {
+            binding, restore, ..
+        } = &mut *guard;
+        if let Some(restore) = restore
+            .as_mut()
+            .filter(|restore| restore.session_id == binding.session_id && (bound || same_session))
+        {
+            let generation = restore.generation;
+            let deadline = tokio::time::Instant::now() + acp_reconnect_window();
+            let restart = bound && link.resume_session_restore(generation, deadline);
+            if link.restoring(generation) {
+                // An unmatched predecessor is only a hint until the ACK
+                // identifies it. Do not rebind by durable id alone.
+                restore.supersedes.push((
+                    previous_active_session_id.to_string(),
+                    active_session_id.to_string(),
+                ));
+                if restart {
+                    spawn_session_reattach(
+                        Arc::clone(link),
+                        Arc::clone(state),
+                        guard.fatal_tx.clone(),
+                        generation,
+                        deadline,
+                    );
+                }
+                if !bound {
+                    return true;
+                }
+            }
+        }
+        let mut rebound = bound;
+        if bound {
             guard.binding.active_session_id = active_session_id.to_string();
-            rebound = true;
         }
         if guard.pending_load_active_session_id.as_deref() == Some(previous_active_session_id) {
             guard.pending_load_active_session_id = Some(active_session_id.to_string());
@@ -726,30 +761,69 @@ async fn reattach_session_after_reconnect(
     state: &Arc<Mutex<DaemonAcpState>>,
     generation: u64,
 ) -> anyhow::Result<()> {
-    let binding = state.lock().await.binding.clone();
-    let active_session_id =
-        attach_daemon_session_after_reconnect(link, &binding, generation).await?;
-    let mut guard = state.lock().await;
-    // A re-host can change the binding while the response is in transit.
-    if guard.binding.session_id != binding.session_id
-        || guard.binding.active_session_id != binding.active_session_id
-    {
-        anyhow::bail!("the ACP session binding changed during restore");
-    }
-    link.open_session_gate(generation, || {
-        guard
-            .binding
-            .active_session_id
-            .clone_from(&active_session_id);
-        if let Some(hosted) = guard
-            .session
-            .as_mut()
-            .filter(|hosted| hosted.acp_session_id == binding.session_id)
-        {
-            hosted.daemon_active_session_id = active_session_id;
+    let mut binding = {
+        let mut guard = state.lock().await;
+        if !link.restoring(generation) {
+            return Ok(());
         }
-    });
-    Ok(())
+        let binding = guard.binding.clone();
+        if guard.restore.as_ref().is_none_or(|restore| {
+            restore.generation != generation || restore.session_id != binding.session_id
+        }) {
+            guard.restore = Some(SessionRestore {
+                generation,
+                session_id: binding.session_id.clone(),
+                supersedes: Vec::new(),
+            });
+        }
+        binding
+    };
+    let original = binding.active_session_id.clone();
+    loop {
+        let active_session_id =
+            attach_daemon_session_after_reconnect(link, &binding, generation).await?;
+        let _bindings = link.begin_restore_commit(generation).await?;
+        let mut guard = state.lock().await;
+        if !link.restoring(generation) {
+            return Ok(());
+        }
+        if guard.binding.session_id != binding.session_id
+            || (guard.binding.active_session_id != original
+                && guard.binding.active_session_id != active_session_id)
+        {
+            anyhow::bail!("the ACP session binding changed during restore");
+        }
+        if let Some(restore) = &mut guard.restore {
+            let mut latest = &active_session_id;
+            for (previous, next) in &restore.supersedes {
+                if previous == latest {
+                    latest = next;
+                }
+            }
+            if *latest != active_session_id {
+                if *latest == binding.active_session_id {
+                    anyhow::bail!("the daemon attached a superseded ACP worker");
+                }
+                binding.active_session_id.clone_from(latest);
+                continue;
+            }
+            restore.supersedes.clear();
+        }
+        link.open_session_gate(generation, || {
+            guard
+                .binding
+                .active_session_id
+                .clone_from(&active_session_id);
+            if let Some(hosted) = guard
+                .session
+                .as_mut()
+                .filter(|hosted| hosted.acp_session_id == binding.session_id)
+            {
+                hosted.daemon_active_session_id = active_session_id;
+            }
+        });
+        return Ok(());
+    }
 }
 
 /// Attach the bound session on the reconnected link and return the daemon's
@@ -3711,6 +3785,14 @@ mod tests {
         assert_eq!(frame["result"]["stopReason"], json!("cancelled"));
     }
 
+    fn binding_frame(previous: &str, active: &str) -> Value {
+        json!({
+            "type": "session_binding",
+            "previousActiveSessionId": previous,
+            "activeSessionId": active,
+        })
+    }
+
     fn daemon_response(command: &str, data: Option<Value>) -> DaemonResponse {
         DaemonResponse {
             id: None,
@@ -3890,7 +3972,12 @@ mod tests {
         let mut fake = fake_link();
 
         assert!(
-            handle_session_binding_frame(&fake.link, &state, "daemon-1", "daemon-2").await,
+            handle_session_binding_frame(
+                &fake.link,
+                &state,
+                &binding_frame("daemon-1", "daemon-2")
+            )
+            .await,
             "matching supersede frame rebinds"
         );
         let attach = fake.expect(|_| Some(daemon_response("attach", None))).await;
@@ -3975,7 +4062,12 @@ mod tests {
         // Re-host arrives while `session/new` is awaiting `get_available_models`
         // with `guard.session == None`: `guard.binding` updates to `daemon-2`.
         assert!(
-            handle_session_binding_frame(&fake.link, &state, "daemon-1", "daemon-2").await,
+            handle_session_binding_frame(
+                &fake.link,
+                &state,
+                &binding_frame("daemon-1", "daemon-2")
+            )
+            .await,
             "supersede frame updates guard.binding during admission"
         );
 
@@ -4088,7 +4180,12 @@ mod tests {
         let mut fake = fake_link();
 
         assert!(
-            handle_session_binding_frame(&fake.link, &state, "daemon-1", "daemon-2").await,
+            handle_session_binding_frame(
+                &fake.link,
+                &state,
+                &binding_frame("daemon-1", "daemon-2")
+            )
+            .await,
             "supersede frame rebinds and spawns attach"
         );
 
@@ -4251,7 +4348,12 @@ mod tests {
         // awaiting `get_available_models` with `guard.session == None` and
         // `guard.binding` still pointing at `startup-1`.
         assert!(
-            handle_session_binding_frame(&fake.link, &state, "loaded-1", "loaded-2").await,
+            handle_session_binding_frame(
+                &fake.link,
+                &state,
+                &binding_frame("loaded-1", "loaded-2")
+            )
+            .await,
             "supersede frame for an in-flight session/load candidate must not be dropped"
         );
 

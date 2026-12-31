@@ -117,16 +117,30 @@ async fn a_load_interrupted_during_model_discovery_never_loses_the_stream() {
         assert!(id < 3, "explicit load failed: {reply}");
     }
 
-    let params = json!({ "sessionId": "B", "prompt": [{ "type": "text", "text": "next" }] });
-    let admission = admit_prompt(&params, &state).await.unwrap();
+    assert!(subscribed, "a successful load must retain its subscription");
+    assert_prompt_delivery(&mut fake, &state, tx, frames, "B", "worker-B").await;
+}
+
+async fn assert_prompt_delivery(
+    fake: &mut crate::daemon_link::test_support::FakeLink,
+    state: &Arc<Mutex<DaemonAcpState>>,
+    tx: producer::FrameSink,
+    mut frames: mpsc::UnboundedReceiver<Value>,
+    session_id: &str,
+    worker: &str,
+) {
+    let link = Arc::clone(&fake.link);
+    let params = json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "next" }] });
+    let admission = admit_prompt(&params, state).await.unwrap();
     let mut turn = std::pin::pin!(handle_session_prompt(
         json!(4),
         params,
         admission,
         &link,
-        &state,
+        state,
         tx
     ));
+    let mut prompts = Vec::new();
     loop {
         let cmd = tokio::select! {
             () = &mut turn => break,
@@ -136,23 +150,20 @@ async fn a_load_interrupted_during_model_discovery_never_loses_the_stream() {
             active_session_id, ..
         } = cmd
         {
-            assert_eq!(active_session_id, "worker-B");
-            // The supervisor can execute B without a subscription but only
-            // subscribed clients receive B's events before the response.
-            if subscribed {
-                handle_session_event_frame(
-                    &link,
-                    &state,
-                    &json!({
-                        "type": "session_event", "activeSessionId": active_session_id,
-                        "event": { "type": "message_update", "message": { "role": "assistant" },
-                            "assistantMessageEvent": { "type": "text_delta", "delta": "answer-B" } }
-                    }),
-                )
-                .await;
-            }
+            prompts.push(active_session_id);
+            handle_session_event_frame(
+                &link,
+                state,
+                &json!({
+                    "type": "session_event", "activeSessionId": worker,
+                    "event": { "type": "message_update", "message": { "role": "assistant" },
+                        "assistantMessageEvent": { "type": "text_delta", "delta": "answer" } }
+                }),
+            )
+            .await;
         }
     }
+    assert_eq!(prompts, [worker]);
     let mut chunks = Vec::new();
     loop {
         let frame = frames.try_recv().unwrap();
@@ -161,11 +172,11 @@ async fn a_load_interrupted_during_model_discovery_never_loses_the_stream() {
             break;
         }
         if frame["params"]["update"]["sessionUpdate"] == "agent_message_chunk" {
-            assert_eq!(frame["params"]["sessionId"], "B");
+            assert_eq!(frame["params"]["sessionId"], session_id);
             chunks.push(frame["params"]["update"]["content"]["text"].clone());
         }
     }
-    assert_eq!(chunks, ["answer-B"]);
+    assert_eq!(chunks, ["answer"]);
 }
 
 #[tokio::test]
@@ -175,7 +186,10 @@ async fn a_delayed_rehost_attach_cannot_subscribe_on_the_replacement_socket() {
         binding: reconnect_binding(),
         ..DaemonAcpState::default()
     }));
-    assert!(handle_session_binding_frame(&fake.link, &state, "daemon-old", "rehost").await);
+    assert!(
+        handle_session_binding_frame(&fake.link, &state, &binding_frame("daemon-old", "rehost"))
+            .await
+    );
     // Swap connections before the spawned re-host task gets a chance to run.
     fake.pending.lock().unwrap().clear();
     fake.reconnect(2);
@@ -200,9 +214,19 @@ async fn rehost_before_the_restore_reply_is_consumed_keeps_the_gate_closed() {
     let mut restore = std::pin::pin!(reattach_session_after_reconnect(&link, &state, 2));
     assert!(futures::poll!(&mut restore).is_pending());
     fake.expect(|_| Some(daemon_response("attach", None))).await;
-    // The frame reader can deliver a supersede before the restore task
-    // wakes up to consume the preceding Attach acknowledgement.
-    assert!(handle_session_binding_frame(&link, &state, "daemon-old", "rehost").await);
+    // The reader has already classified the move, but the consumer has
+    // not yet applied it. The earlier response must not open the gate.
+    fake.queue_binding(binding_frame("daemon-old", "rehost"))
+        .await;
+    assert!(
+        futures::poll!(&mut restore).is_pending(),
+        "restore outran the queued rehost"
+    );
+    let Some(LinkFrame::SessionBinding(frame)) = link.next_frame().await else {
+        panic!("expected the queued rehost");
+    };
+    assert!(handle_session_binding_frame(&link, &state, &frame).await);
+    drop(frame);
     assert!(restore.await.is_err());
     assert!(link.restoring(2));
     let mut next = std::pin::pin!(reattach_session_after_reconnect(&link, &state, 2));
@@ -213,6 +237,108 @@ async fn rehost_before_the_restore_reply_is_consumed_keeps_the_gate_closed() {
     );
     next.await.unwrap();
     assert_eq!(link.wait_session_ready().await.unwrap(), 2);
+}
+
+enum RehostOrder {
+    BeforeRestoreCommit,
+    AfterRestoreCommit,
+}
+
+#[tokio::test]
+async fn durable_restore_rehosts_before_the_ack_is_consumed() {
+    durable_restore_with_rehost(RehostOrder::BeforeRestoreCommit).await;
+}
+
+#[tokio::test]
+async fn durable_restore_rehosts_after_the_ack_is_consumed() {
+    durable_restore_with_rehost(RehostOrder::AfterRestoreCommit).await;
+}
+
+async fn durable_restore_with_rehost(order: RehostOrder) {
+    let mut fake = fake_link();
+    let link = Arc::clone(&fake.link);
+    let (tx, mut frames) = mpsc::unbounded_channel();
+    let mut hosted = hosted_session();
+    hosted.daemon_active_session_id = "daemon-old".to_string();
+    hosted.producer = UpdateProducer::new("acp-1", tx.clone());
+    hosted.producer.commit_session_new_response().await;
+    let state = Arc::new(Mutex::new(DaemonAcpState {
+        binding: reconnect_binding(),
+        session: Some(hosted),
+        ..DaemonAcpState::default()
+    }));
+    fake.reconnect(2);
+    let (fatal, _rx) = tokio::sync::watch::channel(None);
+    spawn_session_reattach(
+        Arc::clone(&link),
+        Arc::clone(&state),
+        fatal,
+        2,
+        tokio::time::Instant::now() + Duration::from_secs(5),
+    );
+    let first = fake
+        .expect(|_| {
+            Some(DaemonResponse {
+                success: false,
+                error: Some("Unknown active session: daemon-old".to_string()),
+                ..daemon_response("attach", None)
+            })
+        })
+        .await;
+    assert!(
+        matches!(first, DaemonCommand::Attach { active_session_id, .. } if active_session_id == "daemon-old")
+    );
+    let fallback = fake
+        .expect(|_| {
+            Some(daemon_response(
+                "attach",
+                Some(json!({ "activeSessionId": "revived" })),
+            ))
+        })
+        .await;
+    assert!(
+        matches!(fallback, DaemonCommand::Attach { active_session_id, .. } if active_session_id == "acp-1")
+    );
+    // On this current-thread runtime the response has reached its waiter, but
+    // it cannot run before we yield. Exercise both sides of the binding commit.
+    match order {
+        RehostOrder::BeforeRestoreCommit => {
+            assert!(link.restoring(2));
+            assert_eq!(state.lock().await.binding.active_session_id, "daemon-old");
+        }
+        RehostOrder::AfterRestoreCommit => {
+            assert_eq!(link.wait_session_ready().await.unwrap(), 2);
+            assert_eq!(state.lock().await.binding.active_session_id, "revived");
+        }
+    }
+    let mut unrelated = binding_frame("revived", "foreign");
+    unrelated["sessionId"] = json!("B");
+    assert!(!handle_session_binding_frame(&link, &state, &unrelated).await);
+    let mut frame = binding_frame("revived", "latest");
+    frame["sessionId"] = json!("acp-1");
+    handle_session_binding_frame(&link, &state, &frame).await;
+    handle_session_binding_frame(&link, &state, &frame).await;
+    tokio::select! {
+        biased;
+        ready = link.wait_session_ready() => panic!(
+            "gate opened before Attach(latest): {ready:?}, binding={}",
+            state.lock().await.binding.active_session_id,
+        ),
+        sent = fake.expect(|_| Some(daemon_response("attach", None))) => {
+            assert!(matches!(sent, DaemonCommand::Attach { active_session_id, .. } if active_session_id == "latest"));
+        }
+    }
+    assert_eq!(link.wait_session_ready().await.unwrap(), 2);
+    let ((), list) = tokio::join!(
+        crate::acp::sessions::handle_session_list(json!(3), json!({}), &link, &state, tx.clone()),
+        fake.expect(|cmd| Some(wire_reply(&cmd))),
+    );
+    assert!(
+        matches!(list, DaemonCommand::ListSavedSessions { active_session_id, .. } if active_session_id.as_deref() == Some("latest"))
+    );
+    assert!(frames.try_recv().unwrap()["result"]["sessions"].is_array());
+    assert_prompt_delivery(&mut fake, &state, tx, frames, "acp-1", "latest").await;
+    assert!(fake.commands.try_recv().is_err());
 }
 
 #[tokio::test]

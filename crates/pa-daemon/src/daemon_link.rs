@@ -13,7 +13,9 @@ use pa_types::daemon::{
 use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tokio::sync::{
+    mpsc, oneshot, watch, Mutex, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock,
+};
 use tokio::time::Instant;
 
 /// Response timeout for session-scoped commands.
@@ -41,7 +43,7 @@ pub(crate) enum LinkFrame {
     HeartbeatsChanged,
     /// A worker re-host moved an attached session to a new active id
     /// (`session_binding`).
-    SessionBinding(Value),
+    SessionBinding(SessionBindingFrame),
     /// A reconnecting link opened a fresh daemon connection after its
     /// previous one closed. The owner restores its attached session state
     /// and calls `open_session_gate` before session-scoped requests are
@@ -50,6 +52,30 @@ pub(crate) enum LinkFrame {
         generation: u64,
         deadline: Instant,
     },
+}
+
+/// Keep a delivered move outstanding from the socket reader until the
+/// consumer has applied it. Only an Attach commit takes the exclusive side.
+pub(crate) struct SessionBindingFrame {
+    frame: Value,
+    _pending: OwnedRwLockReadGuard<()>,
+}
+
+impl std::ops::Deref for SessionBindingFrame {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        &self.frame
+    }
+}
+
+impl ReadFrame {
+    async fn binding(frame: Value, bindings: Arc<RwLock<()>>) -> Self {
+        Self::Frame(LinkFrame::SessionBinding(SessionBindingFrame {
+            frame,
+            _pending: bindings.read_owned().await,
+        }))
+    }
 }
 
 /// The same deadline and backoff survive sockets that close before Attach succeeds.
@@ -81,6 +107,7 @@ pub(crate) enum RequestTarget {
 /// protocol metadata. Swapped on every reconnect.
 struct LinkConnection {
     writer: mpsc::UnboundedSender<String>,
+    bindings: Arc<RwLock<()>>,
     protocol_version: u64,
     server_capabilities: Vec<String>,
 }
@@ -96,6 +123,7 @@ struct ReconnectPolicy {
 /// The established socket halves of one connection attempt.
 struct Established {
     writer: mpsc::UnboundedSender<String>,
+    bindings: Arc<RwLock<()>>,
     frames: mpsc::UnboundedReceiver<ReadFrame>,
     protocol_version: u64,
     server_capabilities: Vec<String>,
@@ -178,6 +206,7 @@ impl DaemonLink {
             shared: Arc::new(LinkState {
                 connection: StdMutex::new(Some(LinkConnection {
                     writer: established.writer,
+                    bindings: established.bindings,
                     protocol_version: established.protocol_version,
                     server_capabilities: established.server_capabilities,
                 })),
@@ -317,6 +346,44 @@ impl DaemonLink {
         matches!(*self.shared.transport.borrow(), LinkTransportState::Restoring(recovery) if recovery.generation == generation)
     }
 
+    /// Do not let an Attach waiter overtake a binding already queued on this
+    /// socket. Wait before locking ACP state: the consumer needs that lock.
+    pub(crate) async fn begin_restore_commit(
+        &self,
+        generation: u64,
+    ) -> anyhow::Result<OwnedRwLockWriteGuard<()>> {
+        let bindings = {
+            let connection = lock(&self.shared.connection);
+            self.check_target(RequestTarget::Restore(generation))?;
+            Arc::clone(
+                &connection
+                    .as_ref()
+                    .ok_or(DaemonConnectionError::ClosedBeforeSend)?
+                    .bindings,
+            )
+        };
+        Ok(bindings.write_owned().await)
+    }
+
+    /// A restored worker can move just after its Attach was committed. Close
+    /// the same socket's gate again before publishing its replacement to ACP.
+    /// Only the caller that closes the gate owns the new restore loop.
+    pub(crate) fn resume_session_restore(&self, generation: u64, deadline: Instant) -> bool {
+        let _connection = lock(&self.shared.connection);
+        if !matches!(*self.shared.transport.borrow(), LinkTransportState::Ready(current) if current == generation)
+        {
+            return false;
+        }
+        self.shared
+            .transport
+            .send_replace(LinkTransportState::Restoring(Recovery {
+                generation,
+                deadline,
+                attempts: 0,
+            }));
+        true
+    }
+
     /// Commit the owner's binding and open the gate as one operation. The
     /// owner already holds its session lock; never await inside `commit`.
     pub(crate) fn open_session_gate(&self, generation: u64, commit: impl FnOnce()) {
@@ -417,6 +484,7 @@ impl DaemonLink {
         let mut connection = lock(&self.shared.connection);
         *connection = Some(LinkConnection {
             writer: established.writer,
+            bindings: established.bindings,
             protocol_version: established.protocol_version,
             server_capabilities: established.server_capabilities,
         });
@@ -543,6 +611,8 @@ async fn handshake(
     let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
     let (frame_tx, frame_rx) = mpsc::unbounded_channel::<ReadFrame>();
     let (hello_tx, hello_rx) = oneshot::channel::<Value>();
+    let bindings = Arc::new(RwLock::new(()));
+    let reader_bindings = Arc::clone(&bindings);
 
     let mut writer_task = tokio::spawn(async move {
         let mut writer = writer_half;
@@ -602,7 +672,8 @@ async fn handshake(
                     let _ = frame_tx.send(ReadFrame::Frame(LinkFrame::HeartbeatsChanged));
                 }
                 "session_binding" => {
-                    let _ = frame_tx.send(ReadFrame::Frame(LinkFrame::SessionBinding(value)));
+                    let _ = frame_tx
+                        .send(ReadFrame::binding(value, Arc::clone(&reader_bindings)).await);
                 }
                 _ => {}
             }
@@ -642,6 +713,7 @@ async fn handshake(
         .unwrap_or_default();
     Ok(Established {
         writer: line_tx,
+        bindings,
         frames: frame_rx,
         protocol_version: version,
         server_capabilities,
@@ -657,7 +729,7 @@ pub(crate) mod test_support {
         pub(crate) link: Arc<DaemonLink>,
         pub(crate) commands: mpsc::UnboundedReceiver<String>,
         pub(crate) pending: Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<DaemonResponse>>>>,
-        _frames_tx: mpsc::UnboundedSender<ReadFrame>,
+        frames_tx: mpsc::UnboundedSender<ReadFrame>,
     }
 
     pub(crate) fn fake_link_with_capabilities(capabilities: &[&str]) -> FakeLink {
@@ -666,6 +738,7 @@ pub(crate) mod test_support {
         let link = Arc::new(DaemonLink::from_established(
             Established {
                 writer,
+                bindings: Arc::default(),
                 frames,
                 protocol_version: DAEMON_PROTOCOL_VERSION,
                 server_capabilities: capabilities
@@ -681,7 +754,7 @@ pub(crate) mod test_support {
             link,
             commands,
             pending,
-            _frames_tx: frames_tx,
+            frames_tx,
         }
     }
 
@@ -690,11 +763,25 @@ pub(crate) mod test_support {
     }
 
     impl FakeLink {
+        pub(crate) async fn queue_binding(&self, frame: Value) {
+            let bindings = Arc::clone(
+                &lock(&self.link.shared.connection)
+                    .as_ref()
+                    .unwrap()
+                    .bindings,
+            );
+            self.frames_tx
+                .send(ReadFrame::binding(frame, bindings).await)
+                .unwrap();
+        }
+
         /// Swap the writer before the task that owns the last reply resumes.
         pub(crate) fn reconnect(&mut self, generation: u64) {
             let (writer, commands) = mpsc::unbounded_channel();
             let mut connection = lock(&self.link.shared.connection);
-            connection.as_mut().unwrap().writer = writer;
+            let socket = connection.as_mut().unwrap();
+            socket.writer = writer;
+            socket.bindings = Arc::default();
             self.commands = commands;
             self.link
                 .shared
