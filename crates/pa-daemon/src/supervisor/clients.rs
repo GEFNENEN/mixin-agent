@@ -994,7 +994,7 @@ impl Supervisor {
             DaemonCommand::GetProviderUsage {
                 provider, refresh, ..
             } => {
-                let response = crate::opencode_go::handle_get_provider_usage(
+                let response = crate::provider_usage::handle_get_provider_usage(
                     &self.options.agent_dir,
                     &self.provider_usage_cache,
                     &command_id,

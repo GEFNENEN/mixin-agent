@@ -4,71 +4,36 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::StreamExt;
 use pa_core::auth::{AuthCredential, AuthStorage};
 use pa_core::opencode_go::accounts::OpenCodeGoAccountStore;
-use pa_core::opencode_go::quota::{
-    fetch_usage, iso8601_utc, usage_base, QuotaError, UsageStatus, UsageWindows,
-};
+use pa_core::opencode_go::quota::{fetch_usage, usage_base};
+use pa_core::provider_quota::{QuotaError, QuotaSnapshot, UsageWindows};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use crate::protocol::{response_failure, response_success, DaemonResponse};
+use crate::provider_usage::{
+    cached_provider_quota, no_credential_quota_data, now_ms, provider_usage_cache_key,
+    quota_result_after_failure, quota_result_data, ProviderUsageCache, QuotaFetchError,
+    QuotaResult, CACHE_TTL_MS,
+};
 use crate::worker::Worker;
 
-const PROVIDER: &str = "opencode-go";
-const CACHE_TTL_MS: u64 = 30_000;
-const PROVIDER_USAGE_ERROR_BACKOFF_MS: u64 = 30_000;
+pub(crate) const PROVIDER: &str = "opencode-go";
 /// The quota panel reads every catalog account once on open. Cap the fan-out
 /// so a batch cannot trade one slow upstream for an unbounded wall clock.
 const ALL_QUOTA_CONCURRENCY: usize = 8;
 
 #[derive(Clone)]
 struct CachedQuota {
-    windows: UsageWindows,
+    snapshot: QuotaSnapshot,
     fetched_at_ms: u64,
 }
-
-struct QuotaResult {
-    windows: Option<UsageWindows>,
-    fetched_at_ms: Option<u64>,
-    stale: bool,
-    error: Option<String>,
-}
-
-#[derive(Clone)]
-struct ProviderCachedQuota {
-    windows: UsageWindows,
-    fetched_at_ms: u64,
-    completed_at: Instant,
-}
-
-#[derive(Clone)]
-struct CachedQuotaFailure {
-    message: &'static str,
-    failed_at: Instant,
-}
-
-#[derive(Default)]
-pub(crate) struct ProviderUsageCache {
-    successes: tokio::sync::Mutex<HashMap<String, ProviderCachedQuota>>,
-    failures: tokio::sync::Mutex<HashMap<String, CachedQuotaFailure>>,
-    flights: tokio::sync::Mutex<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
-}
-
 static QUOTA_CACHE: OnceLock<Mutex<HashMap<String, CachedQuota>>> = OnceLock::new();
 
 fn cache() -> &'static Mutex<HashMap<String, CachedQuota>> {
     QUOTA_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|since| since.as_millis() as u64)
-        .unwrap_or_default()
 }
 
 fn stored_api_key(auth: &AuthStorage) -> Option<String> {
@@ -129,230 +94,37 @@ async fn cached_quota(key: &str, refresh: bool) -> QuotaResult {
         if let Ok(guard) = cache().lock() {
             if let Some(entry) = guard.get(&cache_key) {
                 if now.saturating_sub(entry.fetched_at_ms) < CACHE_TTL_MS {
-                    return QuotaResult {
-                        windows: Some(entry.windows.clone()),
-                        fetched_at_ms: Some(entry.fetched_at_ms),
-                        stale: false,
-                        error: None,
-                    };
+                    return QuotaResult::success(entry.snapshot.clone(), entry.fetched_at_ms);
                 }
             }
         }
     }
     match fetch_usage(&base, key).await {
         Ok(windows) => {
+            let snapshot = QuotaSnapshot {
+                windows,
+                rate_limited: false,
+            };
             if let Ok(mut guard) = cache().lock() {
                 guard.insert(
                     cache_key,
                     CachedQuota {
-                        windows: windows.clone(),
+                        snapshot: snapshot.clone(),
                         fetched_at_ms: now,
                     },
                 );
             }
-            QuotaResult {
-                windows: Some(windows),
-                fetched_at_ms: Some(now),
-                stale: false,
-                error: None,
-            }
+            QuotaResult::success(snapshot, now)
         }
         Err(error) => {
             let previous = cache()
                 .lock()
                 .ok()
                 .and_then(|guard| guard.get(&cache_key).cloned())
-                .map(|previous| (previous.windows, previous.fetched_at_ms));
-            quota_result_after_failure(previous, error.message())
+                .map(|previous| (previous.snapshot, previous.fetched_at_ms));
+            quota_result_after_failure(previous, QuotaFetchError::from_opencode_go(error))
         }
     }
-}
-
-fn provider_usage_cache_key(base: &str, key: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(base.as_bytes());
-    hasher.update([0]);
-    hasher.update(key.as_bytes());
-    format!("{:?}", hasher.finalize())
-}
-
-fn quota_result_after_failure(
-    previous: Option<(UsageWindows, u64)>,
-    message: &'static str,
-) -> QuotaResult {
-    match previous {
-        Some((windows, fetched_at_ms)) => QuotaResult {
-            windows: Some(windows),
-            fetched_at_ms: Some(fetched_at_ms),
-            stale: true,
-            error: Some(message.to_string()),
-        },
-        None => QuotaResult {
-            windows: None,
-            fetched_at_ms: None,
-            stale: false,
-            error: Some(message.to_string()),
-        },
-    }
-}
-
-async fn provider_usage_cached_result(
-    cache: &ProviderUsageCache,
-    cache_key: &str,
-    refresh: bool,
-    request_started: Instant,
-) -> Option<QuotaResult> {
-    let active_failure = {
-        let failures = cache.failures.lock().await;
-        failures
-            .get(cache_key)
-            .filter(|failure| {
-                failure.failed_at.elapsed() < Duration::from_millis(PROVIDER_USAGE_ERROR_BACKOFF_MS)
-            })
-            .cloned()
-    };
-    // Explicit refresh bypasses successful snapshots, not an active error backoff.
-    if let Some(failure) = active_failure {
-        let previous = cache
-            .successes
-            .lock()
-            .await
-            .get(cache_key)
-            .map(|previous| (previous.windows.clone(), previous.fetched_at_ms));
-        return Some(quota_result_after_failure(previous, failure.message));
-    }
-
-    let cached = cache.successes.lock().await.get(cache_key).cloned()?;
-    let now = now_ms();
-    let reusable = if refresh {
-        cached.completed_at >= request_started
-    } else {
-        now.saturating_sub(cached.fetched_at_ms) < CACHE_TTL_MS
-    };
-    reusable.then_some(QuotaResult {
-        windows: Some(cached.windows),
-        fetched_at_ms: Some(cached.fetched_at_ms),
-        stale: false,
-        error: None,
-    })
-}
-
-async fn cached_provider_quota<F, Fut>(
-    cache: &ProviderUsageCache,
-    base: &str,
-    key: &str,
-    refresh: bool,
-    fetch: F,
-) -> QuotaResult
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = Result<UsageWindows, QuotaError>>,
-{
-    let cache_key = provider_usage_cache_key(base, key);
-    let request_started = Instant::now();
-    if let Some(cached) =
-        provider_usage_cached_result(cache, &cache_key, refresh, request_started).await
-    {
-        return cached;
-    }
-
-    let flight = {
-        let mut flights = cache.flights.lock().await;
-        flights
-            .entry(cache_key.clone())
-            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
-    };
-    let _flight = flight.lock().await;
-    if let Some(cached) =
-        provider_usage_cached_result(cache, &cache_key, refresh, request_started).await
-    {
-        return cached;
-    }
-
-    match fetch().await {
-        Ok(windows) => {
-            let fetched_at_ms = now_ms();
-            let completed_at = Instant::now();
-            cache.successes.lock().await.insert(
-                cache_key.clone(),
-                ProviderCachedQuota {
-                    windows: windows.clone(),
-                    fetched_at_ms,
-                    completed_at,
-                },
-            );
-            cache.failures.lock().await.remove(&cache_key);
-            QuotaResult {
-                windows: Some(windows),
-                fetched_at_ms: Some(fetched_at_ms),
-                stale: false,
-                error: None,
-            }
-        }
-        Err(error) => {
-            let previous = cache
-                .successes
-                .lock()
-                .await
-                .get(&cache_key)
-                .map(|previous| (previous.windows.clone(), previous.fetched_at_ms));
-            cache.failures.lock().await.insert(
-                cache_key,
-                CachedQuotaFailure {
-                    message: error.message(),
-                    failed_at: Instant::now(),
-                },
-            );
-            quota_result_after_failure(previous, error.message())
-        }
-    }
-}
-
-fn no_credential_quota_data() -> Value {
-    json!({
-        "accountId": Value::Null,
-        "status": "no-credential",
-        "rolling": Value::Null,
-        "weekly": Value::Null,
-        "monthly": Value::Null,
-        "fetchedAt": Value::Null,
-        "stale": false,
-        "error": Value::Null,
-    })
-}
-
-fn quota_result_data(account_id: Option<&str>, result: QuotaResult) -> Value {
-    let Some(windows) = result.windows else {
-        return json!({
-            "accountId": account_id,
-            "status": "unavailable",
-            "rolling": Value::Null,
-            "weekly": Value::Null,
-            "monthly": Value::Null,
-            "fetchedAt": Value::Null,
-            "stale": false,
-            "error": result.error,
-        });
-    };
-    let status = if [&windows.rolling, &windows.weekly, &windows.monthly]
-        .iter()
-        .any(|window| window.status == UsageStatus::RateLimited)
-    {
-        "rate-limited"
-    } else {
-        "ok"
-    };
-    json!({
-        "accountId": account_id,
-        "status": status,
-        "rolling": windows.rolling,
-        "weekly": windows.weekly,
-        "monthly": windows.monthly,
-        "fetchedAt": result.fetched_at_ms.map(iso8601_utc),
-        "stale": result.stale,
-        "error": result.error,
-    })
 }
 
 async fn quota_data(account_id: Option<String>, key: Option<String>, refresh: bool) -> Value {
@@ -458,8 +230,14 @@ where
     let quota = if let Some(key) = key {
         let fetch_base = base.to_string();
         let fetch_key = key.clone();
-        let result = cached_provider_quota(cache, base, &key, refresh, move || {
+        let result = cached_provider_quota(cache, base, &key, refresh, move || async move {
             fetch(fetch_base, fetch_key)
+                .await
+                .map(|windows| QuotaSnapshot {
+                    windows,
+                    rate_limited: false,
+                })
+                .map_err(QuotaFetchError::from_opencode_go)
         })
         .await;
         quota_result_data(active_account_id.as_deref(), result)
@@ -483,17 +261,8 @@ pub(crate) async fn handle_get_provider_usage(
     cache: &ProviderUsageCache,
     command_id: &str,
     command_type: &str,
-    provider: &str,
     refresh: bool,
 ) -> DaemonResponse {
-    if provider != PROVIDER {
-        return response_failure(
-            Some(command_id),
-            command_type,
-            "Provider usage is not available",
-            None,
-        );
-    }
     let base = usage_base();
     let state =
         build_provider_usage_state_with(agent_dir, cache, &base, refresh, |base, key| async move {
@@ -760,6 +529,13 @@ mod tests {
         .expect("valid quota fixture")
     }
 
+    fn test_usage_snapshot() -> QuotaSnapshot {
+        QuotaSnapshot {
+            windows: test_usage_windows(),
+            rate_limited: false,
+        }
+    }
+
     #[tokio::test]
     async fn provider_usage_without_stored_key_does_not_fetch() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -898,7 +674,7 @@ mod tests {
                     first_calls.fetch_add(1, Ordering::SeqCst);
                     let _ = fetch_started_tx.send(());
                     let _ = release_fetch_rx.await;
-                    Ok(test_usage_windows())
+                    Ok(test_usage_snapshot())
                 },
             )
             .await
@@ -912,7 +688,7 @@ mod tests {
             /*refresh*/ false,
             move || async move {
                 second_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(test_usage_windows())
+                Ok(test_usage_snapshot())
             },
         ));
         tokio::select! {
@@ -924,8 +700,8 @@ mod tests {
         release_fetch_tx.send(()).expect("release first fetch");
         let first = first.await.expect("first request completes");
         let second = second.await;
-        assert!(first.windows.is_some());
-        assert!(second.windows.is_some());
+        assert!(first.snapshot.is_some());
+        assert!(second.snapshot.is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         let cached_calls = std::sync::Arc::clone(&calls);
@@ -936,7 +712,7 @@ mod tests {
             /*refresh*/ false,
             move || async move {
                 cached_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(test_usage_windows())
+                Ok(test_usage_snapshot())
             },
         )
         .await;
@@ -951,15 +727,17 @@ mod tests {
             /*refresh*/ true,
             move || async move {
                 refresh_calls.fetch_add(1, Ordering::SeqCst);
-                Ok(test_usage_windows())
+                Ok(test_usage_snapshot())
             },
         )
         .await;
-        assert!(refreshed.windows.is_some());
+        assert!(refreshed.snapshot.is_some());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         let failed = cached_provider_quota(&cache, base, key, /*refresh*/ true, || async {
-            Err(pa_core::opencode_go::quota::parse_usage_json(b"{}").unwrap_err())
+            Err(QuotaFetchError::from_opencode_go(
+                pa_core::opencode_go::quota::parse_usage_json(b"{}").unwrap_err(),
+            ))
         })
         .await;
         assert!(failed.stale);
@@ -978,7 +756,9 @@ mod tests {
             /*refresh*/ true,
             move || async move {
                 retry_calls_copy.fetch_add(1, Ordering::SeqCst);
-                Err(pa_core::opencode_go::quota::parse_usage_json(b"{}").unwrap_err())
+                Err(QuotaFetchError::from_opencode_go(
+                    pa_core::opencode_go::quota::parse_usage_json(b"{}").unwrap_err(),
+                ))
             },
         )
         .await;

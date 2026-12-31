@@ -45,6 +45,7 @@ pub use tools::ipython::{
 pub mod agent_traces;
 pub mod auth;
 pub mod autonomous;
+pub mod codex_quota;
 pub mod cron;
 pub mod export_html;
 pub(crate) mod file_read_cache;
@@ -57,6 +58,7 @@ pub mod opencode_go;
 pub mod packages;
 pub mod platform;
 pub mod prompts;
+pub mod provider_quota;
 pub mod refinement;
 pub mod resources;
 pub mod session;
