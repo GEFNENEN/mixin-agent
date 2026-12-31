@@ -18,6 +18,32 @@ use crate::{Line, Span};
 use ratatui::style::{Modifier, Style};
 use ratatui::text as rt;
 
+/// Chat-markdown mermaid rendering mode (`markdown.mermaid`): `off`
+/// keeps every fence a raw code block, `final` renders settled fences as
+/// Unicode diagrams, `streaming` renders a parseable fence while the
+/// message is still streaming too. The default matches the setting
+/// default (`streaming`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MermaidMode {
+    Off,
+    Final,
+    #[default]
+    Streaming,
+}
+
+impl MermaidMode {
+    /// Parse the persisted wire value (`off`/`final`/`streaming`); an
+    /// unknown or empty value reads as the `streaming` default.
+    #[must_use]
+    pub fn from_wire_name(name: &str) -> Self {
+        match name {
+            "off" => Self::Off,
+            "final" => Self::Final,
+            _ => Self::Streaming,
+        }
+    }
+}
+
 /// Styling hooks resolved from a theme (plus the settings-driven `code_block_indent`; not
 /// `Copy` because of the indent `String`).
 #[derive(Debug, Clone)]
@@ -43,6 +69,19 @@ pub struct MarkdownStyle {
     /// — the TS no-valid-language fallback, and the quiet thinking theme.
     pub(crate) syntax: Option<SyntaxPalette>,
     pub(crate) link_base_url: Option<url::Url>,
+    /// The theme behind the style, carried for the chat mermaid renderer
+    /// (the block-diagram renderer paints in theme colors). `None`
+    /// disables mermaid rendering — safe because the chat assistant-text
+    /// path is the only one that opts in, and it always has a theme.
+    pub(crate) theme: Option<crate::theme::Theme>,
+    /// `markdown.mermaid` for this render surface. The assistant-text
+    /// render sets this; every other surface (user blocks, thinking,
+    /// bash cards, tool cards, info panel) leaves it `Off`.
+    pub(crate) mermaid_mode: MermaidMode,
+    /// True when the surrounding assistant message is still streaming:
+    /// the `final` mode renders the raw code block until the message
+    /// settles.
+    pub(crate) message_streaming: bool,
 }
 
 impl Default for MarkdownStyle {
@@ -79,6 +118,9 @@ impl MarkdownStyle {
             code_block_indent: "  ".to_string(),
             syntax: Some(SyntaxPalette::from_theme(theme)),
             link_base_url: None,
+            theme: Some(theme.clone()),
+            mermaid_mode: MermaidMode::Off,
+            message_streaming: false,
         }
     }
 }
@@ -119,6 +161,7 @@ pub fn render_markdown_tagged(
             i,
             content_width,
             style.link_base_url.as_ref(),
+            (style.mermaid_mode, style.message_streaming),
         );
         if let Some(cached) = key.as_ref().and_then(|key| cache.0.get(key)) {
             lines.extend_from_slice(cached);
@@ -130,6 +173,12 @@ pub fn render_markdown_tagged(
                 render_block(block, next, content_width, style, &mut rendered);
                 lines.extend_from_slice(&rendered);
                 rendered.shrink_to_fit();
+                // Bound cached block count so dragging a terminal across many
+                // widths cannot accumulate unbounded entries now that width-only
+                // resizes preserve `md_caches`.
+                if cache.0.len() >= MAX_BLOCK_CACHE_ENTRIES {
+                    cache.0.clear();
+                }
                 cache.0.insert(key, rendered);
             }
             // The final block renders into the caller's buffer: every render path only appends.
@@ -154,23 +203,22 @@ fn normalize_source(text: &str) -> String {
 /// stays bounded without it — entries are keyed by settled (non-final) blocks, the whole map
 /// drops when the message settles (`view.rs`) or the layout width or render options change,
 /// and the final block is never cached (appended text can reinterpret an open block).
+const MAX_BLOCK_CACHE_ENTRIES: usize = 2_048;
+
 #[derive(Default)]
 pub struct MarkdownBlockCache(std::collections::HashMap<BlockKey, Vec<Line>>);
 
-/// The cache key: every `render_block` input a streamed append can change — the style discriminator
-/// (the dim thinking block), the width, the parsed block itself, and the following block's
-/// trailing-blank effect. Keying on the parsed `BlockKind` covers each of the block's own render
-/// inputs structurally, so a field added later is covered automatically.
+/// The cache key: every `render_block` input a streamed append can change — the style
+/// discriminator (the dim thinking block), the width, the parsed block itself, and the
+/// following block's trailing-blank effect. One `DefaultHasher` pass covers them all, plus
+/// two small structural discriminators (`lines_count`, `content_bytes`) collected along the
+/// way so a hash match on blocks of different line counts or byte totals can never collide.
+/// Zero-clone lookup, stdlib-only.
 #[derive(PartialEq, Eq, Hash)]
 struct BlockKey {
-    link_base_url: Option<url::Url>,
-    style_tag: String,
-    width: usize,
-    kind: BlockKind,
-    lines: Vec<String>,
-    /// `render_block`'s only reads of the next block: `[blank_after(next, false), blank_after(next,
-    /// true)]`.
-    blank_after: [bool; 2],
+    hash: u64,
+    lines_count: u32,
+    content_bytes: u32,
 }
 
 /// The one cacheability rule shared by render and count (TS `useCache = cacheable && i <
@@ -181,23 +229,46 @@ fn block_cache_key(
     index: usize,
     width: usize,
     link_base_url: Option<&url::Url>,
+    mermaid: (MermaidMode, bool),
 ) -> Option<BlockKey> {
     if index + 1 == blocks.len() {
         return None;
     }
     let next = blocks.get(index + 1);
     let block = &blocks[index];
+    let blank_after = [
+        geometry::blank_after(next, false),
+        geometry::blank_after(next, true),
+    ];
+    let hash = block_key_hash(style_tag, block, width, link_base_url, blank_after, mermaid);
+    let lines_count = block.lines.len() as u32;
+    let content_bytes = block.lines.iter().map(String::len).sum::<usize>() as u32;
     Some(BlockKey {
-        link_base_url: link_base_url.cloned(),
-        style_tag: style_tag.to_string(),
-        width,
-        kind: block.kind.clone(),
-        lines: block.lines.clone(),
-        blank_after: [
-            geometry::blank_after(next, false),
-            geometry::blank_after(next, true),
-        ],
+        hash,
+        lines_count,
+        content_bytes,
     })
+}
+
+/// The content hash for a [`BlockKey`]: one pass over every input `render_block` reads.
+fn block_key_hash(
+    style_tag: &str,
+    block: &Block,
+    width: usize,
+    link_base_url: Option<&url::Url>,
+    blank_after: [bool; 2],
+    mermaid: (MermaidMode, bool),
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    style_tag.hash(&mut hasher);
+    width.hash(&mut hasher);
+    link_base_url.map(url::Url::as_str).hash(&mut hasher);
+    block.kind.hash(&mut hasher);
+    block.lines.hash(&mut hasher);
+    blank_after.hash(&mut hasher);
+    mermaid.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// One list level: its marker type and the items parsed at one indent.
@@ -697,6 +768,37 @@ fn highlighted_code_lines(
     Some(highlight(&block.lines.join("\n"), palette))
 }
 
+/// Chat-markdown mermaid fence: ready-to-paint diagram lines when the
+/// surface opts in (`mermaid_mode` plus streaming state), the fence tag
+/// is `mermaid` (case-insensitive), the body parses to a supported
+/// graph, and every rendered line fits `width`. The caller falls back
+/// to [`code_rows`] when this answers `None`, so an unparseable, empty,
+/// too-wide, or unsupported fence keeps the raw code block.
+fn mermaid_rows_if_eligible(
+    block: &Block,
+    lang: Option<&str>,
+    width: usize,
+    style: &MarkdownStyle,
+) -> Option<Vec<Line>> {
+    if !lang
+        .and_then(|l| l.split_whitespace().next())
+        .is_some_and(|word| word.eq_ignore_ascii_case("mermaid"))
+    {
+        return None;
+    }
+    let active = match style.mermaid_mode {
+        MermaidMode::Off => false,
+        MermaidMode::Final => !style.message_streaming,
+        MermaidMode::Streaming => true,
+    };
+    if !active {
+        return None;
+    }
+    let theme = style.theme.as_ref()?;
+    let source = block.lines.join("\n");
+    crate::factory_view::mermaid::chat_mermaid_lines(theme, &source, width)
+}
+
 /// The block's unwrapped rows (TS `renderCodeBlock`): the indent outside
 /// each highlighted or uniform code line; an empty block is one indented
 /// empty row. Paint wraps these rows and the count measures the same rows.
@@ -793,16 +895,24 @@ fn render_block(
             }
         }
         BlockKind::Code { lang } => {
-            // TS `renderCodeBlock`: no borders in the chat markdown - the
-            // block is `codeBlockIndent` (settings-driven, default "  ")
-            // outside the styled code line, each source line rendered with
-            // the codeBlock style. The theme's `codeBlockBorder` hook exists
-            // in the TS MarkdownTheme too and is unused by the renderer on
-            // both sides. TS `renderBlock` then wraps every code row
-            // (wrapTextWithAnsi), so a continuation row starts at column 0
-            // with no re-added indent.
-            for row in code_rows(block, lang.as_deref(), style) {
-                wrap_spans(&row, width, out);
+            // A chat `` ```mermaid `` fence renders as a ready-to-paint
+            // Unicode diagram when the assistant-text surface opts in
+            // and the diagram fits the content width; every other code
+            // block renders through the plain wrap path below.
+            if let Some(rows) = mermaid_rows_if_eligible(block, lang.as_deref(), width, style) {
+                out.extend(rows);
+            } else {
+                // TS `renderCodeBlock`: no borders in the chat markdown - the
+                // block is `codeBlockIndent` (settings-driven, default "  ")
+                // outside the styled code line, each source line rendered with
+                // the codeBlock style. The theme's `codeBlockBorder` hook exists
+                // in the TS MarkdownTheme too and is unused by the renderer on
+                // both sides. TS `renderBlock` then wraps every code row
+                // (wrapTextWithAnsi), so a continuation row starts at column 0
+                // with no re-added indent.
+                for row in code_rows(block, lang.as_deref(), style) {
+                    wrap_spans(&row, width, out);
+                }
             }
             if blank_after(false) {
                 out.push(Vec::new());

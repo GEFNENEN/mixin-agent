@@ -189,6 +189,10 @@ pub(crate) struct SessionUi {
     next_image_marker_id: u64,
     telemetry_disabled: Option<bool>,
     code_block_indent: String,
+    /// `markdown.mermaid` (`off`/`final`/`streaming`): the chat markdown
+    /// mermaid rendering mode; a live `/settings` change updates it and
+    /// `view.mermaid_mode` together.
+    mermaid_mode: crate::markdown::MermaidMode,
     tree_filter_mode: crate::tree_list::FilterMode,
     branch_summary_skip_prompt: bool,
     /// The transcript index of the last `note` status row: consecutive
@@ -259,6 +263,10 @@ pub(crate) struct SessionUi {
     pending_run_streaming: Option<bool>,
     queue_selection: crate::queued::QueueSelection,
     context: Option<crate::chrome::ContextUsage>,
+    /// Active model's context window, retained across compaction (`context == None`)
+    /// so live provider usage on `message_update`/`message_end` can populate the
+    /// tray immediately without waiting for `agent_end`.
+    context_window: Option<u64>,
     list_rows: Vec<Value>,
     /// The client's mirror of the daemon's agent run: one state whose only
     /// writer also owns the working loader.
