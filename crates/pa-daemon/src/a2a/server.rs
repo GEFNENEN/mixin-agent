@@ -159,7 +159,7 @@ impl Server {
                 LinkFrame::SessionBinding(binding) => self.on_session_binding(&binding),
                 // The A2A link is a one-shot connection: it never reconnects,
                 // so `Reconnected` is unreachable here.
-                LinkFrame::HeartbeatsChanged | LinkFrame::Reconnected => {}
+                LinkFrame::HeartbeatsChanged | LinkFrame::Reconnected { .. } => {}
             }
         }
     }

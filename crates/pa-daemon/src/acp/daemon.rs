@@ -23,11 +23,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use pa_types::daemon::{DaemonCommand, DaemonSessionLifecycle};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 use super::jsonrpc::{self, Incoming};
 use super::meta::{self, PrimeAgentEventPhase, PrimeAgentOutcome, PrimeAgentSessionMeta};
@@ -38,7 +40,9 @@ use super::wire_config::{
     handle_set_config_option, picker_options_from_state, refresh_wire_config, HostedConfig,
 };
 use super::wire_events::{self, WireMappingState};
-use crate::daemon_link::{DaemonLink, LinkFrame};
+use crate::daemon_link::{
+    backoff_for, DaemonConnectionError, DaemonLink, LinkFrame, RequestTarget, RECONNECT_WINDOW,
+};
 use crate::summary::summary_str;
 
 #[derive(Clone)]
@@ -54,21 +58,18 @@ pub struct DaemonAcpOptions {
 /// (`PRIME_AGENT_ACP_RECONNECT_WINDOW_MS`), the same test-seam shape as
 /// the daemon's other timing overrides. The product never sets it.
 const RECONNECT_WINDOW_ENV: &str = "PRIME_AGENT_ACP_RECONNECT_WINDOW_MS";
-/// Retry backoff of the post-reconnect session re-attach: first delay and
-/// the doubling cap.
-const REATTACH_INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
-const REATTACH_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+/// After session cleanup, a stalled stdout pipe must not hold the process open.
+const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The reconnect window for the ACP link: the configured override, else
-/// the shared daemon-restart window.
-fn acp_reconnect_window() -> std::time::Duration {
+/// The verification override can only shorten the production window. Reject
+/// zero and oversized values before adding the duration to an instant.
+fn acp_reconnect_window() -> Duration {
     std::env::var(RECONNECT_WINDOW_ENV)
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .map_or(
-            crate::daemon_link::RECONNECT_WINDOW,
-            std::time::Duration::from_millis,
-        )
+        .map(Duration::from_millis)
+        .filter(|window| !window.is_zero() && *window <= RECONNECT_WINDOW)
+        .unwrap_or(RECONNECT_WINDOW)
 }
 
 /// The daemon session this connection is bound to: the startup create's,
@@ -124,7 +125,7 @@ struct ActiveTurn {
     /// TS `admissionId`; the stop sequence cancels the admission by it.
     admission_id: String,
     /// TS the per-turn `AbortController`.
-    cancelled: bool,
+    cancellation: CancellationToken,
 }
 
 /// The ACP transport state: one hosted session at most.
@@ -153,15 +154,9 @@ pub(crate) struct DaemonAcpState {
 ///
 /// # Errors
 ///
-/// Returns an error, before any ACP frame is written, when the daemon
-/// socket connect, the startup create, or its attach fails; a daemon that
-/// drops mid-session fails the hosted session's requests instead, exactly
-/// like the TS daemon connection.
-///
-/// # Panics
-///
-/// The frame-consumer task panics when the link's pending-response map
-/// lock is poisoned (a holder panicked while holding it).
+/// Startup errors fail before any ACP frame is written. If the supervisor
+/// disappears later, new prompts wait for session recovery. An exhausted
+/// recovery window fails those prompts and returns an error to the host.
 pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::Result<i32> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(async move {
@@ -251,13 +246,18 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
                     }
                     // The link re-established its daemon connection: restore
                     // the ACP session on a spawned task so this consumer keeps
-                    // resolving the attach response, and user requests wait on
-                    // the link's session gate until the restore opens it.
-                    LinkFrame::Reconnected => {
+                    // resolving the attach response. Only new prompts wait
+                    // on the session gate; control requests never wait for it.
+                    LinkFrame::Reconnected {
+                        generation,
+                        deadline,
+                    } => {
                         spawn_session_reattach(
                             Arc::clone(&link),
                             Arc::clone(&state),
                             fatal_tx.clone(),
+                            generation,
+                            deadline,
                         );
                     }
                 }
@@ -269,8 +269,7 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
     // Only the prompt handlers stay owned: EOF aborts them (TS aborts the
     // controller and exits), so the process never waits on a prompt still
     // settling its subagents. The other handlers spawn detached: a close
-    // in flight at EOF finishes — its `tx` clone holds `writer.await` — so
-    // its session still stops and releases its servers.
+    // reserved before EOF finishes before teardown releases its session.
     let mut handlers = tokio::task::JoinSet::new();
     let mut stdin = BufReader::new(tokio::io::stdin());
     let mut input_line = String::new();
@@ -313,8 +312,8 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
         match frame_order_prefix(&incoming, &state).await {
             FrameOrder::Spawn => {
                 // `session/new` and `session/load` settle before the next
-                // frame is read, so EOF's teardown always sees the session
-                // and binding they install.
+                // frame is read, so EOF sees the binding they install. These
+                // requests fail on a lost link instead of waiting for recovery.
                 if matches!(&incoming, Incoming::Request { method, .. } if method == "session/new" || method == "session/load")
                 {
                     let options_tx = tx.clone();
@@ -387,22 +386,25 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
     }
 
     if fatal.is_some() {
-        // The link is gone for good: let in-flight prompt handlers answer
-        // their requests with the typed daemon-connection failure before the
-        // process exits, so the host sees both the error and the exit.
+        // Let in-flight prompts publish their typed connection failures.
         while handlers.join_next().await.is_some() {}
     } else {
         handlers.shutdown().await;
     }
-    // A close frame is reserved synchronously but its stop runs detached.
-    // Let it finish before EOF teardown takes the hosted session away.
+    // Do not truncate a healthy stop or release. Every control exchange
+    // has a response timeout and fails immediately if the session is down.
     wait_for_session_close(&state).await;
     let binding = state.lock().await.binding.clone();
     teardown(&link, &state, &binding).await;
     drop(tx);
-    let _ = writer.await;
+    if tokio::time::timeout(OUTPUT_DRAIN_TIMEOUT, writer)
+        .await
+        .is_err()
+    {
+        eprintln!("ACP shutdown timed out flushing stdout");
+    }
     if let Some(reason) = fatal {
-        return Err(anyhow::anyhow!("{reason}"));
+        return Err(anyhow::anyhow!(reason));
     }
     Ok(0)
 }
@@ -693,7 +695,11 @@ pub(crate) async fn attach_daemon_session(
     link: &Arc<DaemonLink>,
     active_session_id: &str,
 ) -> anyhow::Result<()> {
-    link.request_ok(DaemonCommand::Attach {
+    link.request_ok(attach_command(active_session_id)).await
+}
+
+fn attach_command(active_session_id: &str) -> DaemonCommand {
+    DaemonCommand::Attach {
         id: None,
         active_session_id: active_session_id.to_string(),
         client_id: None,
@@ -704,8 +710,7 @@ pub(crate) async fn attach_daemon_session(
         env: None,
         launch_env: None,
         rest: Map::default(),
-    })
-    .await
+    }
 }
 
 /// Restore the ACP connection's bound session after the daemon link
@@ -715,21 +720,31 @@ pub(crate) async fn attach_daemon_session(
 async fn reattach_session_after_reconnect(
     link: &Arc<DaemonLink>,
     state: &Arc<Mutex<DaemonAcpState>>,
+    generation: u64,
 ) -> anyhow::Result<()> {
     let binding = state.lock().await.binding.clone();
-    let active_session_id = attach_daemon_session_after_reconnect(link, &binding).await?;
+    let active_session_id =
+        attach_daemon_session_after_reconnect(link, &binding, generation).await?;
     let mut guard = state.lock().await;
-    if guard.binding.session_id == binding.session_id {
+    // A re-host can change the binding while the response is in transit.
+    if guard.binding.session_id != binding.session_id
+        || guard.binding.active_session_id != binding.active_session_id
+    {
+        anyhow::bail!("the ACP session binding changed during restore");
+    }
+    link.open_session_gate(generation, || {
         guard
             .binding
             .active_session_id
             .clone_from(&active_session_id);
-    }
-    if let Some(hosted) = guard.session.as_mut() {
-        if hosted.acp_session_id == binding.session_id {
+        if let Some(hosted) = guard
+            .session
+            .as_mut()
+            .filter(|hosted| hosted.acp_session_id == binding.session_id)
+        {
             hosted.daemon_active_session_id = active_session_id;
         }
-    }
+    });
     Ok(())
 }
 
@@ -737,34 +752,23 @@ async fn reattach_session_after_reconnect(
 /// live `activeSessionId`. The current id is tried first; a resident
 /// session's durable id is the fallback when the worker was gone (the
 /// daemon wakes the saved session). Only a response failure falls through
-/// to the next candidate — a link failure mid-attach waits for the next
-/// reconnect.
+/// to the next candidate. A lost connection belongs to another restore.
 async fn attach_daemon_session_after_reconnect(
-    link: &Arc<DaemonLink>,
+    link: &DaemonLink,
     binding: &DaemonBinding,
+    generation: u64,
 ) -> anyhow::Result<String> {
-    let mut candidates = Vec::new();
-    if !binding.active_session_id.is_empty() {
-        candidates.push(binding.active_session_id.clone());
-    }
-    if !binding.session_id.is_empty() && binding.session_id != binding.active_session_id {
-        candidates.push(binding.session_id.clone());
-    }
-    let mut last_error: Option<String> = None;
-    for candidate in candidates {
+    let mut last_error = None;
+    let durable = (binding.session_id != binding.active_session_id).then_some(&binding.session_id);
+    for candidate in std::iter::once(&binding.active_session_id)
+        .chain(durable)
+        .filter(|id| !id.is_empty())
+    {
         let response = link
-            .request_reattach(DaemonCommand::Attach {
-                id: None,
-                active_session_id: candidate.clone(),
-                client_id: None,
-                capabilities: None,
-                resume_cursor: None,
-                telemetry_disabled: None,
-                recovery_config: None,
-                env: None,
-                launch_env: None,
-                rest: Map::default(),
-            })
+            .request_on(
+                attach_command(candidate),
+                RequestTarget::Restore(generation),
+            )
             .await?;
         if response.success {
             return Ok(response
@@ -773,16 +777,10 @@ async fn attach_daemon_session_after_reconnect(
                 .and_then(|data| data.get("activeSessionId"))
                 .and_then(Value::as_str)
                 .filter(|id| !id.is_empty())
-                .map_or(candidate, str::to_string));
+                .unwrap_or(candidate)
+                .to_string());
         }
-        last_error = Some(
-            response
-                .error
-                .unwrap_or_else(|| "unknown error".to_string()),
-        );
-        if !link.transport_connected() {
-            break;
-        }
+        last_error = response.error;
     }
     anyhow::bail!(
         "re-attaching ACP session {} failed: {}",
@@ -800,39 +798,32 @@ fn spawn_session_reattach(
     link: Arc<DaemonLink>,
     state: Arc<Mutex<DaemonAcpState>>,
     fatal_tx: tokio::sync::watch::Sender<Option<String>>,
+    generation: u64,
+    deadline: tokio::time::Instant,
 ) {
+    // Capture the generation from the frame, not when this task first runs.
     tokio::spawn(async move {
-        let generation = link.generation();
-        let deadline = link
-            .reconnect_deadline()
-            .unwrap_or_else(|| std::time::Instant::now() + crate::daemon_link::RECONNECT_WINDOW);
-        let mut delay = REATTACH_INITIAL_BACKOFF;
-        loop {
-            if link.generation() != generation || !link.transport_connected() {
-                // A newer connection owns the restore (or the link is
-                // reconnecting again): its own reattach task continues.
-                return;
+        let mut last_error = None;
+        let restore = async {
+            let mut attempt = 0;
+            while link.restoring(generation) {
+                match reattach_session_after_reconnect(&link, &state, generation).await {
+                    Ok(()) => return,
+                    Err(error) => last_error = Some(error),
+                }
+                attempt += 1;
+                tokio::time::sleep(backoff_for(attempt)).await;
             }
-            match reattach_session_after_reconnect(&link, &state).await {
-                Ok(()) => {
-                    link.open_session_gate(generation);
-                    return;
-                }
-                Err(error) => {
-                    if link.generation() != generation || !link.transport_connected() {
-                        return;
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        let reason = format!(
-                            "the daemon connection could not re-attach the ACP session: {error:#}"
-                        );
-                        link.fail_reconnect(&reason);
-                        let _ = fatal_tx.send(Some(reason));
-                        return;
-                    }
-                    tokio::time::sleep(delay).await;
-                    delay = (delay * 2).min(REATTACH_BACKOFF_MAX);
-                }
+        };
+        if tokio::time::timeout_at(deadline, restore).await.is_err() {
+            let details = last_error.map_or_else(
+                || "reconnect window expired".to_string(),
+                |error| format!("{error:#}"),
+            );
+            let reason =
+                format!("the daemon connection could not re-attach the ACP session: {details}");
+            if link.fail_reconnect(generation, &reason) {
+                let _ = fatal_tx.send(Some(reason));
             }
         }
     });
@@ -970,7 +961,7 @@ async fn admit_prompt(
     hosted.turn_usage = None;
     hosted.turn = Some(ActiveTurn {
         admission_id: admission_id.clone(),
-        cancelled: false,
+        cancellation: CancellationToken::new(),
     });
     Ok(admission_id)
 }
@@ -1020,7 +1011,7 @@ fn arm_cancel_locked(session_id: &str, guard: &mut DaemonAcpState) -> CancelOrde
     }
     let admission_id = match hosted.turn.as_mut() {
         Some(turn) => {
-            turn.cancelled = true;
+            turn.cancellation.cancel();
             Some(turn.admission_id.clone())
         }
         // The otherwise-idle cancel still reaches a parked backgrounded
@@ -1186,7 +1177,7 @@ async fn cancel_outstanding_rlm_children(
     link: &Arc<DaemonLink>,
     daemon_session_id: &str,
 ) -> anyhow::Result<()> {
-    let children = fetch_rlm_children(link, daemon_session_id).await?;
+    let children = fetch_rlm_children(link, daemon_session_id, RequestTarget::Session).await?;
     let mut failure = None;
     for child in children {
         let child_id = child
@@ -1617,34 +1608,35 @@ pub(crate) async fn admit_session(
             .filter(|_| attached.is_none())
     };
     let live_active_session_id = live_attached_daemon_session_id(state, &binding).await;
-    let children = match fetch_rlm_children(link, &live_active_session_id).await {
-        Ok(children) => children,
-        Err(error) => {
-            let clear_target = active_daemon_session_id(state, &binding).await;
-            let _ =
-                clear_connection_servers(link, &clear_target, &binding.mcp_owner_id, state).await;
-            {
-                let mut guard = state.lock().await;
-                let latest = guard
-                    .session
-                    .take()
-                    .map_or_else(|| clear_target.clone(), |s| s.daemon_active_session_id);
-                if attached.is_some() {
-                    guard.pending_load_active_session_id = Some(latest);
+    let children =
+        match fetch_rlm_children(link, &live_active_session_id, RequestTarget::Session).await {
+            Ok(children) => children,
+            Err(error) => {
+                let clear_target = active_daemon_session_id(state, &binding).await;
+                let _ = clear_connection_servers(link, &clear_target, &binding.mcp_owner_id, state)
+                    .await;
+                {
+                    let mut guard = state.lock().await;
+                    let latest = guard
+                        .session
+                        .take()
+                        .map_or_else(|| clear_target.clone(), |s| s.daemon_active_session_id);
+                    if attached.is_some() {
+                        guard.pending_load_active_session_id = Some(latest);
+                    }
                 }
+                let error_response = super::internal_error(&id, &error.to_string());
+                fail_admission(
+                    link,
+                    state,
+                    attached.map(|_| clear_target.as_str()),
+                    &tx,
+                    error_response,
+                )
+                .await;
+                return;
             }
-            let error_response = super::internal_error(&id, &error.to_string());
-            fail_admission(
-                link,
-                state,
-                attached.map(|_| clear_target.as_str()),
-                &tx,
-                error_response,
-            )
-            .await;
-            return;
-        }
-    };
+        };
     if attached.is_some() {
         let current_bound = state.lock().await.binding.clone();
         if current_bound.session_id != binding.session_id
@@ -2001,7 +1993,10 @@ async fn handle_session_steering(
             .filter(|hosted| {
                 hosted.acp_session_id == request.session_id
                     && guard.session_close_done.is_none()
-                    && hosted.turn.as_ref().is_some_and(|turn| !turn.cancelled)
+                    && hosted
+                        .turn
+                        .as_ref()
+                        .is_some_and(|turn| !turn.cancellation.is_cancelled())
             })
             .map(|hosted| (hosted.daemon_active_session_id.clone(), ()))
     })
@@ -2108,7 +2103,7 @@ fn turn_cancelled(state: &DaemonAcpState, admission_id: &str) -> bool {
         .session
         .as_ref()
         .and_then(|hosted| hosted.turn.as_ref())
-        .is_some_and(|turn| turn.admission_id == admission_id && !turn.cancelled)
+        .is_some_and(|turn| turn.admission_id == admission_id && !turn.cancellation.is_cancelled())
 }
 
 fn cancelled_response(id: &Value) -> Value {
@@ -2143,40 +2138,21 @@ async fn prompt_turn(
         Ok(admitted) => admitted,
         Err(error) => return prompt_block_error(&id, &error),
     };
-    // A prompt arriving while the daemon link reconnects waits for the
-    // session restore before reading the bound daemon id; a link that gave
-    // up reconnecting is this turn's typed daemon-connection failure.
-    if let Err(error) = link.wait_session_ready().await {
-        return super::turn_failure_error(&id, &error.to_string(), &error.to_string());
-    }
-    let Some((hosted_daemon_session_id, producer)) =
-        resolve_attached_daemon_session(state, |guard| {
-            guard
-                .session
-                .as_ref()
-                .filter(|hosted| hosted.acp_session_id == params.session_id)
-                .map(|hosted| {
-                    (
-                        hosted.daemon_active_session_id.clone(),
-                        Arc::clone(&hosted.producer),
-                    )
-                })
-        })
+    let Some(cancel) = state
+        .lock()
         .await
+        .session
+        .as_ref()
+        .and_then(|hosted| hosted.turn.as_ref())
+        .filter(|turn| turn.admission_id == admission_id)
+        .map(|turn| turn.cancellation.clone())
     else {
-        // Admission checked the session id: a miss is a close since.
         return cancelled_response(&id);
     };
-    let turn_id = producer.begin_prompt().await;
-    // TS `abort.signal.aborted` before `promptAndWait`.
-    let cancelled = turn_cancelled(&*state.lock().await, admission_id);
-    if cancelled {
-        producer.finish_prompt(turn_id).await;
-        return cancelled_response(&id);
-    }
-    let prompt = DaemonCommand::PromptAndWait {
+    let mut prompt = DaemonCommand::PromptAndWait {
         id: None,
-        active_session_id: hosted_daemon_session_id.clone(),
+        // Bound after the gate opens; a restore can replace the worker.
+        active_session_id: String::new(),
         message: admitted.text,
         input: pa_types::daemon::PromptInput {
             content: None,
@@ -2214,16 +2190,87 @@ async fn prompt_turn(
         },
         rest: Map::default(),
     };
-    let response = match link.request_until_close(prompt).await {
-        Ok(response) => response,
-        Err(error) => {
-            publish_error_boundary(&producer, turn_id).await;
+    let (hosted_daemon_session_id, producer, turn_id, response, turn_target) = loop {
+        // A new prompt can wait for the next generation. Cancellation must
+        // wake this wait even if the supervisor never comes back.
+        let generation = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return cancelled_response(&id),
+            ready = link.wait_session_ready() => match ready {
+                Ok(generation) => generation,
+                Err(error) => return super::turn_request_error(&id, &error, &error.to_string()),
+            }
+        };
+        let resolve = resolve_attached_daemon_session(state, |guard| {
+            guard
+                .session
+                .as_ref()
+                .filter(|hosted| hosted.acp_session_id == params.session_id)
+                .map(|hosted| {
+                    (
+                        hosted.daemon_active_session_id.clone(),
+                        Arc::clone(&hosted.producer),
+                    )
+                })
+        });
+        let resolved = tokio::select! {
+            () = cancel.cancelled() => return cancelled_response(&id),
+            target = resolve => target,
+        };
+        let Some((target, producer)) = resolved else {
+            return cancelled_response(&id);
+        };
+        let turn_id = producer.begin_prompt().await;
+        // Re-check the turn and binding under the same lock as cancellation
+        // and session_binding. Release it immediately after synchronous enqueue.
+        let guard = state.lock().await;
+        if turn_cancelled(&guard, admission_id) {
+            drop(guard);
             producer.finish_prompt(turn_id).await;
-            // The lost supervisor link (route timeout, worker loss) is
-            // classified like every other failed-prompt arm: typed data,
-            // never retryable at the boundary — the turn's outcome is
-            // unknown, so a host retry may re-run side-effecting tools.
-            return super::turn_failure_error(&id, &error.to_string(), &error.to_string());
+            return cancelled_response(&id);
+        }
+        if guard
+            .session
+            .as_ref()
+            .is_none_or(|hosted| hosted.daemon_active_session_id != target)
+        {
+            drop(guard);
+            producer.finish_prompt(turn_id).await;
+            continue;
+        }
+        if let DaemonCommand::PromptAndWait {
+            active_session_id, ..
+        } = &mut prompt
+        {
+            active_session_id.clone_from(&target);
+        }
+        let turn_target = RequestTarget::Prompt(generation);
+        let sent = link.dispatch_to(&prompt, turn_target);
+        drop(guard);
+        let response = match sent {
+            Ok((_, reply)) => reply
+                .await
+                .map_err(|_| DaemonConnectionError::LostResponse.into()),
+            Err(error)
+                if matches!(
+                    error.downcast_ref(),
+                    Some(DaemonConnectionError::ClosedBeforeSend)
+                ) =>
+            {
+                // Nothing reached the writer. Resolve the next live id before
+                // dispatching, without cloning or replaying the prompt.
+                producer.finish_prompt(turn_id).await;
+                continue;
+            }
+            Err(error) => Err(error),
+        };
+        match response {
+            Ok(response) => break (target, producer, turn_id, response, turn_target),
+            Err(error) => {
+                publish_error_boundary(&producer, turn_id).await;
+                producer.finish_prompt(turn_id).await;
+                return super::turn_request_error(&id, &error, &error.to_string());
+            }
         }
     };
     // TS `abort.signal.aborted` after `promptAndWait`: every turn frame
@@ -2265,15 +2312,20 @@ async fn prompt_turn(
     // fetch degrades to no autonomous meta (the envelope still settles
     // without a run, quiescence zeroed).
     let (autonomous_status, outstanding_background_jobs, last_turn_error) =
-        fetch_autonomous_status(link, &hosted_daemon_session_id, false)
-            .await
-            .map_or((None, 0, None), |snapshot| {
-                (
-                    Some(snapshot.status),
-                    snapshot.outstanding_background_jobs,
-                    snapshot.last_turn_error,
-                )
-            });
+        fetch_autonomous_status(
+            link,
+            &hosted_daemon_session_id,
+            /*wait_for_rlm_quiescence*/ false,
+            turn_target,
+        )
+        .await
+        .map_or((None, 0, None), |snapshot| {
+            (
+                Some(snapshot.status),
+                snapshot.outstanding_background_jobs,
+                snapshot.last_turn_error,
+            )
+        });
     // TS `abort.signal.aborted` after `waitForHeadlessCompletion`: queued
     // continuations (goal, post-compaction autonomous) run inside that wait.
     if turn_cancelled(&*state.lock().await, admission_id) {
@@ -2294,12 +2346,12 @@ async fn prompt_turn(
     // throws): a failed read errors the prompt before the boundary, never
     // publishes a wrong count — with the same typed data as every other
     // failed-prompt arm.
-    let children = match fetch_rlm_children(link, &hosted_daemon_session_id).await {
+    let children = match fetch_rlm_children(link, &hosted_daemon_session_id, turn_target).await {
         Ok(children) => children,
         Err(error) => {
             publish_error_boundary(&producer, turn_id).await;
             producer.finish_prompt(turn_id).await;
-            return super::turn_failure_error(&id, &error.to_string(), &error.to_string());
+            return super::turn_request_error(&id, &error, &error.to_string());
         }
     };
     if turn_cancelled(&*state.lock().await, admission_id) {
@@ -2350,13 +2402,20 @@ async fn prompt_turn(
     // degraded status would spin the loop.
     let mut settle_retry = 0u32;
     let settled_status = loop {
-        let snapshot = match fetch_autonomous_status(link, &hosted_daemon_session_id, true).await {
+        let snapshot = match fetch_autonomous_status(
+            link,
+            &hosted_daemon_session_id,
+            /*wait_for_rlm_quiescence*/ true,
+            turn_target,
+        )
+        .await
+        {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 producer.finish_prompt(turn_id).await;
-                return super::turn_failure_error(
+                return super::turn_request_error(
                     &id,
-                    &error.to_string(),
+                    &error,
                     &format!("ACP lifecycle reconciliation failed: {error}"),
                 );
             }
@@ -2375,13 +2434,14 @@ async fn prompt_turn(
                 &format!("mixin-agent turn failed: {failure}"),
             );
         }
-        let children = match fetch_rlm_children(link, &hosted_daemon_session_id).await {
+        let children = match fetch_rlm_children(link, &hosted_daemon_session_id, turn_target).await
+        {
             Ok(children) => children,
             Err(error) => {
                 producer.finish_prompt(turn_id).await;
-                return super::turn_failure_error(
+                return super::turn_request_error(
                     &id,
-                    &error.to_string(),
+                    &error,
                     &format!("ACP lifecycle reconciliation failed: {error}"),
                 );
             }
@@ -2406,7 +2466,7 @@ async fn prompt_turn(
             continue;
         }
         // The settled session's billed total, with every child's spend in.
-        if let Some(cost) = fetch_session_cost(link, &hosted_daemon_session_id).await {
+        if let Some(cost) = fetch_session_cost(link, &hosted_daemon_session_id, turn_target).await {
             let usage = state
                 .lock()
                 .await
@@ -2451,7 +2511,8 @@ async fn prompt_turn(
         }
         break snapshot.status;
     };
-    let semantic_meta = fetch_semantic_edges_meta(link, &hosted_daemon_session_id).await;
+    let semantic_meta =
+        fetch_semantic_edges_meta(link, &hosted_daemon_session_id, turn_target).await;
     // The stop reason follows the TS mapping (acp-stop-reason.ts) plus the
     // turn's final assistant stop reason (#3363): read the abort flag AFTER
     // `fetch_semantic_edges_meta` resolves so a `session/cancel` arriving
@@ -2536,14 +2597,18 @@ async fn fetch_autonomous_status(
     link: &Arc<DaemonLink>,
     active_session_id: &str,
     wait_for_rlm_quiescence: bool,
+    target: RequestTarget,
 ) -> anyhow::Result<HeadlessCompletionStatus> {
     let response = link
-        .request_until_close(DaemonCommand::WaitForHeadlessCompletion {
-            id: None,
-            active_session_id: active_session_id.to_string(),
-            wait_for_rlm_quiescence: wait_for_rlm_quiescence.then_some(true),
-            rest: Map::default(),
-        })
+        .request_until_close(
+            &DaemonCommand::WaitForHeadlessCompletion {
+                id: None,
+                active_session_id: active_session_id.to_string(),
+                wait_for_rlm_quiescence: wait_for_rlm_quiescence.then_some(true),
+                rest: Map::default(),
+            },
+            target,
+        )
         .await?;
     if !response.success {
         anyhow::bail!(response
@@ -2580,13 +2645,17 @@ async fn fetch_autonomous_status(
 async fn fetch_rlm_children(
     link: &Arc<DaemonLink>,
     active_session_id: &str,
+    target: RequestTarget,
 ) -> anyhow::Result<Vec<Value>> {
     let response = link
-        .request(DaemonCommand::GetRlmChildren {
-            id: None,
-            active_session_id: active_session_id.to_string(),
-            rest: Map::default(),
-        })
+        .request_on(
+            DaemonCommand::GetRlmChildren {
+                id: None,
+                active_session_id: active_session_id.to_string(),
+                rest: Map::default(),
+            },
+            target,
+        )
         .await?;
     if !response.success {
         anyhow::bail!(response
@@ -2609,13 +2678,17 @@ async fn fetch_rlm_children(
 async fn fetch_semantic_edges_meta(
     link: &Arc<DaemonLink>,
     active_session_id: &str,
+    target: RequestTarget,
 ) -> Option<Value> {
     let response = link
-        .request(DaemonCommand::GetSemanticEdges {
-            id: None,
-            active_session_id: active_session_id.to_string(),
-            rest: Map::default(),
-        })
+        .request_on(
+            DaemonCommand::GetSemanticEdges {
+                id: None,
+                active_session_id: active_session_id.to_string(),
+                rest: Map::default(),
+            },
+            target,
+        )
         .await
         .ok()?;
     if !response.success {
@@ -2629,13 +2702,20 @@ async fn fetch_semantic_edges_meta(
 /// The session's billed cost from `get_session_stats`: children,
 /// compactions, and turns before a `session/load` included. `None` when the
 /// stats are unavailable.
-async fn fetch_session_cost(link: &Arc<DaemonLink>, active_session_id: &str) -> Option<f64> {
+async fn fetch_session_cost(
+    link: &Arc<DaemonLink>,
+    active_session_id: &str,
+    target: RequestTarget,
+) -> Option<f64> {
     let response = link
-        .request(DaemonCommand::GetSessionStats {
-            id: None,
-            active_session_id: active_session_id.to_string(),
-            rest: Map::default(),
-        })
+        .request_on(
+            DaemonCommand::GetSessionStats {
+                id: None,
+                active_session_id: active_session_id.to_string(),
+                rest: Map::default(),
+            },
+            target,
+        )
         .await
         .ok()?;
     if !response.success {
@@ -2728,7 +2808,7 @@ async fn handle_session_close(
         };
         hosted.cancelling = true;
         if let Some(turn) = hosted.turn.as_mut() {
-            turn.cancelled = true;
+            turn.cancellation.cancel();
         }
         let admission_id = hosted.turn.as_ref().map(|turn| turn.admission_id.clone());
         (
@@ -2747,7 +2827,9 @@ async fn handle_session_close(
                     // producer fences (TS `await configTask`).
                     let _ = config.queue.lock().await;
                     producer.close().await;
-                    let semantic_meta = fetch_semantic_edges_meta(link, &daemon_session_id).await;
+                    let semantic_meta =
+                        fetch_semantic_edges_meta(link, &daemon_session_id, RequestTarget::Session)
+                            .await;
                     let _ =
                         clear_connection_servers(link, &daemon_session_id, &owner_id, state).await;
                     let mut guard = state.lock().await;
@@ -3056,7 +3138,7 @@ mod tests {
         failed.session.as_mut().unwrap().stop_failure = Some("boom".to_string());
         failed.session.as_mut().unwrap().turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
-            cancelled: false,
+            cancellation: CancellationToken::new(),
         });
         let failed = Arc::new(Mutex::new(failed));
         assert_eq!(
@@ -3134,7 +3216,7 @@ mod tests {
         );
         state.lock().await.session.as_mut().unwrap().turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
-            cancelled: false,
+            cancellation: CancellationToken::new(),
         });
         assert_eq!(
             steer(params("one")).await["result"],
@@ -3170,14 +3252,14 @@ mod tests {
         let mut running = state(Some(hosted_session()));
         running.session.as_mut().unwrap().turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
-            cancelled: false,
+            cancellation: CancellationToken::new(),
         });
         let CancelOrder::Armed(stop) = arm_cancel_locked("acp-1", &mut running) else {
             panic!("a running turn arms its stop");
         };
         assert_eq!(stop.admission_id.as_deref(), Some("prompt-admission:1"));
         let turn = running.session.as_ref().unwrap().turn.as_ref().unwrap();
-        assert!(turn.cancelled);
+        assert!(turn.cancellation.is_cancelled());
         assert!(running.session.as_ref().unwrap().cancelling);
         assert!(running.session.as_ref().unwrap().cancel_task.is_some());
 
@@ -3211,9 +3293,11 @@ mod tests {
     fn a_cancel_while_a_stop_runs_never_arms_a_second_stop() {
         let mut stopping = state(Some(hosted_session()));
         stopping.session.as_mut().unwrap().cancelling = true;
+        let cancel = CancellationToken::new();
+        cancel.cancel();
         stopping.session.as_mut().unwrap().turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
-            cancelled: true,
+            cancellation: cancel,
         });
         assert!(matches!(
             arm_cancel_locked("acp-1", &mut stopping),
@@ -3236,7 +3320,7 @@ mod tests {
         let mut with_turn = state(Some(hosted_session()));
         with_turn.session.as_mut().unwrap().turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
-            cancelled: false,
+            cancellation: CancellationToken::new(),
         });
         let state = Arc::new(Mutex::new(with_turn));
         let handler = tokio::spawn({
@@ -3349,7 +3433,7 @@ mod tests {
         let mut initial = state(Some(hosted_session()));
         initial.session.as_mut().unwrap().turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
-            cancelled: false,
+            cancellation: CancellationToken::new(),
         });
         let state = Arc::new(Mutex::new(initial));
         let steering = Arc::clone(&state.lock().await.session.as_ref().unwrap().steering);
@@ -3362,7 +3446,7 @@ mod tests {
         let guard = state.lock().await;
         let hosted = guard.session.as_ref().unwrap();
         assert!(
-            !hosted.cancelling && !hosted.turn.as_ref().unwrap().cancelled,
+            !hosted.cancelling && !hosted.turn.as_ref().unwrap().cancellation.is_cancelled(),
             "cancellation waits at the steering admission gate"
         );
         drop(guard);
@@ -3382,9 +3466,12 @@ mod tests {
         let task = tokio::spawn({
             let link = Arc::clone(&link);
             async move {
-                let non_empty = fetch_semantic_edges_meta(&link, "daemon-1").await;
-                let empty = fetch_semantic_edges_meta(&link, "daemon-1").await;
-                let errored = fetch_semantic_edges_meta(&link, "daemon-1").await;
+                let non_empty =
+                    fetch_semantic_edges_meta(&link, "daemon-1", RequestTarget::Session).await;
+                let empty =
+                    fetch_semantic_edges_meta(&link, "daemon-1", RequestTarget::Session).await;
+                let errored =
+                    fetch_semantic_edges_meta(&link, "daemon-1", RequestTarget::Session).await;
                 (non_empty, empty, errored)
             }
         });
@@ -3459,7 +3546,7 @@ mod tests {
         let mut commands = fake.take_commands();
         let task = tokio::spawn({
             let link = Arc::clone(&link);
-            async move { fetch_session_cost(&link, "daemon-1").await }
+            async move { fetch_session_cost(&link, "daemon-1", RequestTarget::Session).await }
         });
         let sent = commands
             .recv()
@@ -3497,7 +3584,7 @@ mod tests {
         hosted.producer = UpdateProducer::new("acp-1", sink);
         hosted.turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
-            cancelled: false,
+            cancellation: CancellationToken::new(),
         });
         let state = Arc::new(Mutex::new(state(Some(hosted))));
         let mut fake = fake_link();
@@ -5480,15 +5567,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_completed_prompt_does_not_settle_on_a_different_connection() {
+        let mut fake = fake_link();
+        let link = Arc::clone(&fake.link);
+        let state = Arc::new(Mutex::new(state(Some(hosted_session()))));
+        let params = json!({"sessionId": "acp-1", "prompt": [{"type": "text", "text": "hello"}]});
+        let admission = admit_prompt(&params, &state).await.unwrap();
+        let mut turn = std::pin::pin!(prompt_turn(json!(3), params, &admission, &link, &state));
+        assert!(futures::poll!(&mut turn).is_pending());
+        fake.expect(|command| {
+            assert!(matches!(command, DaemonCommand::PromptAndWait { .. }));
+            Some(daemon_response("prompt_and_wait", None))
+        })
+        .await;
+        // Deliver the old reply after the replacement session is already ready.
+        fake.reconnect(2);
+        link.open_session_gate(2, || {});
+        let reply = futures::poll!(&mut turn);
+        assert!(
+            fake.commands.try_recv().is_err(),
+            "old turn sent a new request"
+        );
+        let std::task::Poll::Ready(reply) = reply else {
+            panic!("the interrupted turn did not finish");
+        };
+        assert_eq!(reply["error"]["data"]["kind"], "daemon_connection");
+    }
+
+    #[tokio::test]
+    async fn late_reattach_reply_cannot_rebind_or_retry_on_the_next_connection() {
+        let mut fake = fake_link();
+        let link = Arc::clone(&fake.link);
+        let state = Arc::new(Mutex::new(DaemonAcpState {
+            binding: reconnect_binding(),
+            session: Some(hosted_session()),
+            ..DaemonAcpState::default()
+        }));
+        fake.reconnect(2);
+        for (generation, success) in [(2, false), (3, true)] {
+            let mut restore =
+                std::pin::pin!(reattach_session_after_reconnect(&link, &state, generation));
+            assert!(futures::poll!(&mut restore).is_pending());
+            fake.expect(|command| {
+                assert!(matches!(command, DaemonCommand::Attach { .. }));
+                Some(DaemonResponse {
+                    success,
+                    ..daemon_response("attach", Some(json!({ "activeSessionId": "stale" })))
+                })
+            })
+            .await;
+            fake.reconnect(generation + 1);
+            let reply = futures::poll!(&mut restore);
+            assert!(
+                fake.commands.try_recv().is_err(),
+                "unexpected fallback Attach"
+            );
+            assert!(reply.is_ready());
+            let guard = state.lock().await;
+            assert_eq!(guard.binding.active_session_id, "daemon-old");
+            assert_eq!(
+                guard.session.as_ref().unwrap().daemon_active_session_id,
+                "daemon-1"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn reattach_after_reconnect_records_the_daemons_live_active_id() {
         let mut st = state(Some(hosted_session()));
         st.binding = reconnect_binding();
         let state = Arc::new(Mutex::new(st));
         let mut fake = fake_link();
+        fake.reconnect(2);
         let task = tokio::spawn({
             let link = Arc::clone(&fake.link);
             let state = Arc::clone(&state);
-            async move { reattach_session_after_reconnect(&link, &state).await }
+            async move { reattach_session_after_reconnect(&link, &state, 2).await }
         });
         let command = fake
             .expect(|command| match command {
@@ -5524,10 +5678,11 @@ mod tests {
         st.binding = reconnect_binding();
         let state = Arc::new(Mutex::new(st));
         let mut fake = fake_link();
+        fake.reconnect(2);
         let task = tokio::spawn({
             let link = Arc::clone(&fake.link);
             let state = Arc::clone(&state);
-            async move { reattach_session_after_reconnect(&link, &state).await }
+            async move { reattach_session_after_reconnect(&link, &state, 2).await }
         });
         let first = fake
             .expect(|command| match command {

@@ -24,15 +24,12 @@ fn internal_error(id: &Value, details: &str) -> Value {
     )
 }
 
-/// Whether a failure text is the daemon link itself (a closed connection,
-/// a turn cut off mid-request, or a reconnect that exhausted its window):
-/// the boundary reports it as its own `daemon_connection` kind so a host
-/// can tell a dead daemon connection from a generic harness failure and
-/// rebuild the provider when the ACP process exits.
-fn is_daemon_connection_failure(message: &str) -> bool {
-    message.starts_with("the daemon connection")
-        || message.starts_with("the daemon did not send its handshake")
-        || message.starts_with("timed out connecting to the daemon socket")
+/// Classify local wire errors by their source, never by a worker's message.
+fn turn_request_error(id: &Value, error: &anyhow::Error, details: &str) -> Value {
+    if error.is::<crate::daemon_link::DaemonConnectionError>() {
+        return classified_turn_error(id, "daemon_connection", "daemon_connection", details);
+    }
+    turn_failure_error(id, &error.to_string(), details)
 }
 
 /// The failed-prompt reply: the nano-rlm #200 `kind`/`retryable` contract.
@@ -51,21 +48,22 @@ fn is_daemon_connection_failure(message: &str) -> bool {
 fn turn_failure_error(id: &Value, failure: &str, details: &str) -> Value {
     let classification = pa_core::session_engine::error_classify::classify_error_message(failure);
     let context_overflow = pa_ai::utils::overflow::error_message_has_overflow(failure);
-    let daemon_connection = is_daemon_connection_failure(failure);
-    let kind = if daemon_connection {
-        "daemon_connection"
-    } else if context_overflow {
+    let kind = if context_overflow {
         "context_limit"
     } else if classification.is_model_transport() {
         "model_transport"
     } else {
         classification.category
     };
-    let category = if daemon_connection || context_overflow {
+    let category = if context_overflow {
         kind
     } else {
         classification.category
     };
+    classified_turn_error(id, kind, category, details)
+}
+
+fn classified_turn_error(id: &Value, kind: &str, category: &str, details: &str) -> Value {
     jsonrpc::error_response(
         id,
         jsonrpc::INTERNAL_ERROR,
@@ -204,23 +202,19 @@ mod tests {
 
     #[test]
     fn daemon_link_failures_carry_the_daemon_connection_kind() {
-        // The daemon link is its own failure class: a host can tell a dead
-        // supervisor connection (and an unrecoverable reconnect) from a
-        // generic harness failure. It stays non-retryable: a turn cut off
-        // mid-request has an unknown outcome, so a host retry may re-run
-        // side-effecting tools.
-        for failure in [
-            "the daemon connection closed mid-request",
-            "the daemon connection is closed",
-            "the daemon connection could not be re-established: connection refused",
-            "the daemon connection could not re-attach the ACP session: Unknown active session: s",
-            "the daemon did not send its handshake",
-            "timed out connecting to the daemon socket",
-        ] {
-            let data = error_data(failure);
-            assert_eq!(data["kind"], "daemon_connection", "{failure}: {data}");
-            assert_eq!(data["category"], "daemon_connection", "{failure}: {data}");
-            assert_eq!(data["retryable"], false, "{failure}: {data}");
-        }
+        let detail = "the daemon connection closed mid-request";
+        let error = anyhow::Error::new(crate::daemon_link::DaemonConnectionError::LostResponse);
+        let data = turn_request_error(&json!(1), &error, detail);
+        assert_eq!(
+            data["error"]["data"],
+            json!({
+                "details": detail,
+                "kind": "daemon_connection",
+                "category": "daemon_connection",
+                "retryable": false,
+            })
+        );
+        // A worker quoting the exact same text is not a local I/O failure.
+        assert_ne!(error_data(detail)["kind"], "daemon_connection");
     }
 }

@@ -2,9 +2,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use pa_types::daemon::{
     DaemonCommand, DaemonCommandFrameType, DaemonProtocolInfo, DaemonResponse,
@@ -14,9 +14,10 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tokio::time::Instant;
 
 /// Response timeout for session-scoped commands.
-const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The default window a reconnecting link keeps retrying a dead daemon
 /// connection before declaring it unrecoverable (the TUI's daemon-restart
@@ -45,24 +46,35 @@ pub(crate) enum LinkFrame {
     /// previous one closed. The owner restores its attached session state
     /// and calls `open_session_gate` before session-scoped requests are
     /// dispatched again.
-    Reconnected,
+    Reconnected {
+        generation: u64,
+        deadline: Instant,
+    },
 }
 
-/// The transport state of a reconnecting link, read by readiness waits.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum LinkTransportState {
-    Connected,
-    Reconnecting,
+/// The same deadline and backoff survive sockets that close before Attach succeeds.
+#[derive(Clone, Copy, Debug)]
+struct Recovery {
+    generation: u64,
+    deadline: Instant,
+    attempts: u32,
+}
+
+/// Published under the connection lock. Only a restored session accepts normal
+/// commands; a restore may only send on the socket that started it.
+#[derive(Clone, Debug)]
+enum LinkTransportState {
+    Ready(u64),
+    Reconnecting(Recovery),
+    Restoring(Recovery),
     Failed(String),
 }
 
-/// Which readiness gate one exchange waits for before dispatching.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ReadyGate {
-    /// The live transport plus the owner's post-reconnect session restore.
+#[derive(Clone, Copy)]
+pub(crate) enum RequestTarget {
     Session,
-    /// The live transport alone (the owner's own re-attach exchange).
-    Transport,
+    Prompt(u64),
+    Restore(u64),
 }
 
 /// One live socket connection: the writer queue plus the negotiated
@@ -89,23 +101,17 @@ struct Established {
     server_capabilities: Vec<String>,
 }
 
-/// A command execution failure: a close that beat the dispatch never sent
-/// the command (safe to dispatch once on the next live connection), every
-/// other failure is final for the exchange.
-#[derive(Debug)]
-pub(crate) enum DispatchError {
-    ClosedBeforeSend(anyhow::Error),
-    Failed(anyhow::Error),
-}
-
-impl std::fmt::Display for DispatchError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            DispatchError::ClosedBeforeSend(error) | DispatchError::Failed(error) => {
-                std::fmt::Display::fmt(error, formatter)
-            }
-        }
-    }
+/// Only a command rejected before entering the writer can be dispatched later.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DaemonConnectionError {
+    #[error("the daemon connection is closed")]
+    ClosedBeforeSend,
+    #[error("the daemon connection closed mid-request")]
+    LostResponse,
+    #[error("timed out waiting for the daemon response")]
+    ResponseTimeout,
+    #[error("{0}")]
+    Failed(String),
 }
 
 /// A client connection to the supervisor socket: JSONL command envelopes
@@ -123,16 +129,6 @@ pub(crate) struct DaemonLink {
     label: &'static str,
     reconnect: Option<ReconnectPolicy>,
     transport: watch::Sender<LinkTransportState>,
-    /// The owner's post-reconnect session restore gate: closed when the
-    /// connection dies, opened by `open_session_gate` after its re-attach.
-    session_ready: watch::Sender<bool>,
-    generation: AtomicU64,
-    /// The monotonic deadline of the reconnect window currently in flight.
-    reconnect_deadline: StdMutex<Option<Instant>>,
-    /// Connect attempts since the last successful session restore: a daemon
-    /// that accepts and immediately closes still backs off instead of
-    /// spinning.
-    reconnect_attempts: AtomicU32,
 }
 
 fn lock<T>(mutex: &StdMutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -181,21 +177,14 @@ impl DaemonLink {
             next_request_id: AtomicU64::new(0),
             label,
             reconnect,
-            transport: watch::channel(LinkTransportState::Connected).0,
-            session_ready: watch::channel(true).0,
-            generation: AtomicU64::new(1),
-            reconnect_deadline: StdMutex::new(None),
-            reconnect_attempts: AtomicU32::new(0),
+            transport: watch::channel(LinkTransportState::Ready(1)).0,
         }
     }
 
     /// The next event or broadcast frame, in wire order. Responses are
-    /// handed to their waiters on the way, so every event the daemon sent
-    /// before a response is returned before that response resolves. `None`
-    /// once the socket closed: the pending requests fail, and a
-    /// reconnecting link retries inside the reconnect window, returning
-    /// `LinkFrame::Reconnected` once a fresh connection is up. One consumer
-    /// task calls this.
+    /// handed to their waiters in order. On socket loss, pending requests
+    /// fail; a reconnecting link yields `Reconnected` on a fresh socket.
+    /// `None` is terminal. One consumer task calls this.
     pub(crate) async fn next_frame(&self) -> Option<LinkFrame> {
         loop {
             let received = {
@@ -212,35 +201,25 @@ impl DaemonLink {
                 }
                 Some(ReadFrame::Frame(frame)) => return Some(frame),
                 None => {
-                    self.connection_died();
-                    self.reconnect.as_ref()?;
-                    if matches!(*self.transport.borrow(), LinkTransportState::Failed(_)) {
-                        return None;
-                    }
-                    if self.reconnect_now().await {
-                        return Some(LinkFrame::Reconnected);
-                    }
-                    return None;
+                    let recovery = self.connection_died(&mut lock(&self.connection))?;
+                    return self.reconnect_now(recovery).await;
                 }
             }
         }
     }
 
-    /// Send one command envelope and wait for the matching response
-    /// under the session-scoped response timeout.
+    /// Control and cleanup work belongs to the current session. Never queue it
+    /// behind recovery: the host may be closing, cancelling or awaiting EOF.
     pub(crate) async fn request(&self, command: DaemonCommand) -> anyhow::Result<DaemonResponse> {
-        self.exchange(command, Some(REQUEST_TIMEOUT), ReadyGate::Session)
-            .await
+        self.request_on(command, RequestTarget::Session).await
     }
 
-    /// The owner's post-reconnect session restore exchange: waits only for
-    /// the live transport, not for the session gate it is about to open.
-    pub(crate) async fn request_reattach(
+    pub(crate) async fn request_on(
         &self,
         command: DaemonCommand,
+        target: RequestTarget,
     ) -> anyhow::Result<DaemonResponse> {
-        self.exchange(command, Some(REQUEST_TIMEOUT), ReadyGate::Transport)
-            .await
+        self.exchange(&command, Some(REQUEST_TIMEOUT), target).await
     }
 
     /// Whether the linked daemon advertised `capability` in its hello: the
@@ -270,228 +249,149 @@ impl DaemonLink {
     /// liveness bound here, not a timer).
     pub(crate) async fn request_until_close(
         &self,
-        command: DaemonCommand,
+        command: &DaemonCommand,
+        target: RequestTarget,
     ) -> anyhow::Result<DaemonResponse> {
-        self.exchange(command, None, ReadyGate::Session).await
+        self.exchange(command, None, target).await
     }
 
-    /// Wait until a reconnecting link is live and its owner restored the
-    /// attached session (no-op for a one-shot link). Errors once the link
-    /// gave up reconnecting.
-    pub(crate) async fn wait_session_ready(&self) -> anyhow::Result<()> {
-        self.wait_ready(ReadyGate::Session).await
+    /// Only a new prompt waits for recovery. Resolve its active id after this
+    /// wait and check the returned generation again at dispatch.
+    pub(crate) async fn wait_session_ready(&self) -> anyhow::Result<u64> {
+        let mut state = self.transport.subscribe();
+        loop {
+            match &*state.borrow_and_update() {
+                LinkTransportState::Ready(generation) => return Ok(*generation),
+                LinkTransportState::Failed(reason) => {
+                    return Err(DaemonConnectionError::Failed(reason.clone()).into());
+                }
+                LinkTransportState::Restoring(_) | LinkTransportState::Reconnecting(_) => {}
+            }
+            state
+                .changed()
+                .await
+                .map_err(|_| DaemonConnectionError::ClosedBeforeSend)?;
+        }
     }
 
-    /// The reconnect generation of the live connection: a fresh value on
-    /// every successful re-establish, so a stale re-attach cannot reopen
-    /// the gate over a newer connection.
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation.load(Ordering::SeqCst)
-    }
-
-    /// Whether the transport currently holds a live connection.
-    pub(crate) fn transport_connected(&self) -> bool {
-        matches!(*self.transport.borrow(), LinkTransportState::Connected)
-    }
-
-    /// The deadline of the reconnect window in flight, if a reconnect is
-    /// recovering from a closed connection.
-    pub(crate) fn reconnect_deadline(&self) -> Option<Instant> {
-        *lock(&self.reconnect_deadline)
-    }
-
-    /// Why the link stopped serving: the `Failed` reason once a one-shot
-    /// link closed or a reconnecting link exhausted its window.
     pub(crate) fn failure_reason(&self) -> Option<String> {
         match &*self.transport.borrow() {
             LinkTransportState::Failed(reason) => Some(reason.clone()),
-            _ => None,
+            LinkTransportState::Ready(_)
+            | LinkTransportState::Reconnecting(_)
+            | LinkTransportState::Restoring(_) => None,
         }
     }
 
-    /// Open the session gate after the owner restored its session on
-    /// `generation`; a stale generation cannot reopen it. A successful
-    /// restore also starts the next reconnect window fresh.
-    pub(crate) fn open_session_gate(&self, generation: u64) {
-        // The check and the gate open hold the connection lock so a close
-        // racing this restore cannot leave the gate open over a dead or
-        // newer connection.
-        let connection = lock(&self.connection);
-        if self.generation.load(Ordering::SeqCst) != generation || connection.is_none() {
-            return;
-        }
-        *lock(&self.reconnect_deadline) = None;
-        self.reconnect_attempts.store(0, Ordering::SeqCst);
-        self.session_ready.send_replace(true);
+    pub(crate) fn restoring(&self, generation: u64) -> bool {
+        matches!(*self.transport.borrow(), LinkTransportState::Restoring(recovery) if recovery.generation == generation)
     }
 
-    /// Give up on a live connection whose session restore cannot succeed
-    /// (or whose reconnect window expired): every waiting request fails
-    /// with `reason` and the next `next_frame` poll ends.
-    pub(crate) fn fail_reconnect(&self, reason: &str) {
-        {
-            let mut connection = lock(&self.connection);
-            *connection = None;
-            lock(&self.pending).clear();
+    /// Commit the owner's binding and open the gate as one operation. The
+    /// owner already holds its session lock; never await inside `commit`.
+    pub(crate) fn open_session_gate(&self, generation: u64, commit: impl FnOnce()) {
+        let _connection = lock(&self.connection);
+        if self.restoring(generation) {
+            commit();
+            self.transport
+                .send_replace(LinkTransportState::Ready(generation));
         }
+    }
+
+    /// Only the owner of the current, unfinished restore can signal fatal loss.
+    pub(crate) fn fail_reconnect(&self, generation: u64, reason: &str) -> bool {
+        let mut connection = lock(&self.connection);
+        if !self.restoring(generation) {
+            return false;
+        }
+        *connection = None;
+        lock(&self.pending).clear();
         self.transport
             .send_replace(LinkTransportState::Failed(reason.to_string()));
+        true
     }
 
-    /// One exchange: wait for readiness, send the envelope, then wait for
-    /// the answer. A close racing the send never received the command and
-    /// is retried once the link is live again; a request that was sent and
-    /// then lost fails (its outcome is unknown — never replay it).
     async fn exchange(
         &self,
-        command: DaemonCommand,
-        timeout: Option<std::time::Duration>,
-        gate: ReadyGate,
+        command: &DaemonCommand,
+        timeout: Option<Duration>,
+        target: RequestTarget,
     ) -> anyhow::Result<DaemonResponse> {
-        let (id, rx) = loop {
-            self.wait_ready(gate).await?;
-            match self.dispatch(&command) {
-                Ok(dispatched) => break dispatched,
-                Err(DispatchError::ClosedBeforeSend(_)) if self.reconnect.is_some() => {}
-                Err(DispatchError::ClosedBeforeSend(error) | DispatchError::Failed(error)) => {
-                    return Err(error);
-                }
-            }
-        };
+        let (id, rx) = self.dispatch_to(command, target)?;
+        // Once enqueued the outcome is unknown, even if the socket closes
+        // before the response. Never replay the command.
         match timeout {
             Some(timeout) => tokio::time::timeout(timeout, rx).await.map_err(|_| {
                 lock(&self.pending).remove(&id);
-                anyhow::anyhow!("timed out waiting for the daemon response")
+                DaemonConnectionError::ResponseTimeout
             })?,
             None => rx.await,
         }
-        .map_err(|_| anyhow::anyhow!("the daemon connection closed mid-request"))
+        .map_err(|_| DaemonConnectionError::LostResponse.into())
     }
 
-    /// Wait until the link is ready for the chosen gate: a one-shot link
-    /// dispatches immediately (its `dispatch` reports a closed socket).
-    async fn wait_ready(&self, gate: ReadyGate) -> anyhow::Result<()> {
-        if self.reconnect.is_none() {
-            return Ok(());
+    /// Reader EOF and a closed writer retire the same connection once. The
+    /// reader owns reconnect, even when a failed enqueue noticed loss first.
+    fn connection_died(&self, connection: &mut Option<LinkConnection>) -> Option<Recovery> {
+        if connection.take().is_some() {
+            lock(&self.pending).clear();
         }
-        let mut transport = self.transport.subscribe();
-        let mut session_ready = self.session_ready.subscribe();
-        loop {
-            match transport.borrow().clone() {
-                LinkTransportState::Failed(reason) => anyhow::bail!("{reason}"),
-                LinkTransportState::Connected => {
-                    if gate == ReadyGate::Transport || *session_ready.borrow() {
-                        return Ok(());
-                    }
-                }
-                LinkTransportState::Reconnecting => {}
-            }
-            if gate == ReadyGate::Session {
-                tokio::select! {
-                    changed = transport.changed() => {
-                        if changed.is_err() {
-                            anyhow::bail!("the daemon connection is closed");
-                        }
-                    }
-                    changed = session_ready.changed() => {
-                        if changed.is_err() {
-                            anyhow::bail!("the daemon connection is closed");
-                        }
-                    }
-                }
-            } else if transport.changed().await.is_err() {
-                anyhow::bail!("the daemon connection is closed");
-            }
-        }
-    }
-
-    /// Mark the live connection dead: fail in-flight requests, close the
-    /// session gate, and move a reconnecting link to `Reconnecting`.
-    fn connection_died(&self) {
-        let mut connection = lock(&self.connection);
-        if connection.take().is_none() {
-            return;
-        }
-        lock(&self.pending).clear();
-        if self.reconnect.is_some() {
-            self.begin_reconnect_window();
-        } else {
-            self.transport.send_replace(LinkTransportState::Failed(
-                "the daemon connection is closed".to_string(),
-            ));
-        }
-    }
-
-    /// Close the session gate and arm the (single) reconnect deadline.
-    fn begin_reconnect_window(&self) {
-        let window = self
-            .reconnect
-            .as_ref()
-            .map_or(RECONNECT_WINDOW, |policy| policy.window);
-        let mut deadline = lock(&self.reconnect_deadline);
-        if deadline.is_none() {
-            *deadline = Some(Instant::now() + window);
-        }
-        drop(deadline);
-        self.session_ready.send_replace(false);
-        self.transport
-            .send_replace(LinkTransportState::Reconnecting);
-    }
-
-    /// Retry the socket with backoff until a fresh connection is up or
-    /// the reconnect window expires.
-    async fn reconnect_now(&self) -> bool {
         let Some(policy) = &self.reconnect else {
-            return false;
+            self.transport.send_replace(LinkTransportState::Failed(
+                DaemonConnectionError::ClosedBeforeSend.to_string(),
+            ));
+            return None;
         };
-        loop {
-            let deadline =
-                lock(&self.reconnect_deadline).unwrap_or_else(|| Instant::now() + policy.window);
-            let attempt = self.reconnect_attempts.fetch_add(1, Ordering::SeqCst);
-            if attempt > 0 {
-                if Instant::now() >= deadline {
-                    self.fail_reconnect(
-                        "the daemon connection could not be re-established before the reconnect window expired",
-                    );
-                    return false;
+        let recovery = match *self.transport.borrow() {
+            LinkTransportState::Ready(generation) => Recovery {
+                generation,
+                deadline: Instant::now() + policy.window,
+                attempts: 0,
+            },
+            LinkTransportState::Restoring(recovery) => recovery,
+            LinkTransportState::Reconnecting(recovery) => return Some(recovery),
+            LinkTransportState::Failed(_) => return None,
+        };
+        self.transport
+            .send_replace(LinkTransportState::Reconnecting(recovery));
+        Some(recovery)
+    }
+
+    /// A single window covers backoff, connect, handshake and session restore.
+    async fn reconnect_now(&self, mut recovery: Recovery) -> Option<LinkFrame> {
+        let policy = self.reconnect.as_ref()?;
+        let deadline = recovery.deadline;
+        let connect = async {
+            loop {
+                if recovery.attempts > 0 {
+                    tokio::time::sleep(backoff_for(recovery.attempts)).await;
                 }
-                let delay =
-                    backoff_for(attempt).min(deadline.saturating_duration_since(Instant::now()));
-                tokio::time::sleep(delay).await;
-            }
-            if Instant::now() >= deadline {
-                self.fail_reconnect(
-                    "the daemon connection could not be re-established before the reconnect window expired",
-                );
-                return false;
-            }
-            match establish(&policy.socket_path).await {
-                Ok(established) => {
-                    self.generation.fetch_add(1, Ordering::SeqCst);
-                    {
-                        let mut connection = lock(&self.connection);
-                        *connection = Some(LinkConnection {
-                            writer: established.writer,
-                            protocol_version: established.protocol_version,
-                            server_capabilities: established.server_capabilities,
-                        });
-                    }
-                    *self.frames.lock().await = Some(established.frames);
-                    self.transport.send_replace(LinkTransportState::Connected);
-                    return true;
-                }
-                Err(error) => {
-                    let deadline = lock(&self.reconnect_deadline)
-                        .unwrap_or_else(|| Instant::now() + policy.window);
-                    if Instant::now() >= deadline {
-                        let reason =
-                            format!("the daemon connection could not be re-established: {error:#}");
-                        self.fail_reconnect(&reason);
-                        return false;
-                    }
+                recovery.attempts += 1;
+                if let Ok(established) = establish(&policy.socket_path).await {
+                    break established;
                 }
             }
-        }
+        };
+        let Ok(established) = tokio::time::timeout_at(deadline, connect).await else {
+            self.transport.send_replace(LinkTransportState::Failed(
+                "the daemon connection could not be re-established before the reconnect window expired".to_string(),
+            ));
+            return None;
+        };
+        *self.frames.lock().await = Some(established.frames);
+        let mut connection = lock(&self.connection);
+        *connection = Some(LinkConnection {
+            writer: established.writer,
+            protocol_version: established.protocol_version,
+            server_capabilities: established.server_capabilities,
+        });
+        recovery.generation += 1;
+        self.transport
+            .send_replace(LinkTransportState::Restoring(recovery));
+        Some(LinkFrame::Reconnected {
+            generation: recovery.generation,
+            deadline,
+        })
     }
 
     /// Register the response slot and queue the envelope on the writer,
@@ -501,19 +401,38 @@ impl DaemonLink {
     pub(crate) fn dispatch(
         &self,
         command: &DaemonCommand,
-    ) -> std::result::Result<(String, oneshot::Receiver<DaemonResponse>), DispatchError> {
+    ) -> anyhow::Result<(String, oneshot::Receiver<DaemonResponse>)> {
+        self.dispatch_to(command, RequestTarget::Session)
+    }
+
+    pub(crate) fn dispatch_to(
+        &self,
+        command: &DaemonCommand,
+        target: RequestTarget,
+    ) -> anyhow::Result<(String, oneshot::Receiver<DaemonResponse>)> {
+        let mut connection = lock(&self.connection);
+        let allowed = match &*self.transport.borrow() {
+            LinkTransportState::Ready(current) => match target {
+                RequestTarget::Session => true,
+                RequestTarget::Prompt(generation) => generation == *current,
+                RequestTarget::Restore(_) => false,
+            },
+            LinkTransportState::Restoring(recovery) => {
+                matches!(target, RequestTarget::Restore(generation) if generation == recovery.generation)
+            }
+            LinkTransportState::Reconnecting(_) => false,
+            LinkTransportState::Failed(reason) => {
+                return Err(DaemonConnectionError::Failed(reason.clone()).into());
+            }
+        };
+        let Some(current) = connection.as_ref().filter(|_| allowed) else {
+            return Err(DaemonConnectionError::ClosedBeforeSend.into());
+        };
         let id = format!(
             "{}-{}",
             self.label,
             self.next_request_id.fetch_add(1, Ordering::SeqCst) + 1
         );
-        let (tx, rx) = oneshot::channel::<DaemonResponse>();
-        let mut connection = lock(&self.connection);
-        let Some(current) = connection.as_ref() else {
-            return Err(DispatchError::ClosedBeforeSend(anyhow::anyhow!(
-                "the daemon connection is closed"
-            )));
-        };
         let envelope = CommandEnvelopeRef {
             frame_type: DaemonCommandFrameType::Command,
             id: &id,
@@ -524,32 +443,15 @@ impl DaemonLink {
             client_id: Some(format!("{}:{}", self.label, std::process::id())),
             command,
         };
-        let line = match serde_json::to_string(&envelope) {
-            Ok(line) => line,
-            Err(error) => return Err(DispatchError::Failed(error.into())),
-        };
-        // Insert and enqueue under the connection lock: a concurrent close
-        // either clears this pending slot or fails the enqueue here, so a
-        // request never parks behind a dead connection.
+        let line = serde_json::to_string(&envelope)?;
+        let (tx, rx) = oneshot::channel();
+        // The gate/generation check, registration and enqueue all hold the
+        // connection lock. A concurrent close cannot strand a pending request.
         lock(&self.pending).insert(id.clone(), tx);
-        let send_failed = connection
-            .as_ref()
-            .is_some_and(|current| current.writer.send(line).is_err());
-        if send_failed {
-            lock(&self.pending).remove(&id);
-            *connection = None;
-            if self.reconnect.is_some() {
-                self.begin_reconnect_window();
-            } else {
-                self.transport.send_replace(LinkTransportState::Failed(
-                    "the daemon connection is closed".to_string(),
-                ));
-            }
-            return Err(DispatchError::ClosedBeforeSend(anyhow::anyhow!(
-                "the daemon connection is closed"
-            )));
+        if current.writer.send(line).is_err() {
+            self.connection_died(&mut connection);
+            return Err(DaemonConnectionError::ClosedBeforeSend.into());
         }
-        drop(connection);
         Ok((id, rx))
     }
 }
@@ -567,7 +469,7 @@ struct CommandEnvelopeRef<'a> {
     command: &'a DaemonCommand,
 }
 
-fn backoff_for(attempt: u32) -> Duration {
+pub(crate) fn backoff_for(attempt: u32) -> Duration {
     let shift = attempt.saturating_sub(1).min(16);
     RECONNECT_INITIAL_BACKOFF
         .saturating_mul(1u32 << shift)
@@ -578,24 +480,31 @@ fn backoff_for(attempt: u32) -> Duration {
 /// the connection's writer and reader tasks.
 async fn establish(socket_path: &Path) -> anyhow::Result<Established> {
     let stream = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
+        Duration::from_secs(3),
         pa_types::platform::transport::connect_transport(socket_path),
     )
     .await
     .map_err(|_| anyhow::anyhow!("timed out connecting to the daemon socket"))??;
     let (reader_half, writer_half) = stream.split();
+    handshake(reader_half, writer_half).await
+}
+
+async fn handshake(
+    reader_half: Box<dyn pa_types::platform::transport::AsyncReadHalf>,
+    writer_half: Box<dyn pa_types::platform::transport::AsyncWriteHalf>,
+) -> anyhow::Result<Established> {
     let (line_tx, mut line_rx) = mpsc::unbounded_channel::<String>();
     let (frame_tx, frame_rx) = mpsc::unbounded_channel::<ReadFrame>();
     let (hello_tx, hello_rx) = oneshot::channel::<Value>();
 
-    tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         let mut writer = writer_half;
         while let Some(mut line) = line_rx.recv().await {
             if crate::framing::write_json_line(&mut writer, &mut line)
                 .await
                 .is_err()
             {
-                break;
+                return;
             }
         }
         let _ = writer.shutdown().await;
@@ -608,9 +517,16 @@ async fn establish(socket_path: &Path) -> anyhow::Result<Established> {
         let mut hello_tx = Some(hello_tx);
         loop {
             line.clear();
-            match reader.read_line(&mut line).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
+            tokio::select! {
+                // Dropping a handshake at the reconnect deadline must also
+                // stop this reader, even if the peer never sends its hello.
+                () = frame_tx.closed() => break,
+                // A broken write half need not be followed by a read EOF.
+                _ = &mut writer_task => break,
+                read = reader.read_line(&mut line) => match read {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
             }
             let Ok(value) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
@@ -646,7 +562,7 @@ async fn establish(socket_path: &Path) -> anyhow::Result<Established> {
         }
     });
 
-    let hello = match tokio::time::timeout(std::time::Duration::from_secs(3), hello_rx).await {
+    let hello = match tokio::time::timeout(Duration::from_secs(3), hello_rx).await {
         Ok(Ok(hello)) => hello,
         Ok(Err(_)) => {
             reader_task.abort();
@@ -715,11 +631,7 @@ pub(crate) mod test_support {
             next_request_id: std::sync::atomic::AtomicU64::new(0),
             label: "acp",
             reconnect: None,
-            transport: watch::channel(LinkTransportState::Connected).0,
-            session_ready: watch::channel(true).0,
-            generation: std::sync::atomic::AtomicU64::new(1),
-            reconnect_deadline: std::sync::Mutex::new(None),
-            reconnect_attempts: std::sync::atomic::AtomicU32::new(0),
+            transport: watch::channel(LinkTransportState::Ready(1)).0,
         });
         FakeLink {
             link,
@@ -734,6 +646,21 @@ pub(crate) mod test_support {
     }
 
     impl FakeLink {
+        /// Swap the writer before the task that owns the last reply resumes.
+        pub(crate) fn reconnect(&mut self, generation: u64) {
+            let (writer, commands) = mpsc::unbounded_channel();
+            let mut connection = lock(&self.link.connection);
+            connection.as_mut().unwrap().writer = writer;
+            self.commands = commands;
+            self.link
+                .transport
+                .send_replace(LinkTransportState::Restoring(Recovery {
+                    generation,
+                    deadline: Instant::now() + RECONNECT_WINDOW,
+                    attempts: 1,
+                }));
+        }
+
         pub(crate) fn take_commands(&mut self) -> mpsc::UnboundedReceiver<String> {
             let (_, replacement) = mpsc::unbounded_channel();
             std::mem::replace(&mut self.commands, replacement)
@@ -743,11 +670,10 @@ pub(crate) mod test_support {
             &mut self,
             respond: impl Fn(DaemonCommand) -> Option<DaemonResponse>,
         ) -> DaemonCommand {
-            let line =
-                tokio::time::timeout(std::time::Duration::from_secs(2), self.commands.recv())
-                    .await
-                    .expect("a command arrives")
-                    .expect("the link stays open");
+            let line = tokio::time::timeout(Duration::from_secs(2), self.commands.recv())
+                .await
+                .expect("a command arrives")
+                .expect("the link stays open");
             let envelope: DaemonCommandEnvelope = serde_json::from_str(&line).unwrap();
             let id = envelope.id.clone();
             if let Some(response) = respond(envelope.command.clone()) {
@@ -918,7 +844,7 @@ mod reconnect_tests {
     async fn reconnecting_link_reconnects_then_waits_for_the_session_gate() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
-        let first = start_test_daemon(socket.clone(), true).await;
+        let first = start_test_daemon(socket.clone(), /*respond*/ true).await;
         let TestDaemonHarness {
             daemon: first_daemon,
             mut received,
@@ -934,8 +860,8 @@ mod reconnect_tests {
             let link = Arc::clone(&link);
             async move {
                 while let Some(frame) = link.next_frame().await {
-                    if matches!(frame, LinkFrame::Reconnected) {
-                        let _ = reconnected_tx.send(());
+                    if let LinkFrame::Reconnected { generation, .. } = frame {
+                        let _ = reconnected_tx.send(generation);
                     }
                 }
             }
@@ -946,49 +872,48 @@ mod reconnect_tests {
         assert_eq!(received.recv().await.as_deref(), Some("list"));
 
         first_daemon.stop().await;
-        let second = start_test_daemon(socket.clone(), true).await;
-        let TestDaemonHarness {
-            daemon: second_daemon,
-            received: mut second_received,
-            connections: mut second_connections,
-        } = second;
-        tokio::time::timeout(Duration::from_secs(5), reconnected.recv())
+        let second = start_test_daemon(socket.clone(), /*respond*/ true).await;
+        let stale = tokio::time::timeout(Duration::from_secs(5), reconnected.recv())
             .await
             .expect("reconnect settles")
             .expect("the link reports the fresh connection");
-        assert_eq!(second_connections.recv().await, Some(1));
-        let generation = link.generation();
-        assert!(generation > 1, "the generation advanced on reconnect");
-
-        // A session-scoped request waits for the owner's re-attach (the
-        // session gate) instead of reaching the fresh daemon early.
-        let pending = tokio::spawn({
-            let link = Arc::clone(&link);
-            async move { link.request(list_command()).await }
-        });
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), second_received.recv())
+        // Restart again before the first restore finished. Its timeout must
+        // not close the third socket or fail the prompt waiting on its gate.
+        second.daemon.stop().await;
+        let TestDaemonHarness {
+            daemon: third_daemon,
+            received: mut third_received,
+            ..
+        } = start_test_daemon(socket, /*respond*/ true).await;
+        let generation = tokio::time::timeout(Duration::from_secs(5), reconnected.recv())
+            .await
+            .expect("second reconnect settles")
+            .expect("next generation");
+        let mut pending = std::pin::pin!(async {
+            let ready = link.wait_session_ready().await?;
+            link.request_until_close(&list_command(), RequestTarget::Prompt(ready))
                 .await
-                .is_err(),
-            "a gated request must not reach the daemon before the session gate opens"
-        );
-        link.open_session_gate(generation);
+        });
+        assert!(futures::poll!(&mut pending).is_pending());
+        assert!(!link.fail_reconnect(stale, "stale restore timeout"));
+        link.open_session_gate(stale, || panic!("stale restore committed"));
+        assert!(futures::poll!(&mut pending).is_pending());
+        link.open_session_gate(generation, || {});
         let response = tokio::time::timeout(Duration::from_secs(5), pending)
             .await
             .expect("request settles")
-            .expect("request task")
             .expect("request succeeds after reconnect");
         assert_eq!(response.data.expect("data")["connection"], 1);
-        assert_eq!(second_received.recv().await.as_deref(), Some("list"));
+        assert_eq!(third_received.recv().await.as_deref(), Some("list"));
         driver.abort();
-        second_daemon.stop().await;
+        third_daemon.stop().await;
     }
 
     #[tokio::test]
     async fn reconnecting_link_fails_an_in_flight_request_without_replaying_it() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
-        let first = start_test_daemon(socket.clone(), false).await;
+        let first = start_test_daemon(socket.clone(), /*respond*/ false).await;
         let TestDaemonHarness {
             daemon: first_daemon,
             mut received,
@@ -1027,7 +952,7 @@ mod reconnect_tests {
             "the daemon connection closed mid-request"
         );
 
-        let second = start_test_daemon(socket.clone(), true).await;
+        let second = start_test_daemon(socket.clone(), /*respond*/ true).await;
         let TestDaemonHarness {
             daemon: second_daemon,
             received: mut second_received,
@@ -1037,14 +962,26 @@ mod reconnect_tests {
             .await
             .expect("reconnect settles")
             .expect("next_frame task");
-        assert!(matches!(frame, Some(LinkFrame::Reconnected)));
+        let Some(LinkFrame::Reconnected { generation, .. }) = frame else {
+            panic!("expected a new connection");
+        };
         assert_eq!(second_connections.recv().await, Some(1));
-        // The command whose outcome was unknown was never replayed.
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), second_received.recv())
+        // A distinct command is a wire-order barrier, not a sleep. The
+        // command whose outcome was unknown must not precede it.
+        link.open_session_gate(generation, || {});
+        let _pending = link
+            .dispatch(&DaemonCommand::GetSessionStats {
+                id: None,
+                active_session_id: "session".to_string(),
+                rest: serde_json::Map::default(),
+            })
+            .expect("dispatch the barrier");
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), second_received.recv())
                 .await
-                .is_err(),
-            "an in-flight request must never be replayed after reconnect"
+                .expect("the barrier arrives")
+                .as_deref(),
+            Some("get_session_stats")
         );
         second_daemon.stop().await;
     }
@@ -1053,7 +990,7 @@ mod reconnect_tests {
     async fn reconnecting_link_fails_after_the_window_with_a_classified_reason() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
-        let first = start_test_daemon(socket.clone(), true).await;
+        let first = start_test_daemon(socket.clone(), /*respond*/ true).await;
         let TestDaemonHarness {
             daemon: first_daemon,
             mut connections,
@@ -1085,11 +1022,32 @@ mod reconnect_tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_writer_retires_pending_requests_even_if_the_reader_stays_open() {
+        let (reader, mut peer_writer) = tokio::io::duplex(256);
+        let (writer, peer_reader) = tokio::io::duplex(256);
+        peer_writer
+            .write_all(b"{\"type\":\"daemon_hello\"}\n")
+            .await
+            .unwrap();
+        let established = handshake(Box::new(reader), Box::new(writer)).await.unwrap();
+        let link = DaemonLink::from_established(established, "acp", None);
+        drop(peer_reader);
+        let (_, reply) = link.dispatch(&list_command()).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), link.next_frame())
+                .await
+                .expect("writer loss must wake the reader")
+                .is_none()
+        );
+        assert!(reply.await.is_err());
+    }
+
     #[tokio::test]
     async fn one_shot_link_keeps_dispatching_closed_after_socket_loss() {
         let dir = tempfile::TempDir::new().expect("tempdir");
         let socket = dir.path().join("daemon.sock");
-        let first = start_test_daemon(socket.clone(), true).await;
+        let first = start_test_daemon(socket.clone(), /*respond*/ true).await;
         let TestDaemonHarness {
             daemon: first_daemon,
             mut connections,

@@ -1,2 +1,2 @@
-- Fixed ACP sessions staying permanently broken after a daemon restart: the ACP transport now reconnects and re-attaches its session so later prompts keep working, an in-flight turn fails with a typed `daemon_connection` error instead of a permanently closed link, and the ACP process exits after the reconnect window so the host can rebuild it.
+- Fixed ACP sessions that stopped working after a daemon restart. New prompts wait for the session to reconnect; a lost in-flight turn reports a non-retryable `daemon_connection` error and is never replayed. Closing the host, cancelling a queued prompt, or closing the session no longer waits for the daemon to return. If recovery times out, ACP exits so the host can restart it.
 
