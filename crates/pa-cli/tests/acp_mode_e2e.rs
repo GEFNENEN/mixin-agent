@@ -3647,32 +3647,27 @@ fn acp_user_bash_maps_to_a_synthetic_tool_call() {
     assert!(end["params"]["update"].get("content").is_none(), "{end}");
 }
 
-#[cfg(unix)]
 #[test]
 fn acp_daemon_attached_close_stop_failure_fences_the_session() {
     let mut client = AcpChild::spawn(
         &["--mode", "acp", "--no-session"],
         &json!({ "engine": "faux", "responses": ["unused"] }),
     );
+    let socket = client.socket.clone();
     let session_id = initialize_and_new_session(&mut client);
-    let probe =
-        pa_types::platform::transport::connect_blocking(&client.socket).expect("daemon socket");
-    let reader = probe.try_clone_box().expect("daemon socket clone");
-    let _ = reader.set_read_timeout(Duration::from_mins(2));
-    let hello = BufReader::new(reader)
-        .lines()
-        .map(|line| {
-            serde_json::from_str::<Value>(&line.expect("daemon line")).expect("daemon JSON")
-        })
-        .find(|frame| frame["type"] == json!("daemon_hello"))
-        .expect("the daemon closed without a hello");
-    let pid = hello["supervisorPid"].as_u64().expect("supervisor pid");
-    drop(probe);
-    let killed = std::process::Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .status()
-        .expect("kill the supervisor");
-    assert!(killed.success(), "the supervisor crash did not run");
+    // Stop the daemon session behind the ACP adapter's back: the daemon link
+    // stays up, so the close's stop fails on the daemon route instead of the
+    // connection, and the ACP process stays alive to fence the bound session.
+    let active_session_id = live_sessions(&socket)[0]["activeSessionId"]
+        .as_str()
+        .expect("the resident daemon session")
+        .to_string();
+    let killed = daemon_request(
+        &socket,
+        "kill-session",
+        &json!({ "type": "kill", "activeSessionId": active_session_id }),
+    );
+    assert_eq!(killed["success"], true, "kill failed: {killed}");
 
     let close = client.request("session/close", &json!({ "sessionId": session_id }));
     let (close_response, _) = client.wait_response(close, TIMEOUT);
@@ -3685,7 +3680,7 @@ fn acp_daemon_attached_close_stop_failure_fences_the_session() {
         .unwrap_or_default()
         .to_string();
     assert!(
-        stop_failure.contains("the daemon connection"),
+        stop_failure.contains("Unknown active session"),
         "the stop error is the fence's message: {stop_failure}"
     );
 
@@ -3718,7 +3713,6 @@ fn acp_daemon_attached_close_stop_failure_fences_the_session() {
     );
     drop(client);
 }
-
 #[test]
 fn acp_daemon_attached_close_holds_the_input_pause_until_the_next_session_new() {
     let mut client = AcpChild::spawn(
