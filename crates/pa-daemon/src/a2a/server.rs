@@ -157,7 +157,9 @@ impl Server {
             match frame {
                 LinkFrame::Event(frame) => self.on_session_event(&frame),
                 LinkFrame::SessionBinding(binding) => self.on_session_binding(&binding),
-                LinkFrame::HeartbeatsChanged => {}
+                // The A2A link is a one-shot connection: it never reconnects,
+                // so `Reconnected` is unreachable here.
+                LinkFrame::HeartbeatsChanged | LinkFrame::Reconnected => {}
             }
         }
     }
@@ -648,7 +650,7 @@ impl Server {
             // Queued under the lock: a cancel that sees the task running
             // sends its stop after this prompt.
             self.link
-                .dispatch(prompt_command(&session, text, admission_id))
+                .dispatch(&prompt_command(&session, text, admission_id))
                 .map_err(|error| error.to_string())?
                 .1
         };
@@ -661,7 +663,7 @@ impl Server {
         // every background-cell notice delivered.
         let quiescent = self
             .link
-            .dispatch(DaemonCommand::WaitForIdle {
+            .dispatch(&DaemonCommand::WaitForIdle {
                 id: None,
                 active_session_id: self.current_session(key),
                 wait_for_rlm_quiescence: Some(true),

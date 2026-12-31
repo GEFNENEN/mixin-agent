@@ -96,7 +96,14 @@ fn run_acp_mode(options: &RunOptions) -> Result<i32, String> {
         .enable_all()
         .build()
         .map_err(|error| error.to_string())?;
-    rt.block_on(acp_mode_main(options))
+    let result = rt.block_on(acp_mode_main(options));
+    // The ACP stdin reader is a blocking read on its own thread: a fatal
+    // exit (an unrecoverable daemon link) returns while the client keeps
+    // stdin open, so a graceful runtime drop would wait on that read
+    // forever. Shut the background pool down instead; the process exits
+    // right after.
+    rt.shutdown_background();
+    result
 }
 
 async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {

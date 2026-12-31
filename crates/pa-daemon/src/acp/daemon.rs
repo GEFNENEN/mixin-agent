@@ -50,6 +50,27 @@ pub struct DaemonAcpOptions {
     pub create: DaemonCommand,
 }
 
+/// Verification seam for the reconnect window in milliseconds
+/// (`PRIME_AGENT_ACP_RECONNECT_WINDOW_MS`), the same test-seam shape as
+/// the daemon's other timing overrides. The product never sets it.
+const RECONNECT_WINDOW_ENV: &str = "PRIME_AGENT_ACP_RECONNECT_WINDOW_MS";
+/// Retry backoff of the post-reconnect session re-attach: first delay and
+/// the doubling cap.
+const REATTACH_INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+const REATTACH_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The reconnect window for the ACP link: the configured override, else
+/// the shared daemon-restart window.
+fn acp_reconnect_window() -> std::time::Duration {
+    std::env::var(RECONNECT_WINDOW_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map_or(
+            crate::daemon_link::RECONNECT_WINDOW,
+            std::time::Duration::from_millis,
+        )
+}
+
 /// The daemon session this connection is bound to: the startup create's,
 /// or the saved session a `session/load` opened. Every `session/new`
 /// binds it.
@@ -161,14 +182,29 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
         }
     });
 
-    let link = Arc::new(DaemonLink::connect(&options.socket_path, "acp").await?);
+    let link = Arc::new(
+        DaemonLink::connect_reconnecting(&options.socket_path, "acp", acp_reconnect_window())
+            .await?,
+    );
     let state = Arc::new(Mutex::new(DaemonAcpState::default()));
+    // The unrecoverable-link signal to the main loop: the consumer and the
+    // reattach task send the reason, the loop exits so the host can rebuild
+    // the provider instead of leaving a permanently closed ACP process.
+    let (fatal_tx, mut fatal_rx) = tokio::sync::watch::channel::<Option<String>>(None);
 
     {
         let link = Arc::clone(&link);
         let state = Arc::clone(&state);
+        let fatal_tx = fatal_tx.clone();
         tokio::spawn(async move {
-            while let Some(frame) = link.next_frame().await {
+            loop {
+                let Some(frame) = link.next_frame().await else {
+                    let reason = link
+                        .failure_reason()
+                        .unwrap_or_else(|| "the daemon connection is closed".to_string());
+                    let _ = fatal_tx.send(Some(reason));
+                    return;
+                };
                 match frame {
                     LinkFrame::Event(frame) => {
                         handle_session_event_frame(&link, &state, &frame).await;
@@ -213,6 +249,17 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
                                 .await;
                         }
                     }
+                    // The link re-established its daemon connection: restore
+                    // the ACP session on a spawned task so this consumer keeps
+                    // resolving the attach response, and user requests wait on
+                    // the link's session gate until the restore opens it.
+                    LinkFrame::Reconnected => {
+                        spawn_session_reattach(
+                            Arc::clone(&link),
+                            Arc::clone(&state),
+                            fatal_tx.clone(),
+                        );
+                    }
                 }
             }
         });
@@ -227,11 +274,20 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
     let mut handlers = tokio::task::JoinSet::new();
     let mut stdin = BufReader::new(tokio::io::stdin());
     let mut input_line = String::new();
+    let mut fatal: Option<String> = None;
     loop {
         input_line.clear();
         tokio::select! {
             biased;
             () = tx.closed() => break,
+            changed = fatal_rx.changed() => {
+                if changed.is_ok() {
+                    if let Some(reason) = fatal_rx.borrow_and_update().clone() {
+                        fatal = Some(reason);
+                        break;
+                    }
+                }
+            }
             read = stdin.read_line(&mut input_line) => match read {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
@@ -330,7 +386,14 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
         while handlers.try_join_next().is_some() {}
     }
 
-    handlers.shutdown().await;
+    if fatal.is_some() {
+        // The link is gone for good: let in-flight prompt handlers answer
+        // their requests with the typed daemon-connection failure before the
+        // process exits, so the host sees both the error and the exit.
+        while handlers.join_next().await.is_some() {}
+    } else {
+        handlers.shutdown().await;
+    }
     // A close frame is reserved synchronously but its stop runs detached.
     // Let it finish before EOF teardown takes the hosted session away.
     wait_for_session_close(&state).await;
@@ -338,6 +401,9 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
     teardown(&link, &state, &binding).await;
     drop(tx);
     let _ = writer.await;
+    if let Some(reason) = fatal {
+        return Err(anyhow::anyhow!("{reason}"));
+    }
     Ok(0)
 }
 
@@ -640,6 +706,136 @@ pub(crate) async fn attach_daemon_session(
         rest: Map::default(),
     })
     .await
+}
+
+/// Restore the ACP connection's bound session after the daemon link
+/// reconnected: attach the current daemon active id (falling back to the
+/// durable session id, which wakes a saved resident session onto a fresh
+/// worker) and record the live `activeSessionId` the daemon reports.
+async fn reattach_session_after_reconnect(
+    link: &Arc<DaemonLink>,
+    state: &Arc<Mutex<DaemonAcpState>>,
+) -> anyhow::Result<()> {
+    let binding = state.lock().await.binding.clone();
+    let active_session_id = attach_daemon_session_after_reconnect(link, &binding).await?;
+    let mut guard = state.lock().await;
+    if guard.binding.session_id == binding.session_id {
+        guard
+            .binding
+            .active_session_id
+            .clone_from(&active_session_id);
+    }
+    if let Some(hosted) = guard.session.as_mut() {
+        if hosted.acp_session_id == binding.session_id {
+            hosted.daemon_active_session_id = active_session_id;
+        }
+    }
+    Ok(())
+}
+
+/// Attach the bound session on the reconnected link and return the daemon's
+/// live `activeSessionId`. The current id is tried first; a resident
+/// session's durable id is the fallback when the worker was gone (the
+/// daemon wakes the saved session). Only a response failure falls through
+/// to the next candidate — a link failure mid-attach waits for the next
+/// reconnect.
+async fn attach_daemon_session_after_reconnect(
+    link: &Arc<DaemonLink>,
+    binding: &DaemonBinding,
+) -> anyhow::Result<String> {
+    let mut candidates = Vec::new();
+    if !binding.active_session_id.is_empty() {
+        candidates.push(binding.active_session_id.clone());
+    }
+    if !binding.session_id.is_empty() && binding.session_id != binding.active_session_id {
+        candidates.push(binding.session_id.clone());
+    }
+    let mut last_error: Option<String> = None;
+    for candidate in candidates {
+        let response = link
+            .request_reattach(DaemonCommand::Attach {
+                id: None,
+                active_session_id: candidate.clone(),
+                client_id: None,
+                capabilities: None,
+                resume_cursor: None,
+                telemetry_disabled: None,
+                recovery_config: None,
+                env: None,
+                launch_env: None,
+                rest: Map::default(),
+            })
+            .await?;
+        if response.success {
+            return Ok(response
+                .data
+                .as_ref()
+                .and_then(|data| data.get("activeSessionId"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map_or(candidate, str::to_string));
+        }
+        last_error = Some(
+            response
+                .error
+                .unwrap_or_else(|| "unknown error".to_string()),
+        );
+        if !link.transport_connected() {
+            break;
+        }
+    }
+    anyhow::bail!(
+        "re-attaching ACP session {} failed: {}",
+        binding.session_id,
+        last_error.unwrap_or_else(|| "no daemon session id".to_string())
+    )
+}
+
+/// Restore the ACP session after the link reconnected: retry the attach
+/// with backoff within the reconnect window, then open the link's session
+/// gate so waiting requests dispatch. An unrecoverable failure fails the
+/// link and reports it to the main loop, which exits the process so the
+/// host can rebuild the provider.
+fn spawn_session_reattach(
+    link: Arc<DaemonLink>,
+    state: Arc<Mutex<DaemonAcpState>>,
+    fatal_tx: tokio::sync::watch::Sender<Option<String>>,
+) {
+    tokio::spawn(async move {
+        let generation = link.generation();
+        let deadline = link
+            .reconnect_deadline()
+            .unwrap_or_else(|| std::time::Instant::now() + crate::daemon_link::RECONNECT_WINDOW);
+        let mut delay = REATTACH_INITIAL_BACKOFF;
+        loop {
+            if link.generation() != generation || !link.transport_connected() {
+                // A newer connection owns the restore (or the link is
+                // reconnecting again): its own reattach task continues.
+                return;
+            }
+            match reattach_session_after_reconnect(&link, &state).await {
+                Ok(()) => {
+                    link.open_session_gate(generation);
+                    return;
+                }
+                Err(error) => {
+                    if link.generation() != generation || !link.transport_connected() {
+                        return;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        let reason = format!(
+                            "the daemon connection could not re-attach the ACP session: {error:#}"
+                        );
+                        link.fail_reconnect(&reason);
+                        let _ = fatal_tx.send(Some(reason));
+                        return;
+                    }
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(REATTACH_BACKOFF_MAX);
+                }
+            }
+        }
+    });
 }
 
 enum FrameOrder {
@@ -1947,6 +2143,12 @@ async fn prompt_turn(
         Ok(admitted) => admitted,
         Err(error) => return prompt_block_error(&id, &error),
     };
+    // A prompt arriving while the daemon link reconnects waits for the
+    // session restore before reading the bound daemon id; a link that gave
+    // up reconnecting is this turn's typed daemon-connection failure.
+    if let Err(error) = link.wait_session_ready().await {
+        return super::turn_failure_error(&id, &error.to_string(), &error.to_string());
+    }
     let Some((hosted_daemon_session_id, producer)) =
         resolve_attached_daemon_session(state, |guard| {
             guard
@@ -5265,5 +5467,112 @@ mod tests {
             "must NOT clobber in-flight concurrent cancel input_pause_key"
         );
         assert!(hosted3.stop_failure.is_none());
+    }
+
+    fn reconnect_binding() -> DaemonBinding {
+        DaemonBinding {
+            active_session_id: "daemon-old".to_string(),
+            session_id: "acp-1".to_string(),
+            cwd: PathBuf::from("/tmp"),
+            client_owned: false,
+            mcp_owner_id: "owner-1".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn reattach_after_reconnect_records_the_daemons_live_active_id() {
+        let mut st = state(Some(hosted_session()));
+        st.binding = reconnect_binding();
+        let state = Arc::new(Mutex::new(st));
+        let mut fake = fake_link();
+        let task = tokio::spawn({
+            let link = Arc::clone(&fake.link);
+            let state = Arc::clone(&state);
+            async move { reattach_session_after_reconnect(&link, &state).await }
+        });
+        let command = fake
+            .expect(|command| match command {
+                DaemonCommand::Attach {
+                    active_session_id, ..
+                } => {
+                    assert_eq!(active_session_id, "daemon-old");
+                    Some(daemon_response(
+                        "attach",
+                        Some(json!({ "activeSessionId": "daemon-new" })),
+                    ))
+                }
+                other => panic!("unexpected command: {other:?}"),
+            })
+            .await;
+        assert!(matches!(command, DaemonCommand::Attach { .. }));
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("reattach settles")
+            .expect("reattach task")
+            .expect("reattach succeeds");
+        let guard = state.lock().await;
+        assert_eq!(guard.binding.active_session_id, "daemon-new");
+        assert_eq!(
+            guard.session.as_ref().unwrap().daemon_active_session_id,
+            "daemon-new"
+        );
+    }
+
+    #[tokio::test]
+    async fn reattach_after_reconnect_falls_back_to_the_durable_session_id() {
+        let mut st = state(Some(hosted_session()));
+        st.binding = reconnect_binding();
+        let state = Arc::new(Mutex::new(st));
+        let mut fake = fake_link();
+        let task = tokio::spawn({
+            let link = Arc::clone(&fake.link);
+            let state = Arc::clone(&state);
+            async move { reattach_session_after_reconnect(&link, &state).await }
+        });
+        let first = fake
+            .expect(|command| match command {
+                DaemonCommand::Attach {
+                    active_session_id, ..
+                } => {
+                    assert_eq!(active_session_id, "daemon-old");
+                    Some(DaemonResponse {
+                        id: None,
+                        command: "attach".to_string(),
+                        success: false,
+                        data: None,
+                        error: Some("Unknown active session: daemon-old".to_string()),
+                        error_info: None,
+                    })
+                }
+                other => panic!("unexpected command: {other:?}"),
+            })
+            .await;
+        assert!(matches!(first, DaemonCommand::Attach { .. }));
+        let second = fake
+            .expect(|command| match command {
+                DaemonCommand::Attach {
+                    active_session_id, ..
+                } => {
+                    assert_eq!(active_session_id, "acp-1");
+                    Some(daemon_response(
+                        "attach",
+                        Some(json!({ "activeSessionId": "daemon-revived" })),
+                    ))
+                }
+                other => panic!("unexpected command: {other:?}"),
+            })
+            .await;
+        assert!(matches!(second, DaemonCommand::Attach { .. }));
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .expect("reattach settles")
+            .expect("reattach task")
+            .expect("the durable id attaches");
+        let guard = state.lock().await;
+        assert_eq!(guard.binding.active_session_id, "daemon-revived");
+        assert_eq!(
+            guard.session.as_ref().unwrap().daemon_active_session_id,
+            "daemon-revived"
+        );
     }
 }
