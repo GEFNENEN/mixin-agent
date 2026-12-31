@@ -1,6 +1,6 @@
 # 当前补丁
 
-基线：`upstream/main` @ `1e2bfc6b20`（`v0.10.10-13-g1e2bfc6b20`，2026-12-24；2026-12-27 merge `6105c0adc8` 合入）
+基线：`upstream/main` @ `f6c49cf454`（`v0.10.10-25-gf6c49cf454`，2026-12-31；2026-12-31 merge `2ba749ecfd` 合入）
 版本：`0.1.2`（与 `Cargo.toml` 一致）；部署构建经 `PRIME_BUILD_VERSION` 注入 `0.1.2+m.g<短 SHA>.<YYYYMMDD>.<HHMMSS>`（UTC），本地构建为 `0.1.2+m.dev`
 补丁数：**61**
 
@@ -39,15 +39,15 @@
 | 48 | perf | Windows 会话信息 sidecar 用 `FILE_ID_INFO` 认证复用（与上游 `shed` 条件合并为 `certifies && !shed && same_file_identity`） | `c56ccd660`（适配 `6105c0adc8`） |
 | 49 | perf | 完整 list 为 passive children/usage family 复用信息 sidecar，并一次性解析迁移路径（合并上游 `read_session_info_backfilled`/`read_rows` 与 sidecar 注释，删除重复 `read_session_info_persisting`） | `dccdadbcb`（适配 `6105c0adc8`） |
 | 50 | feat | 会话摘要暴露运行中的普通 kernel bash 数（不含 persistent shell） | `f464bf8f0` |
-| 51 | feat | 内核重启支持 restore / reset 两种模式（合入上游 #4529 快照 MAC 与 `load_error` 上报） | `42cf64c3f`（适配 `6105c0adc8`） |
+| 51 | feat | 内核重启支持 restore / reset 两种模式（合入上游 #4529 快照 MAC 与 `load_error` 上报） | `42cf64c3f`（适配 `6105c0adc8`、`2ba749ecfd`） |
 | 52 | fix | 内核重启的状态与快照生命周期确定化（临时目录前缀统一为 `mixin-agent-kernel-restore-`） | `4780816df`（适配 `6105c0adc8`） |
 | 53 | fix | 重启模式与快照状态如实上报（含审计记录，合并 manager `restore_failure` 上报） | `068d3dc1c`（适配 `6105c0adc8`） |
 | 54 | fix | 在 cell 的 `rlm` 命名空间暴露 `restart_kernel` | `939cc9b60` |
-| 55 | feat | 无损 fork：只分支会话文件，源 worker 与 kernel 保持运行 | `2b06018f2` |
-| 56 | feat | OpenCode Go 账号目录、配额状态与账号切换（daemon 三命令） | `7d252dd88` |
+| 55 | feat | 无损 fork：只分支会话文件，源 worker 与 kernel 保持运行 | `2b06018f2`（适配 `2ba749ecfd`） |
+| 56 | feat | OpenCode Go 账号目录、配额状态与账号切换（daemon 三命令） | `7d252dd88`（适配 `2ba749ecfd`） |
 | 57 | feat | `get_opencode_go_state` 支持 `includeAllQuotas`，按上限 8 并发批量拉取各账号配额 | `5ea5d7f9d` |
-| 58 | feat | refine 增加项目级 harness store（refine 提示、slash 命令与 runtime/skills 同步调整） | `4e513b7e0` |
-| 59 | feat | daemon 暴露只读的 swarm board 快照（`get_swarm_board`，缺席时不建锁/目录） | `be79860b3` |
+| 58 | feat | refine 增加项目级 harness store（refine 提示、slash 命令与 runtime/skills 同步调整） | `4e513b7e0`（适配 `2ba749ecfd`） |
+| 59 | feat | daemon 暴露只读的 swarm board 快照（`get_swarm_board`，缺席时不建锁/目录） | `be79860b3`（适配 `2ba749ecfd`） |
 | 60 | feat | 前置 system prompt：`PREPEND_SYSTEM.md` 发现与可重复的 `--prepend-system-prompt` | `a9e5bf70a` |
 | 61 | fix | review 请求显式带上会话身份 | `af18d6172` |
 | 62 | feat | review 支持删除失败与未完成的运行 | `80ad5c3a3` |
@@ -56,19 +56,19 @@
 | 65 | feat | review 失败重试与活动尝试取消（含 `format_retries` 设置、失败类型与尝试链） | `7449dff56` |
 | 66 | feat | review 运行绑定到对应 transcript turn（`turnId` / `source_turn_id`） | `bc226b275` |
 | 67 | feat | 会话摘要暴露实时 `reviewing` 标志（侧栏扫描行） | `584d86981` |
-| 68 | feat | provider 响应头白名单与 `responseModel` 透传（Codex HTTP/WS 与 Responses） | `720b14423e` |
+| 68 | feat | provider 响应头白名单与 `responseModel` 透传（Codex HTTP/WS 与 Responses） | `720b14423e`（适配 `2ba749ecfd`） |
 | 69 | fix | 创建会话固定模型与思考档位，不随后续全局默认切换漂移 | `c093939ec7` |
-| 70 | feat | 原生 review 会话账本 v2 与手动 audit（隐藏 review child runner、manual review 解耦与 prose 语言、Fix 生命周期、分块 audit、status-free findings） | `7473ed316e` |
+| 70 | feat | 原生 review 会话账本 v2 与手动 audit（隐藏 review child runner、manual review 解耦与 prose 语言、Fix 生命周期、分块 audit、status-free findings） | `7473ed316e`（适配 `2ba749ecfd`） |
 | 71 | feat | 自动 last-turn review、Fix 目标验证与 per-session 覆盖（含输出预算/重试/语言、audit 时长/重试状态） | `35ce2ea9a6` |
-| 72 | feat | refine harness 条目计数/历史与项目级 store 补充 | `5395c75850` |
-| 73 | feat | RLM 子代理当前展示状态暴露 | `0702add790` |
-| 74 | feat | 会话存储扫描/清理与子代理清理（含 cleanup-hours 覆盖） | `88f75f2598` |
+| 72 | feat | refine harness 条目计数/历史与项目级 store 补充 | `5395c75850`（适配 `2ba749ecfd`） |
+| 73 | feat | RLM 子代理当前展示状态暴露 | `0702add790`（适配 `2ba749ecfd`） |
+| 74 | feat | 会话存储扫描/清理与子代理清理（含 cleanup-hours 覆盖） | `88f75f2598`（适配 `2ba749ecfd`） |
 | 75 | fix | 技能引用忽略 blockquote | `27a2e3c43e` |
-| 76 | feat | ChatGPT 订阅登录、provider sign-in 尝试/状态/登出 RPC 与连接级 provider 用量 | `1e17e975f1` |
+| 76 | feat | ChatGPT 订阅登录、provider sign-in 尝试/状态/登出 RPC 与连接级 provider 用量 | `1e17e975f1`（适配 `2ba749ecfd`） |
 | 77 | feat | 构建版本戳改为 `PRIME_BUILD_VERSION` 注入（`<version>+m.g<短 SHA>.<UTC>`） | `d2eb5ba844` |
 | 78 | feat | release channel 切到本仓库 GitHub Releases（稳定通道），移除 nightly/beta 与 `updateChannel` | `c632442855` |
 | 79 | chore | 移除旧 TypeScript 升级兼容打包 | `d4c761806a` |
-| 80 | chore | 产品身份统一为 Mixin Agent（二进制、目录、文案；保留 wire 例外） | `8e0327f5a9` |
+| 80 | chore | 产品身份统一为 Mixin Agent（二进制、目录、文案；保留 wire 例外） | `8e0327f5a9`（适配 `2ba749ecfd`） |
 
 ## 合并记录
 
@@ -77,3 +77,6 @@
 - 改名债清理：`install.rs` build-id 测试路径恢复 `mixin-agent`；`snapshot.rs` 临时目录前缀、`snapshot_mac.rs` `DOMAIN_TAG`、`npm.rs` 夹具名统一为 Mixin Agent；`resources/mod.rs` 新增 prompt 冲突测试改用 `CONFIG_DIR_NAME` 扁平目录；`pa-tui` 文案/README/share 临时目录及 `rpc/session/tests.rs` 合并后字段同步。
 - 行尾：先以 `d6b50f067d` 只做 5 个冲突文件的 CRLF→LF 归一；其余 62 个 CRLF 文件（含 `vendor/crossterm` 等）未扩大范围，留待单独治理。
 - 未列入补丁表的 fork 提交：`6fba5d527e`（unix 测试构建/契约修复）、`e87508fe5c`（unix cfg/clippy）、`c704935b5e`（CI 契约修复）等属测试/CI/发布工程修复，release 提交（`d7d7dbabfe` 等）也不计入产品补丁。
+- 2026-12-31：合入 `upstream/main` @ `f6c49cf454`（`v0.10.10-25-gf6c49cf454`，12 个提交，`1e2bfc6b20..f6c49cf454`，merge commit `2ba749ecfd`）。
+- 本次冲突处理：`protocol.rs` 按上游 `command_type_names!` 宏重构并保留全部 fork 命令（含 #51/#55/#56/#59/#70/#72/#74/#76 等）；`refinement/mod.rs` 与 `harness_digest.rs` 将 #58 的项目级 harness 层接入上游 `FileReadCache` 缓存与代数指纹（Project 独立缓存、save 时同步失效）；`settings/storage.rs` 保留 `pa_types::platform::dirs::CONFIG_DIR_NAME` 并接入上游 `FileReadCache`；`saved_session_commands.rs` 保留 #73 的 `activity` / `isSessionActive` 并改用上游 summary 辅助函数；`rlm_children.rs` 将 #73 的实时活动时间适配为上游新字段名 `last_activity_at_ms`；Python `harness.py` / `mcp_base.py` 的 `_agent_dir` 并入上游新 `paths.py` 且保持 `~/.mixin-agent`；`refinement/executor.rs` 为上游新测试夹具补 `response_headers: None`。
+- 行尾与品牌：未新增 CRLF（`vendor/crossterm` 保持 CRLF，其余改动文件保持 LF）；上游新增改动未引入新的用户可见 Prime Agent 文案。

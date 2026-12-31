@@ -341,6 +341,7 @@ fn assistant_markers_skip_tool_call_messages() {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     };
     let rows = render_assistant(
         &plain,
@@ -350,6 +351,8 @@ fn assistant_markers_skip_tool_call_messages() {
         60,
         false,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     assert!(crate::osc133::row_markers(&rows[0]).start);
     assert!(crate::osc133::row_markers(rows.last().unwrap()).end);
@@ -360,6 +363,7 @@ fn assistant_markers_skip_tool_call_messages() {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     };
     let rows = render_assistant(
         &with_tools,
@@ -369,6 +373,8 @@ fn assistant_markers_skip_tool_call_messages() {
         60,
         false,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     assert_eq!(crate::osc133::row_markers(&rows[0]), RowMarkers::default());
 }
@@ -385,6 +391,7 @@ fn code_block_indent_rides_the_render_calls() {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     };
     let strip_markers = |row: &str| {
         row.replace(crate::osc133::ZONE_END_PREFIX, "")
@@ -400,6 +407,8 @@ fn code_block_indent_rides_the_render_calls() {
         60,
         false,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     let flat: Vec<String> = rows
         .iter()
@@ -419,6 +428,8 @@ fn code_block_indent_rides_the_render_calls() {
         60,
         false,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     let flat: Vec<String> = rows
         .iter()
@@ -474,6 +485,7 @@ fn assistant_error_row_and_spacers() {
         streaming: false,
         error: Some("Error: request failed after retries".into()),
         aborted: false,
+        ..Default::default()
     };
     let rows = render_assistant(
         &message,
@@ -483,6 +495,8 @@ fn assistant_error_row_and_spacers() {
         60,
         false,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     let flat: Vec<String> = rows
         .iter()
@@ -502,6 +516,7 @@ fn assistant_error_row_and_spacers() {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     };
     let rows = render_assistant(
         &message,
@@ -511,6 +526,8 @@ fn assistant_error_row_and_spacers() {
         60,
         true,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     assert_eq!(rows.last().unwrap().len(), 0, "trailing spacer");
     let message = AssistantMessage {
@@ -519,6 +536,7 @@ fn assistant_error_row_and_spacers() {
         streaming: false,
         error: None,
         aborted: false,
+        ..Default::default()
     };
     let rows = render_assistant(
         &message,
@@ -528,6 +546,8 @@ fn assistant_error_row_and_spacers() {
         60,
         true,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     assert!(rows.is_empty(), "got: {rows:?}");
 }
@@ -544,6 +564,7 @@ fn login_recovery_error_renders_one_merged_inline_line() {
         streaming: false,
         error: Some("Auth failed. \n\nRun /login to update credentials.".into()),
         aborted: false,
+        ..Default::default()
     };
     for detail in [Detail::Overview, Detail::Details, Detail::All] {
         let rows = render_assistant(
@@ -554,6 +575,8 @@ fn login_recovery_error_renders_one_merged_inline_line() {
             60,
             false,
             &mut crate::markdown::MarkdownBlockCache::default(),
+            false,
+            None,
         );
         assert_eq!(
             rows,
@@ -588,6 +611,7 @@ fn login_recovery_merges_the_exact_daemon_error_wording() {
                 .into(),
         ),
         aborted: false,
+    ..Default::default()
     };
     let merged = "Authentication failed for \"prime-inference\". Credentials may have expired or network is unavailable. · Run /login to update credentials.";
     let rows = render_assistant(
@@ -598,6 +622,8 @@ fn login_recovery_merges_the_exact_daemon_error_wording() {
         140,
         false,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     assert_eq!(
         rows,
@@ -620,6 +646,8 @@ fn login_recovery_merges_the_exact_daemon_error_wording() {
         60,
         false,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     let flat: Vec<String> = rows
         .iter()
@@ -658,6 +686,7 @@ fn login_recovery_fallthroughs_keep_the_normal_error_rows() {
                 streaming: false,
                 error: Some(error.to_string()),
                 aborted: false,
+                ..Default::default()
             },
             detail,
             &theme,
@@ -665,6 +694,8 @@ fn login_recovery_fallthroughs_keep_the_normal_error_rows() {
             60,
             false,
             &mut crate::markdown::MarkdownBlockCache::default(),
+            false,
+            None,
         )
     };
     assert_eq!(
@@ -732,6 +763,7 @@ fn aborted_assistant_message_renders_the_red_abort_row() {
         streaming: false,
         error: Some("Operation aborted".into()),
         aborted: true,
+        ..Default::default()
     };
     let rows = render_assistant(
         &message,
@@ -741,6 +773,8 @@ fn aborted_assistant_message_renders_the_red_abort_row() {
         60,
         true,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     let abort_row_index = rows
         .iter()
@@ -780,6 +814,7 @@ fn aborted_assistant_message_renders_the_red_abort_row() {
         streaming: false,
         error: Some("aborted by the user".into()),
         aborted: true,
+        ..Default::default()
     };
     let rows = render_assistant(
         &message,
@@ -789,6 +824,8 @@ fn aborted_assistant_message_renders_the_red_abort_row() {
         60,
         false,
         &mut crate::markdown::MarkdownBlockCache::default(),
+        false,
+        None,
     );
     assert!(
         rows.iter().any(|line| {
@@ -887,5 +924,319 @@ fn live_abort_text_matches_ts() {
     assert_eq!(
         live_abort_text(2, Some(65)),
         "Aborted after 2 retry attempts \u{00b7} 1m 05s"
+    );
+}
+
+/// The `` ```mermaid `` fence is only Unicode-rendered in assistant text
+/// blocks. These tests pin the mode + streaming + width contract and the
+/// thinking / unsupported fallback.
+mod mermaid_rendering {
+    use super::*;
+    use crate::chat::assistant_row_count_with_style;
+    use crate::chat::render_assistant_with_style;
+    use crate::markdown::{MarkdownStyle, MermaidMode};
+
+    const FLOW: &str = "```mermaid\nflowchart TB\nA[\"alpha\"] --> B[\"beta\"]\n```";
+    const STATE: &str = "```mermaid\nstateDiagram-v2\n[*] --> entry\nentry --> done\n```";
+    const SEQUENCE: &str = "```mermaid\nsequenceDiagram\nA->>B: ping\n```";
+
+    fn text_block(src: &str) -> AssistantMessage {
+        AssistantMessage {
+            blocks: vec![MessageBlock::Text(src.to_string())],
+            has_tool_calls: false,
+            streaming: false,
+            error: None,
+            aborted: false,
+            ..Default::default()
+        }
+    }
+
+    fn style(mode: MermaidMode) -> MarkdownStyle {
+        let mut md = MarkdownStyle::from_theme(&theme());
+        md.mermaid_mode = mode;
+        md
+    }
+
+    fn render(message: &AssistantMessage, mode: MermaidMode, width: usize) -> Vec<Vec<Span>> {
+        let mut md = style(mode);
+        md.message_streaming = message.streaming;
+        render_assistant_with_style(
+            message,
+            Detail::Overview,
+            &theme(),
+            &md,
+            width,
+            false,
+            &mut crate::markdown::MarkdownBlockCache::default(),
+            false,
+            None,
+        )
+    }
+
+    fn row_text(rows: &[Vec<Span>]) -> String {
+        rows.iter()
+            .map(|row| row.iter().map(|s| s.content.as_str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// `flowchart` renders as a Unicode box diagram: the painted rows
+    /// carry the declaration labels, never the raw `A["alpha"] --> B`
+    /// source line.
+    #[test]
+    fn flowchart_renders_as_a_box_diagram() {
+        let msg = text_block(FLOW);
+        let rows = render(&msg, MermaidMode::Streaming, 60);
+        let text = row_text(&rows);
+        assert!(text.contains("alpha"), "{text}");
+        assert!(text.contains("beta"), "{text}");
+        assert!(
+            !text.contains("A[\"alpha\"] --> B"),
+            "raw source leaked:\n{text}"
+        );
+    }
+
+    /// `stateDiagram-v2` renders the same way (same parser + block
+    /// renderer): the state ids appear, the source does not.
+    #[test]
+    fn state_diagram_renders_as_a_box_diagram() {
+        let msg = text_block(STATE);
+        let rows = render(&msg, MermaidMode::Streaming, 60);
+        let text = row_text(&rows);
+        assert!(text.contains("entry"), "{text}");
+        assert!(text.contains("done"), "{text}");
+        assert!(
+            !text.contains("entry --> done"),
+            "raw source leaked:\n{text}"
+        );
+    }
+
+    /// `off`: every fence stays a raw code block.
+    #[test]
+    fn off_keeps_the_raw_code_block() {
+        let msg = text_block(FLOW);
+        let rows = render(&msg, MermaidMode::Off, 60);
+        let text = row_text(&rows);
+        assert!(text.contains("flowchart TB"), "{text}");
+        assert!(text.contains("A[\"alpha\"] --> B[\"beta\"]"), "{text}");
+    }
+
+    /// `final`: raw while streaming, Unicode diagram once the message
+    /// settles. The row count follows the paint in both phases.
+    #[test]
+    fn final_waits_for_the_message_to_settle() {
+        let mut msg = text_block(FLOW);
+        msg.streaming = true;
+        let streaming_rows = render(&msg, MermaidMode::Final, 60);
+        let streaming_text = row_text(&streaming_rows);
+        assert!(streaming_text.contains("flowchart TB"), "{streaming_text}");
+
+        msg.streaming = false;
+        let settled_rows = render(&msg, MermaidMode::Final, 60);
+        let settled_text = row_text(&settled_rows);
+        assert!(!settled_text.contains("flowchart TB"), "{settled_text}");
+        assert!(settled_text.contains("alpha"), "{settled_text}");
+
+        // Row count mirrors render on both sides of the transition.
+        let cache = crate::markdown::MarkdownBlockCache::default();
+        let mut streaming_md = style(MermaidMode::Final);
+        streaming_md.message_streaming = true;
+        let streaming_count = assistant_row_count_with_style(
+            &{
+                let mut m = msg.clone();
+                m.streaming = true;
+                m
+            },
+            Detail::Overview,
+            &theme(),
+            &streaming_md,
+            60,
+            false,
+            &cache,
+            false,
+            None,
+        );
+        assert_eq!(streaming_count, streaming_rows.len());
+        let settled_count = assistant_row_count_with_style(
+            &msg,
+            Detail::Overview,
+            &theme(),
+            &style(MermaidMode::Final),
+            60,
+            false,
+            &cache,
+            false,
+            None,
+        );
+        assert_eq!(settled_count, settled_rows.len());
+    }
+
+    /// `streaming`: a complete fence renders as a diagram even while
+    /// the message is still streaming.
+    #[test]
+    fn streaming_renders_the_diagram_mid_stream() {
+        let mut msg = text_block(FLOW);
+        msg.streaming = true;
+        let rows = render(&msg, MermaidMode::Streaming, 60);
+        let text = row_text(&rows);
+        assert!(text.contains("alpha"), "{text}");
+        assert!(!text.contains("flowchart TB"), "{text}");
+    }
+
+    /// Exact-width fit on the chat mermaid seam: `max_line_width ==
+    /// width` renders the diagram; one column narrower falls back so
+    /// the box borders never wrap into gibberish.
+    #[test]
+    fn exact_width_boundary_draws_the_last_fitting_column() {
+        let src = "flowchart TB\nA[\"alpha\"] --> B[\"beta\"]\n";
+        let probe = crate::factory_view::mermaid::chat_mermaid_lines(&theme(), src, 200)
+            .expect("diagram parses + fits at width 200");
+        let diagram_width = probe
+            .iter()
+            .map(|line| crate::width::line_width(line))
+            .max()
+            .unwrap_or(0);
+        assert!(diagram_width > 0);
+        assert!(
+            crate::factory_view::mermaid::chat_mermaid_lines(&theme(), src, diagram_width)
+                .is_some(),
+            "exact fit must render"
+        );
+        assert!(
+            crate::factory_view::mermaid::chat_mermaid_lines(
+                &theme(),
+                src,
+                diagram_width.saturating_sub(1)
+            )
+            .is_none(),
+            "one column narrower must fall back"
+        );
+    }
+
+    /// An unsupported diagram type keeps the raw code block in chat
+    /// (the factory view's `[mermaid ... not rendered]` placeholder is
+    /// a Factory-only affordance).
+    #[test]
+    fn unsupported_sequence_diagram_falls_back_to_raw_code() {
+        let msg = text_block(SEQUENCE);
+        let rows = render(&msg, MermaidMode::Streaming, 60);
+        let text = row_text(&rows);
+        assert!(text.contains("sequenceDiagram"), "{text}");
+        assert!(!text.contains("not rendered"), "{text}");
+    }
+
+    /// A mermaid fence inside a thinking block stays a (dim) raw code
+    /// block: thinking never opts into mermaid rendering.
+    #[test]
+    fn thinking_block_keeps_the_raw_code_block() {
+        let msg = AssistantMessage {
+            blocks: vec![MessageBlock::Thinking(FLOW.to_string())],
+            has_tool_calls: false,
+            streaming: false,
+            error: None,
+            aborted: false,
+            ..Default::default()
+        };
+        let rows = render_assistant_with_style(
+            &msg,
+            Detail::Details,
+            &theme(),
+            &style(MermaidMode::Streaming),
+            60,
+            false,
+            &mut crate::markdown::MarkdownBlockCache::default(),
+            false,
+            None,
+        );
+        let text = row_text(&rows);
+        assert!(text.contains("flowchart TB"), "{text}");
+        assert!(
+            !text.contains("┌"),
+            "diagram box leaked into thinking:\n{text}"
+        );
+    }
+}
+
+/// A live `/settings` toggle updates `view.mermaid_mode` and the next
+/// frame re-paints: the chat flips from the raw code block to the
+/// Unicode diagram without the view being rebuilt. The test drives the
+/// flip the way the settings handler does (`view.mermaid_mode = mode`)
+/// and re-renders the same assistant message through the public render
+/// seam, so it exercises the same observable path.
+#[test]
+fn live_mermaid_mode_flip_repaints_the_chat_diagram() {
+    use crate::markdown::{MarkdownBlockCache, MarkdownStyle, MermaidMode};
+    use crate::view::AgentView;
+
+    let mut view = AgentView::new(theme());
+    // The startup default is `streaming` (ClientSettings fallback).
+    assert_eq!(view.mermaid_mode, MermaidMode::Streaming);
+
+    let message = AssistantMessage {
+        blocks: vec![MessageBlock::Text(
+            "```mermaid\nflowchart TB\nA[\"alpha\"] --> B[\"beta\"]\n```".to_string(),
+        )],
+        has_tool_calls: false,
+        streaming: false,
+        error: None,
+        aborted: false,
+        ..Default::default()
+    };
+    let render = |view: &AgentView, cache: &mut MarkdownBlockCache| -> String {
+        let mut md = MarkdownStyle::from_theme(&view.theme);
+        md.mermaid_mode = view.mermaid_mode;
+        md.message_streaming = message.streaming;
+        let rows = render_assistant_with_style(
+            &message,
+            Detail::Overview,
+            &view.theme,
+            &md,
+            60,
+            false,
+            cache,
+            false,
+            None,
+        );
+        rows.iter()
+            .map(|row| row.iter().map(|s| s.content.as_str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            )
+    };
+
+    let mut cache = MarkdownBlockCache::default();
+    let diagram_text = render(&view, &mut cache);
+    assert!(diagram_text.contains("alpha"), "{diagram_text}");
+    assert!(!diagram_text.contains("flowchart TB"), "{diagram_text}");
+
+    // The settings handler sets `view.mermaid_mode` and marks the view
+    // dirty: the next render picks up the new mode.
+    view.mermaid_mode = MermaidMode::Off;
+    let raw_text = render(&view, &mut MarkdownBlockCache::default());
+    assert!(raw_text.contains("flowchart TB"), "{raw_text}");
+    assert!(
+        !raw_text.contains("┌"),
+        "diagram box should be gone:
+{raw_text}"
+    );
+}
+
+/// `MermaidMode::from_wire_name` maps the three persisted wire values
+/// and folds everything else to the `streaming` default.
+#[test]
+fn mermaid_mode_wire_names_round_trip() {
+    use crate::markdown::MermaidMode;
+    assert_eq!(MermaidMode::from_wire_name("off"), MermaidMode::Off);
+    assert_eq!(MermaidMode::from_wire_name("final"), MermaidMode::Final);
+    assert_eq!(
+        MermaidMode::from_wire_name("streaming"),
+        MermaidMode::Streaming
+    );
+    assert_eq!(MermaidMode::from_wire_name(""), MermaidMode::Streaming);
+    assert_eq!(
+        MermaidMode::from_wire_name("unknown"),
+        MermaidMode::Streaming
     );
 }

@@ -11,7 +11,8 @@ use super::{
 use pa_core::platform::{file_change_time, file_identity};
 
 /// The durable metadata the daemon list surfaces for one session file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SessionInfo {
     pub path: PathBuf,
     pub id: String,

@@ -8,7 +8,15 @@ use crate::chrome::render_splash;
 use crate::Line;
 
 /// Inputs shared by local entry caches and cross-view handoffs.
-pub(super) type LayoutOptions = (crate::theme::Theme, String, bool, bool, Option<url::Url>);
+pub(super) type LayoutOptions = (
+    crate::theme::Theme,
+    String,
+    bool,
+    bool,
+    Option<url::Url>,
+    crate::markdown::MermaidMode,
+    Option<u64>,
+);
 
 #[cfg(test)]
 thread_local! {
@@ -340,8 +348,17 @@ impl AgentView {
             self.show_images,
             crate::image_component::fullscreen_image_fallback_active(),
             url::Url::from_directory_path(&self.chrome.cwd).ok(),
+            self.mermaid_mode,
+            self.chrome.context.map(|context| context.context_window),
         );
-        if self.layout_width != width || self.layout_options.as_ref() != Some(&options) {
+        // Width-only changes invalidate the width-shaped row caches (entry heights, entry
+        // layout) but not the markdown block cache: `BlockKey` already includes the width,
+        // so an oscillating or temporarily-narrow pane re-reads its old hits from the cache
+        // instead of re-laying every settled block. Theme, indent, image fallback, and
+        // link-base changes affect the markdown output itself, so those still wipe it.
+        let width_changed = self.layout_width != width;
+        let options_changed = self.layout_options.as_ref() != Some(&options);
+        if width_changed || options_changed {
             self.entry_heights.clear();
             self.layout_width = width;
             self.layout_options = Some(options);
@@ -355,7 +372,9 @@ impl AgentView {
                     .iter_mut()
                     .for_each(|slot| *slot = [None, None, None]);
             }
-            self.md_caches.borrow_mut().clear();
+            if options_changed {
+                self.md_caches.borrow_mut().clear();
+            }
         }
         self.entry_layout
             .resize_with(self.chat.len(), || [None, None, None]);
