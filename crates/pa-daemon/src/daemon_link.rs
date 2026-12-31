@@ -117,6 +117,13 @@ pub(crate) enum DaemonConnectionError {
 /// A client connection to the supervisor socket: JSONL command envelopes
 /// out, responses matched by id, session events forwarded raw.
 pub(crate) struct DaemonLink {
+    shared: Arc<LinkState>,
+    /// A load or re-host owns subscriptions on one socket only. Its nested
+    /// requests, including cleanup, must never escape to a new connection.
+    session_generation: Option<u64>,
+}
+
+struct LinkState {
     /// The live connection; `None` while the link is closed or
     /// reconnecting. The pending map is cleared under this lock so a
     /// request racing the close can never park unnoticed.
@@ -166,19 +173,40 @@ impl DaemonLink {
         label: &'static str,
         reconnect: Option<ReconnectPolicy>,
     ) -> Self {
-        DaemonLink {
-            connection: StdMutex::new(Some(LinkConnection {
-                writer: established.writer,
-                protocol_version: established.protocol_version,
-                server_capabilities: established.server_capabilities,
-            })),
-            pending: Arc::new(StdMutex::new(HashMap::new())),
-            frames: Mutex::new(Some(established.frames)),
-            next_request_id: AtomicU64::new(0),
-            label,
-            reconnect,
-            transport: watch::channel(LinkTransportState::Ready(1)).0,
+        Self {
+            session_generation: None,
+            shared: Arc::new(LinkState {
+                connection: StdMutex::new(Some(LinkConnection {
+                    writer: established.writer,
+                    protocol_version: established.protocol_version,
+                    server_capabilities: established.server_capabilities,
+                })),
+                pending: Arc::new(StdMutex::new(HashMap::new())),
+                frames: Mutex::new(Some(established.frames)),
+                next_request_id: AtomicU64::new(0),
+                label,
+                reconnect,
+                transport: watch::channel(LinkTransportState::Ready(1)).0,
+            }),
         }
+    }
+
+    /// Capture the current subscription without waiting for a reconnect.
+    pub(crate) fn pin_session(&self) -> anyhow::Result<Arc<Self>> {
+        self.on_ready_session(|generation| {
+            Arc::new(Self {
+                shared: Arc::clone(&self.shared),
+                session_generation: Some(generation),
+            })
+        })
+    }
+
+    /// Do not let a socket swap race the last check and a binding change.
+    /// Callers take their session lock first and never await in `commit`.
+    pub(crate) fn on_ready_session<T>(&self, commit: impl FnOnce(u64) -> T) -> anyhow::Result<T> {
+        let _connection = lock(&self.shared.connection);
+        let generation = self.check_target(RequestTarget::Session)?;
+        Ok(commit(generation))
     }
 
     /// The next event or broadcast frame, in wire order. Responses are
@@ -188,20 +216,20 @@ impl DaemonLink {
     pub(crate) async fn next_frame(&self) -> Option<LinkFrame> {
         loop {
             let received = {
-                let mut frames = self.frames.lock().await;
+                let mut frames = self.shared.frames.lock().await;
                 let receiver = frames.as_mut()?;
                 receiver.recv().await
             };
             match received {
                 Some(ReadFrame::Response(response)) => {
                     let id = response.id.clone().unwrap_or_default();
-                    if let Some(tx) = lock(&self.pending).remove(&id) {
+                    if let Some(tx) = lock(&self.shared.pending).remove(&id) {
                         let _ = tx.send(response);
                     }
                 }
                 Some(ReadFrame::Frame(frame)) => return Some(frame),
                 None => {
-                    let recovery = self.connection_died(&mut lock(&self.connection))?;
+                    let recovery = self.connection_died(&mut lock(&self.shared.connection))?;
                     return self.reconnect_now(recovery).await;
                 }
             }
@@ -225,12 +253,14 @@ impl DaemonLink {
     /// Whether the linked daemon advertised `capability` in its hello: the
     /// gate for capability-scoped worker commands.
     pub(crate) fn supports_server_capability(&self, capability: &str) -> bool {
-        lock(&self.connection).as_ref().is_some_and(|connection| {
-            connection
-                .server_capabilities
-                .iter()
-                .any(|entry| entry == capability)
-        })
+        lock(&self.shared.connection)
+            .as_ref()
+            .is_some_and(|connection| {
+                connection
+                    .server_capabilities
+                    .iter()
+                    .any(|entry| entry == capability)
+            })
     }
 
     pub(crate) async fn request_ok(&self, command: DaemonCommand) -> anyhow::Result<()> {
@@ -258,7 +288,7 @@ impl DaemonLink {
     /// Only a new prompt waits for recovery. Resolve its active id after this
     /// wait and check the returned generation again at dispatch.
     pub(crate) async fn wait_session_ready(&self) -> anyhow::Result<u64> {
-        let mut state = self.transport.subscribe();
+        let mut state = self.shared.transport.subscribe();
         loop {
             match &*state.borrow_and_update() {
                 LinkTransportState::Ready(generation) => return Ok(*generation),
@@ -275,7 +305,7 @@ impl DaemonLink {
     }
 
     pub(crate) fn failure_reason(&self) -> Option<String> {
-        match &*self.transport.borrow() {
+        match &*self.shared.transport.borrow() {
             LinkTransportState::Failed(reason) => Some(reason.clone()),
             LinkTransportState::Ready(_)
             | LinkTransportState::Reconnecting(_)
@@ -284,29 +314,31 @@ impl DaemonLink {
     }
 
     pub(crate) fn restoring(&self, generation: u64) -> bool {
-        matches!(*self.transport.borrow(), LinkTransportState::Restoring(recovery) if recovery.generation == generation)
+        matches!(*self.shared.transport.borrow(), LinkTransportState::Restoring(recovery) if recovery.generation == generation)
     }
 
     /// Commit the owner's binding and open the gate as one operation. The
     /// owner already holds its session lock; never await inside `commit`.
     pub(crate) fn open_session_gate(&self, generation: u64, commit: impl FnOnce()) {
-        let _connection = lock(&self.connection);
+        let _connection = lock(&self.shared.connection);
         if self.restoring(generation) {
             commit();
-            self.transport
+            self.shared
+                .transport
                 .send_replace(LinkTransportState::Ready(generation));
         }
     }
 
     /// Only the owner of the current, unfinished restore can signal fatal loss.
     pub(crate) fn fail_reconnect(&self, generation: u64, reason: &str) -> bool {
-        let mut connection = lock(&self.connection);
+        let mut connection = lock(&self.shared.connection);
         if !self.restoring(generation) {
             return false;
         }
         *connection = None;
-        lock(&self.pending).clear();
-        self.transport
+        lock(&self.shared.pending).clear();
+        self.shared
+            .transport
             .send_replace(LinkTransportState::Failed(reason.to_string()));
         true
     }
@@ -322,7 +354,7 @@ impl DaemonLink {
         // before the response. Never replay the command.
         match timeout {
             Some(timeout) => tokio::time::timeout(timeout, rx).await.map_err(|_| {
-                lock(&self.pending).remove(&id);
+                lock(&self.shared.pending).remove(&id);
                 DaemonConnectionError::ResponseTimeout
             })?,
             None => rx.await,
@@ -334,15 +366,17 @@ impl DaemonLink {
     /// reader owns reconnect, even when a failed enqueue noticed loss first.
     fn connection_died(&self, connection: &mut Option<LinkConnection>) -> Option<Recovery> {
         if connection.take().is_some() {
-            lock(&self.pending).clear();
+            lock(&self.shared.pending).clear();
         }
-        let Some(policy) = &self.reconnect else {
-            self.transport.send_replace(LinkTransportState::Failed(
-                DaemonConnectionError::ClosedBeforeSend.to_string(),
-            ));
+        let Some(policy) = &self.shared.reconnect else {
+            self.shared
+                .transport
+                .send_replace(LinkTransportState::Failed(
+                    DaemonConnectionError::ClosedBeforeSend.to_string(),
+                ));
             return None;
         };
-        let recovery = match *self.transport.borrow() {
+        let recovery = match *self.shared.transport.borrow() {
             LinkTransportState::Ready(generation) => Recovery {
                 generation,
                 deadline: Instant::now() + policy.window,
@@ -352,14 +386,15 @@ impl DaemonLink {
             LinkTransportState::Reconnecting(recovery) => return Some(recovery),
             LinkTransportState::Failed(_) => return None,
         };
-        self.transport
+        self.shared
+            .transport
             .send_replace(LinkTransportState::Reconnecting(recovery));
         Some(recovery)
     }
 
     /// A single window covers backoff, connect, handshake and session restore.
     async fn reconnect_now(&self, mut recovery: Recovery) -> Option<LinkFrame> {
-        let policy = self.reconnect.as_ref()?;
+        let policy = self.shared.reconnect.as_ref()?;
         let deadline = recovery.deadline;
         let connect = async {
             loop {
@@ -373,20 +408,21 @@ impl DaemonLink {
             }
         };
         let Ok(established) = tokio::time::timeout_at(deadline, connect).await else {
-            self.transport.send_replace(LinkTransportState::Failed(
+            self.shared.transport.send_replace(LinkTransportState::Failed(
                 "the daemon connection could not be re-established before the reconnect window expired".to_string(),
             ));
             return None;
         };
-        *self.frames.lock().await = Some(established.frames);
-        let mut connection = lock(&self.connection);
+        *self.shared.frames.lock().await = Some(established.frames);
+        let mut connection = lock(&self.shared.connection);
         *connection = Some(LinkConnection {
             writer: established.writer,
             protocol_version: established.protocol_version,
             server_capabilities: established.server_capabilities,
         });
         recovery.generation += 1;
-        self.transport
+        self.shared
+            .transport
             .send_replace(LinkTransportState::Restoring(recovery));
         Some(LinkFrame::Reconnected {
             generation: recovery.generation,
@@ -405,33 +441,44 @@ impl DaemonLink {
         self.dispatch_to(command, RequestTarget::Session)
     }
 
+    fn check_target(&self, target: RequestTarget) -> anyhow::Result<u64> {
+        let generation = match &*self.shared.transport.borrow() {
+            LinkTransportState::Ready(current) => match target {
+                RequestTarget::Session => Some(*current),
+                RequestTarget::Prompt(generation) => (generation == *current).then_some(generation),
+                RequestTarget::Restore(_) => None,
+            },
+            LinkTransportState::Restoring(recovery) => {
+                matches!(target, RequestTarget::Restore(generation) if generation == recovery.generation)
+                    .then_some(recovery.generation)
+            }
+            LinkTransportState::Reconnecting(_) => None,
+            LinkTransportState::Failed(reason) => {
+                return Err(DaemonConnectionError::Failed(reason.clone()).into());
+            }
+        };
+        generation
+            .filter(|current| {
+                self.session_generation
+                    .is_none_or(|pinned| pinned == *current)
+            })
+            .ok_or_else(|| DaemonConnectionError::ClosedBeforeSend.into())
+    }
+
     pub(crate) fn dispatch_to(
         &self,
         command: &DaemonCommand,
         target: RequestTarget,
     ) -> anyhow::Result<(String, oneshot::Receiver<DaemonResponse>)> {
-        let mut connection = lock(&self.connection);
-        let allowed = match &*self.transport.borrow() {
-            LinkTransportState::Ready(current) => match target {
-                RequestTarget::Session => true,
-                RequestTarget::Prompt(generation) => generation == *current,
-                RequestTarget::Restore(_) => false,
-            },
-            LinkTransportState::Restoring(recovery) => {
-                matches!(target, RequestTarget::Restore(generation) if generation == recovery.generation)
-            }
-            LinkTransportState::Reconnecting(_) => false,
-            LinkTransportState::Failed(reason) => {
-                return Err(DaemonConnectionError::Failed(reason.clone()).into());
-            }
-        };
-        let Some(current) = connection.as_ref().filter(|_| allowed) else {
+        let mut connection = lock(&self.shared.connection);
+        self.check_target(target)?;
+        let Some(current) = connection.as_ref() else {
             return Err(DaemonConnectionError::ClosedBeforeSend.into());
         };
         let id = format!(
             "{}-{}",
-            self.label,
-            self.next_request_id.fetch_add(1, Ordering::SeqCst) + 1
+            self.shared.label,
+            self.shared.next_request_id.fetch_add(1, Ordering::SeqCst) + 1
         );
         let envelope = CommandEnvelopeRef {
             frame_type: DaemonCommandFrameType::Command,
@@ -440,14 +487,14 @@ impl DaemonLink {
                 name: DAEMON_PROTOCOL_NAME.to_string(),
                 version: current.protocol_version,
             },
-            client_id: Some(format!("{}:{}", self.label, std::process::id())),
+            client_id: Some(format!("{}:{}", self.shared.label, std::process::id())),
             command,
         };
         let line = serde_json::to_string(&envelope)?;
         let (tx, rx) = oneshot::channel();
         // The gate/generation check, registration and enqueue all hold the
         // connection lock. A concurrent close cannot strand a pending request.
-        lock(&self.pending).insert(id.clone(), tx);
+        lock(&self.shared.pending).insert(id.clone(), tx);
         if current.writer.send(line).is_err() {
             self.connection_died(&mut connection);
             return Err(DaemonConnectionError::ClosedBeforeSend.into());
@@ -616,23 +663,20 @@ pub(crate) mod test_support {
     pub(crate) fn fake_link_with_capabilities(capabilities: &[&str]) -> FakeLink {
         let (writer, commands) = mpsc::unbounded_channel::<String>();
         let (frames_tx, frames) = mpsc::unbounded_channel();
-        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let link = Arc::new(DaemonLink {
-            connection: std::sync::Mutex::new(Some(LinkConnection {
+        let link = Arc::new(DaemonLink::from_established(
+            Established {
                 writer,
+                frames,
                 protocol_version: DAEMON_PROTOCOL_VERSION,
                 server_capabilities: capabilities
                     .iter()
                     .map(|value| (*value).to_string())
                     .collect(),
-            })),
-            pending: Arc::clone(&pending),
-            frames: Mutex::new(Some(frames)),
-            next_request_id: std::sync::atomic::AtomicU64::new(0),
-            label: "acp",
-            reconnect: None,
-            transport: watch::channel(LinkTransportState::Ready(1)).0,
-        });
+            },
+            "acp",
+            None,
+        ));
+        let pending = Arc::clone(&link.shared.pending);
         FakeLink {
             link,
             commands,
@@ -649,10 +693,11 @@ pub(crate) mod test_support {
         /// Swap the writer before the task that owns the last reply resumes.
         pub(crate) fn reconnect(&mut self, generation: u64) {
             let (writer, commands) = mpsc::unbounded_channel();
-            let mut connection = lock(&self.link.connection);
+            let mut connection = lock(&self.link.shared.connection);
             connection.as_mut().unwrap().writer = writer;
             self.commands = commands;
             self.link
+                .shared
                 .transport
                 .send_replace(LinkTransportState::Restoring(Recovery {
                     generation,

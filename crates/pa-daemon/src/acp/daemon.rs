@@ -126,6 +126,9 @@ struct ActiveTurn {
     admission_id: String,
     /// TS the per-turn `AbortController`.
     cancellation: CancellationToken,
+    /// Enqueue is the point of no return: even a lost response can mean
+    /// the worker started this admission and needs a real stop.
+    enqueued: bool,
 }
 
 /// The ACP transport state: one hosted session at most.
@@ -511,7 +514,7 @@ async fn handle_session_binding_frame(
     {
         return false;
     }
-    let attach_tx = {
+    let (link, attach_tx) = {
         let mut guard = state.lock().await;
         let mut rebound = false;
         if guard.binding.active_session_id == previous_active_session_id {
@@ -528,35 +531,36 @@ async fn handle_session_binding_frame(
                 rebound = true;
             }
         }
-        if rebound {
-            let (tx, rx) = tokio::sync::watch::channel(false);
-            guard
-                .pending_rehost_attach
-                .insert(active_session_id.to_string(), rx);
-            Some(tx)
-        } else {
-            None
+        if !rebound {
+            return false;
         }
+        // During recovery, updating the binding invalidates an outstanding
+        // restore of the old id. The restore loop owns the replacement Attach.
+        // Otherwise pin this task to the socket that delivered the frame.
+        let Ok(link) = link.pin_session() else {
+            return true;
+        };
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        guard
+            .pending_rehost_attach
+            .insert(active_session_id.to_string(), rx);
+        (link, tx)
     };
-    if let Some(attach_tx) = attach_tx {
-        let link = Arc::clone(link);
-        let state = Arc::clone(state);
-        let target = active_session_id.to_string();
-        tokio::spawn(async move {
-            let _ = attach_daemon_session(&link, &target).await;
-            let mut guard = state.lock().await;
-            let _ = attach_tx.send(true);
-            if guard
-                .pending_rehost_attach
-                .get(&target)
-                .is_some_and(|rx| *rx.borrow())
-            {
-                guard.pending_rehost_attach.remove(&target);
-            }
-        });
-        return true;
-    }
-    false
+    let state = Arc::clone(state);
+    let target = active_session_id.to_string();
+    tokio::spawn(async move {
+        let _ = attach_daemon_session(&link, &target).await;
+        let mut guard = state.lock().await;
+        let _ = attach_tx.send(true);
+        if guard
+            .pending_rehost_attach
+            .get(&target)
+            .is_some_and(|rx| *rx.borrow())
+        {
+            guard.pending_rehost_attach.remove(&target);
+        }
+    });
+    true
 }
 
 /// Resolve a caller-selected live daemon `activeSessionId` (plus any caller
@@ -962,6 +966,7 @@ async fn admit_prompt(
     hosted.turn = Some(ActiveTurn {
         admission_id: admission_id.clone(),
         cancellation: CancellationToken::new(),
+        enqueued: false,
     });
     Ok(admission_id)
 }
@@ -1012,6 +1017,9 @@ fn arm_cancel_locked(session_id: &str, guard: &mut DaemonAcpState) -> CancelOrde
     let admission_id = match hosted.turn.as_mut() {
         Some(turn) => {
             turn.cancellation.cancel();
+            if !turn.enqueued {
+                return CancelOrder::None;
+            }
             Some(turn.admission_id.clone())
         }
         // The otherwise-idle cancel still reaches a parked backgrounded
@@ -1608,37 +1616,55 @@ pub(crate) async fn admit_session(
             .filter(|_| attached.is_none())
     };
     let live_active_session_id = live_attached_daemon_session_id(state, &binding).await;
-    let children =
-        match fetch_rlm_children(link, &live_active_session_id, RequestTarget::Session).await {
-            Ok(children) => children,
-            Err(error) => {
-                let clear_target = active_daemon_session_id(state, &binding).await;
-                let _ = clear_connection_servers(link, &clear_target, &binding.mcp_owner_id, state)
-                    .await;
-                {
-                    let mut guard = state.lock().await;
-                    let latest = guard
-                        .session
-                        .take()
-                        .map_or_else(|| clear_target.clone(), |s| s.daemon_active_session_id);
-                    if attached.is_some() {
-                        guard.pending_load_active_session_id = Some(latest);
-                    }
-                }
-                let error_response = super::internal_error(&id, &error.to_string());
-                fail_admission(
-                    link,
-                    state,
-                    attached.map(|_| clear_target.as_str()),
-                    &tx,
-                    error_response,
-                )
-                .await;
-                return;
+    let admission = async {
+        let children =
+            fetch_rlm_children(link, &live_active_session_id, RequestTarget::Session).await?;
+        let previous = if attached.is_some() {
+            let mut guard = state.lock().await;
+            let mut rebound = binding.clone();
+            if let Some(current) = guard.session.as_ref() {
+                rebound
+                    .active_session_id
+                    .clone_from(&current.daemon_active_session_id);
             }
+            // Commit B before leaving A. Loss before this point keeps A;
+            // loss during cleanup must restore B, never the old binding.
+            Some(link.on_ready_session(|_| std::mem::replace(&mut guard.binding, rebound))?)
+        } else {
+            None
         };
-    if attached.is_some() {
-        let current_bound = state.lock().await.binding.clone();
+        Ok::<_, anyhow::Error>((children, previous))
+    }
+    .await;
+    let (children, previous) = match admission {
+        Ok(admitted) => admitted,
+        Err(error) => {
+            let clear_target = active_daemon_session_id(state, &binding).await;
+            let _ =
+                clear_connection_servers(link, &clear_target, &binding.mcp_owner_id, state).await;
+            {
+                let mut guard = state.lock().await;
+                let latest = guard
+                    .session
+                    .take()
+                    .map_or_else(|| clear_target.clone(), |s| s.daemon_active_session_id);
+                if attached.is_some() {
+                    guard.pending_load_active_session_id = Some(latest);
+                }
+            }
+            let error_response = super::internal_error(&id, &error.to_string());
+            fail_admission(
+                link,
+                state,
+                attached.map(|_| clear_target.as_str()),
+                &tx,
+                error_response,
+            )
+            .await;
+            return;
+        }
+    };
+    if let Some(current_bound) = previous {
         if current_bound.session_id != binding.session_id
             && current_bound.active_session_id != live_active_session_id
         {
@@ -1694,14 +1720,6 @@ pub(crate) async fn admit_session(
                 }
             }
         }
-        let mut guard = state.lock().await;
-        let mut rebound = binding.clone();
-        if let Some(current) = guard.session.as_ref() {
-            rebound
-                .active_session_id
-                .clone_from(&current.daemon_active_session_id);
-        }
-        guard.binding = rebound;
     }
     {
         let mut guard = state.lock().await;
@@ -2223,17 +2241,17 @@ async fn prompt_turn(
         let turn_id = producer.begin_prompt().await;
         // Re-check the turn and binding under the same lock as cancellation
         // and session_binding. Release it immediately after synchronous enqueue.
-        let guard = state.lock().await;
-        if turn_cancelled(&guard, admission_id) {
+        let mut guard = state.lock().await;
+        let Some((live_id, turn)) = guard.session.as_mut().and_then(|hosted| {
+            let turn = hosted.turn.as_mut()?;
+            (turn.admission_id == admission_id && !turn.cancellation.is_cancelled())
+                .then_some((&hosted.daemon_active_session_id, turn))
+        }) else {
             drop(guard);
             producer.finish_prompt(turn_id).await;
             return cancelled_response(&id);
-        }
-        if guard
-            .session
-            .as_ref()
-            .is_none_or(|hosted| hosted.daemon_active_session_id != target)
-        {
+        };
+        if *live_id != target {
             drop(guard);
             producer.finish_prompt(turn_id).await;
             continue;
@@ -2246,6 +2264,9 @@ async fn prompt_turn(
         }
         let turn_target = RequestTarget::Prompt(generation);
         let sent = link.dispatch_to(&prompt, turn_target);
+        if sent.is_ok() {
+            turn.enqueued = true;
+        }
         drop(guard);
         let response = match sent {
             Ok((_, reply)) => reply
@@ -2935,6 +2956,8 @@ async fn teardown(
 
 #[cfg(test)]
 mod tests {
+    mod reconnect;
+
     use super::*;
     use crate::daemon_link::test_support::{fake_link, fake_link_with_capabilities};
     use pa_types::daemon::{DaemonCommandEnvelope, DaemonResponse};
@@ -3139,6 +3162,7 @@ mod tests {
         failed.session.as_mut().unwrap().turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
             cancellation: CancellationToken::new(),
+            enqueued: true,
         });
         let failed = Arc::new(Mutex::new(failed));
         assert_eq!(
@@ -3217,6 +3241,7 @@ mod tests {
         state.lock().await.session.as_mut().unwrap().turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
             cancellation: CancellationToken::new(),
+            enqueued: true,
         });
         assert_eq!(
             steer(params("one")).await["result"],
@@ -3253,6 +3278,7 @@ mod tests {
         running.session.as_mut().unwrap().turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
             cancellation: CancellationToken::new(),
+            enqueued: true,
         });
         let CancelOrder::Armed(stop) = arm_cancel_locked("acp-1", &mut running) else {
             panic!("a running turn arms its stop");
@@ -3298,6 +3324,7 @@ mod tests {
         stopping.session.as_mut().unwrap().turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
             cancellation: cancel,
+            enqueued: true,
         });
         assert!(matches!(
             arm_cancel_locked("acp-1", &mut stopping),
@@ -3321,6 +3348,7 @@ mod tests {
         with_turn.session.as_mut().unwrap().turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
             cancellation: CancellationToken::new(),
+            enqueued: true,
         });
         let state = Arc::new(Mutex::new(with_turn));
         let handler = tokio::spawn({
@@ -3434,6 +3462,7 @@ mod tests {
         initial.session.as_mut().unwrap().turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
             cancellation: CancellationToken::new(),
+            enqueued: true,
         });
         let state = Arc::new(Mutex::new(initial));
         let steering = Arc::clone(&state.lock().await.session.as_ref().unwrap().steering);
@@ -3585,6 +3614,7 @@ mod tests {
         hosted.turn = Some(ActiveTurn {
             admission_id: "prompt-admission:1".to_string(),
             cancellation: CancellationToken::new(),
+            enqueued: true,
         });
         let state = Arc::new(Mutex::new(state(Some(hosted))));
         let mut fake = fake_link();

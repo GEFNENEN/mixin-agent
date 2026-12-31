@@ -1946,6 +1946,22 @@ fn acp_daemon_restart_reconnects_and_continues_the_session() {
     assert_eq!(answer(&first), "FIRST-OK", "{first:?}");
 
     client.disconnect_supervisor();
+    // This turn has never left ACP. Cancelling it cannot require a daemon
+    // stop, and must not fence the next turn waiting for the same restart.
+    let queued = client.request(
+        "session/prompt",
+        &json!({
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "never send" }],
+        }),
+    );
+    client.notify("session/cancel", &json!({ "sessionId": session_id }));
+    let (cancelled, _) = client.wait_response(queued, Duration::from_secs(5));
+    assert_eq!(
+        cancelled["result"]["stopReason"], "cancelled",
+        "{cancelled}"
+    );
+
     let second = client.request(
         "session/prompt",
         &json!({
@@ -1957,6 +1973,20 @@ fn acp_daemon_restart_reconnects_and_continues_the_session() {
     let (response, updates) = client.wait_response(second, TIMEOUT);
     assert_end_turn(&response);
     assert_eq!(answer(&updates), "SECOND-OK", "{updates:?}");
+
+    let messages = daemon_request(
+        &client.socket,
+        "after-restart",
+        &json!({ "type": "get_messages", "activeSessionId": live_sessions(&client.socket)[0]["activeSessionId"] }),
+    );
+    let questions: Vec<_> = messages["data"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .map(|message| &message["content"][0]["text"])
+        .collect();
+    assert_eq!(questions, ["first question", "second question"]);
 }
 
 #[test]

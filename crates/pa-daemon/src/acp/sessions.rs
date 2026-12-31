@@ -127,14 +127,25 @@ pub(super) async fn handle_session_load(
     if !reserve_session_slot(&id, state, &tx).await {
         return;
     }
+    // Attach installs an event subscription on this socket only. Pin the
+    // entire admission, including cleanup, so a restore of the previous
+    // binding cannot turn an interrupted load into a silent success.
+    let link = match link.pin_session() {
+        Ok(link) => link,
+        Err(error) => {
+            state.lock().await.session_new_in_flight = false;
+            let _ = tx.send(super::internal_error(&id, &error.to_string()));
+            return;
+        }
+    };
     let session_id = params
         .get("sessionId")
         .and_then(Value::as_str)
         .unwrap_or_default();
     let params = types::NewSessionParams::parse(&params);
-    match open_saved_session(&id, session_id, &params, link, state, options).await {
+    match open_saved_session(&id, session_id, &params, &link, state, options).await {
         Ok((binding, history)) => {
-            admit_session(id, params, binding, Some(history), link, state, tx).await;
+            admit_session(id, params, binding, Some(history), &link, state, tx).await;
         }
         Err(error_response) => {
             let mut guard = state.lock().await;
