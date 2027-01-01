@@ -130,7 +130,11 @@ pub(super) async fn handle_session_load(
     options: &DaemonAcpOptions,
     tx: FrameSink,
 ) {
-    if !reserve_session_slot(&id, state, &tx).await {
+    let session_id = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !reserve_session_slot(&id, state, &tx, Some(session_id)).await {
         return;
     }
     // Attach installs an event subscription on this socket only. Pin the
@@ -139,15 +143,13 @@ pub(super) async fn handle_session_load(
     let link = match link.pin_session() {
         Ok(link) => link,
         Err(error) => {
-            state.lock().await.session_new_in_flight = false;
+            let mut guard = state.lock().await;
+            guard.load_events = None;
+            guard.session_new_in_flight = false;
             let _ = tx.send(super::internal_error(&id, &error.to_string()));
             return;
         }
     };
-    let session_id = params
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
     let params = types::NewSessionParams::parse(&params);
     match open_saved_session(&id, session_id, &params, &link, state, options).await {
         Ok((binding, history)) => {
@@ -156,6 +158,7 @@ pub(super) async fn handle_session_load(
         Err(error_response) => {
             let mut guard = state.lock().await;
             guard.pending_load = None;
+            guard.load_events = None;
             guard.session_new_in_flight = false;
             drop(guard);
             let _ = tx.send(error_response);
@@ -222,7 +225,7 @@ pub(super) async fn open_saved_session(
     let bound = state.lock().await.binding.clone();
     // Loading the session this connection already hosts keeps the binding.
     if active_session_id == bound.active_session_id && session_id == bound.session_id {
-        let history = fetch_history(link, &active_session_id)
+        let history = fetch_history(link, state, &active_session_id)
             .await
             .map_err(internal)?;
         return Ok((bound, history));
@@ -245,7 +248,7 @@ pub(super) async fn open_saved_session(
         || loaded.active_session_id.clone(),
         |pending| pending.active_session_id.clone(),
     );
-    match fetch_history(link, &live_loaded_id).await {
+    match fetch_history(link, state, &live_loaded_id).await {
         Ok(history) => Ok((loaded, history)),
         Err(error) => {
             cleanup_failed_pending_load(link, state, &loaded.active_session_id, false).await;
@@ -302,17 +305,26 @@ pub(super) async fn cleanup_failed_pending_load(
 /// The session's stored conversation (`get_messages`).
 async fn fetch_history(
     link: &Arc<DaemonLink>,
+    state: &Mutex<DaemonAcpState>,
     active_session_id: &str,
 ) -> anyhow::Result<Vec<Value>> {
-    let response = link
-        .request(DaemonCommand::GetMessages {
+    // Install the cut under the event consumer's lock. A delta can follow
+    // the response on the wire before this task wakes to replay history.
+    let pending = {
+        let mut guard = state.lock().await;
+        let pending = link.dispatch(&DaemonCommand::GetMessages {
             id: None,
             active_session_id: active_session_id.to_string(),
             page: None,
             capabilities: None,
             rest: Map::default(),
-        })
-        .await?;
+        })?;
+        if let Some(load) = &mut guard.load_events {
+            load.history_request = Some(pending.0.clone());
+        }
+        pending
+    };
+    let response = link.receive_response(pending).await?;
     if !response.success {
         anyhow::bail!(response
             .error

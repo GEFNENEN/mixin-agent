@@ -139,6 +139,14 @@ struct SessionRestore {
     supersedes: Vec<(String, String)>,
 }
 
+/// Only frames following this load's history reply belong behind its replay.
+/// A failed capture rejects admission rather than publishing a partial stream.
+pub(super) struct LoadEvents {
+    session_id: String,
+    pub(super) history_request: Option<String>,
+    frames: Result<Vec<Value>, &'static str>,
+}
+
 /// The ACP transport state: one hosted session at most.
 #[derive(Default)]
 pub(crate) struct DaemonAcpState {
@@ -150,6 +158,7 @@ pub(crate) struct DaemonAcpState {
     /// Candidate identity and latest worker, not proof of a subscription.
     /// The pinned load owns its Attach replies until it commits the binding.
     pub(super) pending_load: Option<DaemonBinding>,
+    pub(super) load_events: Option<LoadEvents>,
     /// In-flight re-host `attach` completion watches keyed by replacement
     /// `activeSessionId` so requests targeting that worker wait for
     /// subscription before sending commands like `PromptAndWait`.
@@ -271,12 +280,11 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
     // settling its subagents. The other handlers spawn detached: a close
     // reserved before EOF finishes before teardown releases its session.
     let mut handlers = tokio::task::JoinSet::new();
-    let mut stdin = BufReader::new(tokio::io::stdin());
-    let mut input_line = String::new();
+    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
+    let mut loading = None;
     let mut fatal: Option<String> = None;
     loop {
-        input_line.clear();
-        tokio::select! {
+        let input_line = tokio::select! {
             biased;
             () = tx.closed() => break,
             changed = fatal_rx.changed() => {
@@ -286,16 +294,30 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
                         break;
                     }
                 }
+                continue;
             }
-            read = stdin.read_line(&mut input_line) => match read {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
+            () = async { if let Some(load) = &mut loading { load.await; } }, if loading.is_some() => {
+                loading = None;
+                continue;
             }
-        }
+            read = stdin.next_line() => match read {
+                Ok(Some(input)) => input,
+                Ok(None) | Err(_) => break,
+            }
+        };
         if input_line.trim().is_empty() {
             continue;
         }
-        let incoming = match jsonrpc::parse_line(&input_line) {
+        let incoming = jsonrpc::parse_line(&input_line);
+        // Only cancellation may overtake a load. At most one other input
+        // frame is held, and EOF still waits for admission before teardown.
+        if !matches!(&incoming, Ok(Incoming::Notification { method, .. }) if method == "session/cancel")
+        {
+            if let Some(load) = loading.take() {
+                load.await;
+            }
+        }
+        let incoming = match incoming {
             Ok(incoming) => incoming,
             Err(error_response) => {
                 let _ = tx.send(error_response);
@@ -309,12 +331,34 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
         // bounded. Prompt admission and cancel marking run here, in frame
         // order (TS runs a request's synchronous prefix before the next
         // frame's handler).
-        match frame_order_prefix(&incoming, &state).await {
+        let prefix = frame_order_prefix(&incoming, &state);
+        let order = if let Some(load) = &mut loading {
+            // A cancel and the load can be queued for the same state lock.
+            // Keep polling both, and keep reading after an unrelated cancel.
+            let mut prefix = std::pin::pin!(prefix);
+            tokio::select! {
+                biased;
+                order = &mut prefix => order,
+                () = load => {
+                    loading = None;
+                    prefix.await
+                }
+            }
+        } else {
+            prefix.await
+        };
+        match order {
             FrameOrder::Spawn => {
-                // `session/new` and `session/load` settle before the next
-                // frame is read, so EOF sees the binding they install. These
-                // requests fail on a lost link instead of waiting for recovery.
-                if matches!(&incoming, Incoming::Request { method, .. } if method == "session/new" || method == "session/load")
+                if matches!(&incoming, Incoming::Request { method, .. } if method == "session/load")
+                {
+                    loading = Some(Box::pin(handle_incoming(
+                        incoming,
+                        &link,
+                        &state,
+                        &options,
+                        tx.clone(),
+                    )));
+                } else if matches!(&incoming, Incoming::Request { method, .. } if method == "session/new")
                 {
                     let options_tx = tx.clone();
                     handle_incoming(incoming, &link, &state, &options, options_tx).await;
@@ -385,6 +429,9 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
         while handlers.try_join_next().is_some() {}
     }
 
+    if let Some(load) = loading {
+        load.await;
+    }
     if fatal.is_some() {
         // Let in-flight prompts publish their typed connection failures.
         while handlers.join_next().await.is_some() {}
@@ -419,25 +466,62 @@ async fn handle_session_event_frame(
     frame: &Value,
 ) {
     let frame_session_id = frame.get("activeSessionId").and_then(Value::as_str);
-    let event = frame.get("event").cloned().unwrap_or(Value::Null);
-    // The refresh triggers: runs or explicit switches that can change the
-    // model or clamp a thinking level. Captured under the guard, spawned once
-    // released.
-    let mut refresh: Option<(Arc<HostedConfig>, Arc<UpdateProducer>, String)> = None;
-    {
-        let mut guard = state.lock().await;
-        let Some(current) = guard.session.as_mut() else {
-            return;
-        };
-        if let Some(frame_session_id) = frame_session_id {
-            if frame_session_id != current.daemon_active_session_id {
-                return;
-            }
+    let mut guard = state.lock().await;
+    if let Some(current) = guard.session.as_mut() {
+        if frame_session_id.is_none_or(|id| id == current.daemon_active_session_id) {
+            publish_session_events(link, current, std::iter::once(&frame["event"])).await;
         }
-        if let Some(stop) = wire_events::assistant_stop(&event) {
+        return;
+    }
+
+    let DaemonAcpState {
+        pending_load,
+        binding,
+        load_events,
+        ..
+    } = &mut *guard;
+    let binding = pending_load.as_ref().unwrap_or(binding);
+    if frame_session_id != Some(&binding.active_session_id)
+        || frame
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id != binding.session_id)
+    {
+        return;
+    }
+    let Some(load) = load_events.as_mut() else {
+        return;
+    };
+    if load.session_id != binding.session_id
+        || load
+            .history_request
+            .as_ref()
+            .is_none_or(|id| link.response_pending(id))
+    {
+        return;
+    }
+    if let Ok(frames) = &mut load.frames {
+        if frames.len() == crate::backpressure::TARGETED_EVENT_QUEUE_CAPACITY {
+            load.frames = Err("too many live events during ACP session load");
+        } else {
+            frames.push(frame.clone());
+        }
+    }
+}
+
+/// Replay and live delivery share a single mapping and sequence. Only the
+/// local producer is touched inline; any picker refresh runs in the background.
+async fn publish_session_events<'a>(
+    link: &Arc<DaemonLink>,
+    current: &mut HostedSession,
+    events: impl Iterator<Item = &'a Value>,
+) {
+    let mut refresh = false;
+    for event in events {
+        if let Some(stop) = wire_events::assistant_stop(event) {
             current.assistant_stop_reason = stop.stop_reason;
         }
-        if let Some(call_usage) = wire_events::assistant_usage(&event) {
+        if let Some(call_usage) = wire_events::assistant_usage(event) {
             current
                 .turn_usage
                 .get_or_insert_with(types::AcpUsage::default)
@@ -459,13 +543,13 @@ async fn handle_session_event_frame(
                 .load(std::sync::atomic::Ordering::Relaxed),
         );
         let turn_id = current.producer.active_prompt_turn().await;
-        for update in wire_events::wire_updates(&event, &mut current.mapping) {
+        for update in wire_events::wire_updates(event, &mut current.mapping) {
             let _ = current
                 .producer
                 .publish(&update, turn_id, PrimeAgentEventPhase::Event, None)
                 .await;
         }
-        if matches!(
+        refresh |= matches!(
             event.get("type").and_then(Value::as_str),
             Some(
                 "agent_end"
@@ -475,15 +559,12 @@ async fn handle_session_event_frame(
                     | "thinking_level_change"
                     | "model_change"
             )
-        ) {
-            refresh = Some((
-                Arc::clone(&current.config),
-                Arc::clone(&current.producer),
-                current.daemon_active_session_id.clone(),
-            ));
-        }
+        );
     }
-    if let Some((config, producer, daemon_session_id)) = refresh {
+    if refresh {
+        let config = Arc::clone(&current.config);
+        let producer = Arc::clone(&current.producer);
+        let daemon_session_id = current.daemon_active_session_id.clone();
         let link = Arc::clone(link);
         tokio::spawn(async move {
             let _guard = config.queue.lock().await;
@@ -836,7 +917,9 @@ async fn reattach_session_after_reconnect(
     loop {
         let active_session_id =
             attach_daemon_session_after_reconnect(link, &binding, generation).await?;
-        let _bindings = link.begin_restore_commit(generation).await?;
+        let _bindings = link
+            .begin_binding_commit(RequestTarget::Restore(generation))
+            .await?;
         let mut guard = state.lock().await;
         if !link.restoring(generation) {
             return Ok(());
@@ -1100,7 +1183,15 @@ async fn cancel_order(params: &Value, state: &Arc<Mutex<DaemonAcpState>>) -> Can
         return CancelOrder::None;
     };
     let steering = {
-        let guard = state.lock().await;
+        let mut guard = state.lock().await;
+        if let Some(load) = guard
+            .load_events
+            .as_mut()
+            .filter(|load| load.session_id == session_id)
+        {
+            load.frames = Err("ACP session load cancelled");
+            return CancelOrder::None;
+        }
         if guard.session_close_done.is_some() {
             return CancelOrder::WaitForClose {
                 session_id: session_id.to_string(),
@@ -1309,7 +1400,12 @@ async fn cancel_outstanding_rlm_children(
     link: &Arc<DaemonLink>,
     daemon_session_id: &str,
 ) -> anyhow::Result<()> {
-    let children = fetch_rlm_children(link, daemon_session_id, RequestTarget::Session).await?;
+    let children = fetch_rlm_children(
+        link,
+        daemon_session_id,
+        SessionRead::Immediate(RequestTarget::Session),
+    )
+    .await?;
     let mut failure = None;
     for child in children {
         let child_id = child
@@ -1525,7 +1621,7 @@ async fn handle_session_new(
     state: &Arc<Mutex<DaemonAcpState>>,
     tx: producer::FrameSink,
 ) {
-    if !reserve_session_slot(&id, state, &tx).await {
+    if !reserve_session_slot(&id, state, &tx, /*load_id*/ None).await {
         return;
     }
     let params = types::NewSessionParams::parse(&params);
@@ -1539,6 +1635,7 @@ pub(crate) async fn reserve_session_slot(
     id: &Value,
     state: &Arc<Mutex<DaemonAcpState>>,
     tx: &producer::FrameSink,
+    load_id: Option<&str>,
 ) -> bool {
     let mut guard = state.lock().await;
     if guard.session.is_some() || guard.session_new_in_flight || guard.session_close_done.is_some()
@@ -1550,6 +1647,11 @@ pub(crate) async fn reserve_session_slot(
         return false;
     }
     guard.session_new_in_flight = true;
+    guard.load_events = load_id.map(|session_id| LoadEvents {
+        session_id: session_id.to_string(),
+        history_request: None,
+        frames: Ok(Vec::new()),
+    });
     true
 }
 
@@ -1717,8 +1819,12 @@ pub(crate) async fn admit_session(
         if attached.is_some() && live_active_session_id != binding.active_session_id {
             attach_load_target(link, &live_active_session_id, &binding.session_id).await?;
         }
-        let children =
-            fetch_rlm_children(link, &live_active_session_id, RequestTarget::Binding).await?;
+        let children = fetch_rlm_children(
+            link,
+            &live_active_session_id,
+            SessionRead::Immediate(RequestTarget::Binding),
+        )
+        .await?;
         let mut guard = state.lock().await;
         let current = if attached.is_some() {
             guard
@@ -1732,6 +1838,16 @@ pub(crate) async fn admit_session(
             current.session_id == binding.session_id
                 && current.active_session_id == live_active_session_id,
             "the ACP session binding changed during admission"
+        );
+        let frames = match guard.load_events.take() {
+            Some(capture) => capture.frames.map_err(anyhow::Error::msg)?,
+            None => Vec::new(),
+        };
+        anyhow::ensure!(
+            frames
+                .iter()
+                .all(|frame| frame["activeSessionId"] == live_active_session_id),
+            "the ACP worker changed during live replay"
         );
         // No provisional hosted session: if a later move or socket swap won,
         // keep A and its pause intact. Otherwise publish B and its subscription
@@ -1764,6 +1880,15 @@ pub(crate) async fn admit_session(
             guard.session_new_in_flight = false;
             (previous, pause)
         })?;
+        // The commit won. Keep the same state guard through the handoff so
+        // no later live delta can overtake the captured prefix or history.
+        if history.is_some() {
+            producer.commit_session_new_response().await;
+            if let Some(current) = guard.session.as_mut() {
+                publish_session_events(link, current, frames.iter().map(|frame| &frame["event"]))
+                    .await;
+            }
+        }
         Ok::<_, anyhow::Error>((children, previous, inherited_pause))
     }
     .await;
@@ -1892,10 +2017,7 @@ pub(crate) async fn admit_session(
             }
         }
     }
-    // ACP `session/load` answers only after the whole history streamed.
-    if history.is_some() {
-        producer.commit_session_new_response().await;
-    }
+    // A load opened its stream at commit; a new session must reply first.
     let _ = tx.send(jsonrpc::response(&id, &result));
     producer.commit_session_new_response().await;
 }
@@ -1914,7 +2036,11 @@ async fn fail_admission(
     } else {
         state.lock().await.pending_load = None;
     }
-    state.lock().await.session_new_in_flight = false;
+    {
+        let mut guard = state.lock().await;
+        guard.load_events = None;
+        guard.session_new_in_flight = false;
+    }
     let _ = tx.send(error_response);
 }
 
@@ -2325,7 +2451,7 @@ async fn prompt_turn(
         },
         rest: Map::default(),
     };
-    let (hosted_daemon_session_id, producer, turn_id, response, turn_target) = loop {
+    let (hosted_daemon_session_id, producer, turn_id, response, generation) = loop {
         // A new prompt can wait for the next generation. Cancellation must
         // wake this wait even if the supervisor never comes back.
         let generation = tokio::select! {
@@ -2386,13 +2512,14 @@ async fn prompt_turn(
         }
         drop(guard);
         let response = match sent {
-            Ok((_, reply)) => reply
-                .await
-                .map_err(|_| DaemonConnectionError::LostResponse.into()),
+            Ok((_, reply)) => DaemonLink::receive_until_close(reply).await,
             Err(error)
                 if matches!(
                     error.downcast_ref(),
-                    Some(DaemonConnectionError::ClosedBeforeSend)
+                    Some(
+                        DaemonConnectionError::BindingPending
+                            | DaemonConnectionError::ClosedBeforeSend
+                    )
                 ) =>
             {
                 // Nothing reached the writer. Resolve the next live id before
@@ -2403,7 +2530,7 @@ async fn prompt_turn(
             Err(error) => Err(error),
         };
         match response {
-            Ok(response) => break (target, producer, turn_id, response, turn_target),
+            Ok(response) => break (target, producer, turn_id, response, generation),
             Err(error) => {
                 publish_error_boundary(&producer, turn_id).await;
                 producer.finish_prompt(turn_id).await;
@@ -2444,6 +2571,13 @@ async fn prompt_turn(
             &format!("mixin-agent turn failed: {failure}"),
         );
     }
+    let turn_target = SessionRead::Turn {
+        state,
+        generation,
+        session_id: &params.session_id,
+        admission_id,
+        cancel: &cancel,
+    };
     // The autonomous accounting for the completion envelope: the daemon's
     // headless-completion status (TS `waitForHeadlessCompletion`), fetched
     // after the turn settled (the response is the run's end). A failed
@@ -2486,6 +2620,10 @@ async fn prompt_turn(
     // failed-prompt arm.
     let children = match fetch_rlm_children(link, &hosted_daemon_session_id, turn_target).await {
         Ok(children) => children,
+        Err(_) if cancel.is_cancelled() => {
+            producer.finish_prompt(turn_id).await;
+            return cancelled_response(&id);
+        }
         Err(error) => {
             publish_error_boundary(&producer, turn_id).await;
             producer.finish_prompt(turn_id).await;
@@ -2549,6 +2687,10 @@ async fn prompt_turn(
         .await
         {
             Ok(snapshot) => snapshot,
+            Err(_) if cancel.is_cancelled() => {
+                producer.finish_prompt(turn_id).await;
+                return cancelled_response(&id);
+            }
             Err(error) => {
                 producer.finish_prompt(turn_id).await;
                 return super::turn_request_error(
@@ -2575,6 +2717,10 @@ async fn prompt_turn(
         let children = match fetch_rlm_children(link, &hosted_daemon_session_id, turn_target).await
         {
             Ok(children) => children,
+            Err(_) if cancel.is_cancelled() => {
+                producer.finish_prompt(turn_id).await;
+                return cancelled_response(&id);
+            }
             Err(error) => {
                 producer.finish_prompt(turn_id).await;
                 return super::turn_request_error(
@@ -2709,6 +2855,76 @@ async fn publish_error_boundary(producer: &Arc<UpdateProducer>, turn_id: u64) {
         .await;
 }
 
+/// A control read fails fast. Only a successful prompt can wait for a
+/// pending notification, and only before enqueueing its next observation.
+#[derive(Clone, Copy)]
+enum SessionRead<'a> {
+    Immediate(RequestTarget),
+    Turn {
+        state: &'a Mutex<DaemonAcpState>,
+        generation: u64,
+        session_id: &'a str,
+        admission_id: &'a str,
+        cancel: &'a CancellationToken,
+    },
+}
+
+impl SessionRead<'_> {
+    async fn request(
+        self,
+        link: &DaemonLink,
+        worker: &str,
+        command: DaemonCommand,
+    ) -> anyhow::Result<pa_types::daemon::DaemonResponse> {
+        let (state, generation, session_id, admission_id, cancel) = match self {
+            Self::Immediate(target) => return link.request_on(command, target).await,
+            Self::Turn {
+                state,
+                generation,
+                session_id,
+                admission_id,
+                cancel,
+            } => (state, generation, session_id, admission_id, cancel),
+        };
+        let target = RequestTarget::Prompt(generation);
+        let pending = loop {
+            let sent = {
+                let guard = state.lock().await;
+                if turn_cancelled(&guard, admission_id)
+                    || !guard.session.as_ref().is_some_and(|hosted| {
+                        hosted.acp_session_id == session_id
+                            && hosted.daemon_active_session_id == worker
+                    })
+                {
+                    return Err(DaemonConnectionError::LostResponse.into());
+                }
+                link.dispatch_to(&command, target)
+            };
+            match sent {
+                Err(error)
+                    if matches!(
+                        error.downcast_ref(),
+                        Some(DaemonConnectionError::BindingPending)
+                    ) =>
+                {
+                    // The consumer needs ACP state to apply the move. Recheck both
+                    // identity and generation at enqueue after it has drained.
+                    tokio::select! {
+                        () = cancel.cancelled() => return Err(DaemonConnectionError::LostResponse.into()),
+                        ready = link.begin_binding_commit(target) => drop(ready?),
+                    }
+                }
+                result => break result?,
+            }
+        };
+        if matches!(command, DaemonCommand::WaitForHeadlessCompletion { .. }) {
+            DaemonLink::receive_until_close(pending.1).await
+        } else {
+            link.receive_response(pending).await
+        }
+    }
+}
+
 /// The settled headless-completion snapshot answered by
 /// `wait_for_headless_completion`.
 struct HeadlessCompletionStatus {
@@ -2735,17 +2951,18 @@ async fn fetch_autonomous_status(
     link: &Arc<DaemonLink>,
     active_session_id: &str,
     wait_for_rlm_quiescence: bool,
-    target: RequestTarget,
+    target: SessionRead<'_>,
 ) -> anyhow::Result<HeadlessCompletionStatus> {
-    let response = link
-        .request_until_close(
-            &DaemonCommand::WaitForHeadlessCompletion {
+    let response = target
+        .request(
+            link,
+            active_session_id,
+            DaemonCommand::WaitForHeadlessCompletion {
                 id: None,
                 active_session_id: active_session_id.to_string(),
                 wait_for_rlm_quiescence: wait_for_rlm_quiescence.then_some(true),
                 rest: Map::default(),
             },
-            target,
         )
         .await?;
     if !response.success {
@@ -2783,16 +3000,17 @@ async fn fetch_autonomous_status(
 async fn fetch_rlm_children(
     link: &Arc<DaemonLink>,
     active_session_id: &str,
-    target: RequestTarget,
+    target: SessionRead<'_>,
 ) -> anyhow::Result<Vec<Value>> {
-    let response = link
-        .request_on(
+    let response = target
+        .request(
+            link,
+            active_session_id,
             DaemonCommand::GetRlmChildren {
                 id: None,
                 active_session_id: active_session_id.to_string(),
                 rest: Map::default(),
             },
-            target,
         )
         .await?;
     if !response.success {
@@ -2816,16 +3034,17 @@ async fn fetch_rlm_children(
 async fn fetch_semantic_edges_meta(
     link: &Arc<DaemonLink>,
     active_session_id: &str,
-    target: RequestTarget,
+    target: SessionRead<'_>,
 ) -> Option<Value> {
-    let response = link
-        .request_on(
+    let response = target
+        .request(
+            link,
+            active_session_id,
             DaemonCommand::GetSemanticEdges {
                 id: None,
                 active_session_id: active_session_id.to_string(),
                 rest: Map::default(),
             },
-            target,
         )
         .await
         .ok()?;
@@ -2843,16 +3062,17 @@ async fn fetch_semantic_edges_meta(
 async fn fetch_session_cost(
     link: &Arc<DaemonLink>,
     active_session_id: &str,
-    target: RequestTarget,
+    target: SessionRead<'_>,
 ) -> Option<f64> {
-    let response = link
-        .request_on(
+    let response = target
+        .request(
+            link,
+            active_session_id,
             DaemonCommand::GetSessionStats {
                 id: None,
                 active_session_id: active_session_id.to_string(),
                 rest: Map::default(),
             },
-            target,
         )
         .await
         .ok()?;
@@ -2965,9 +3185,12 @@ async fn handle_session_close(
                     // producer fences (TS `await configTask`).
                     let _ = config.queue.lock().await;
                     producer.close().await;
-                    let semantic_meta =
-                        fetch_semantic_edges_meta(link, &daemon_session_id, RequestTarget::Session)
-                            .await;
+                    let semantic_meta = fetch_semantic_edges_meta(
+                        link,
+                        &daemon_session_id,
+                        SessionRead::Immediate(RequestTarget::Session),
+                    )
+                    .await;
                     let _ =
                         clear_connection_servers(link, &daemon_session_id, &owner_id, state).await;
                     let mut guard = state.lock().await;
@@ -3612,12 +3835,24 @@ mod tests {
         let task = tokio::spawn({
             let link = Arc::clone(&link);
             async move {
-                let non_empty =
-                    fetch_semantic_edges_meta(&link, "daemon-1", RequestTarget::Session).await;
-                let empty =
-                    fetch_semantic_edges_meta(&link, "daemon-1", RequestTarget::Session).await;
-                let errored =
-                    fetch_semantic_edges_meta(&link, "daemon-1", RequestTarget::Session).await;
+                let non_empty = fetch_semantic_edges_meta(
+                    &link,
+                    "daemon-1",
+                    SessionRead::Immediate(RequestTarget::Session),
+                )
+                .await;
+                let empty = fetch_semantic_edges_meta(
+                    &link,
+                    "daemon-1",
+                    SessionRead::Immediate(RequestTarget::Session),
+                )
+                .await;
+                let errored = fetch_semantic_edges_meta(
+                    &link,
+                    "daemon-1",
+                    SessionRead::Immediate(RequestTarget::Session),
+                )
+                .await;
                 (non_empty, empty, errored)
             }
         });
@@ -3692,7 +3927,14 @@ mod tests {
         let mut commands = fake.take_commands();
         let task = tokio::spawn({
             let link = Arc::clone(&link);
-            async move { fetch_session_cost(&link, "daemon-1", RequestTarget::Session).await }
+            async move {
+                fetch_session_cost(
+                    &link,
+                    "daemon-1",
+                    SessionRead::Immediate(RequestTarget::Session),
+                )
+                .await
+            }
         });
         let sent = commands
             .recv()
@@ -4352,7 +4594,7 @@ mod tests {
         let state = Arc::new(Mutex::new(st));
         let mut fake = fake_link();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        assert!(reserve_session_slot(&json!(12), &state, &tx).await);
+        assert!(reserve_session_slot(&json!(12), &state, &tx, Some("session-loaded")).await);
 
         let loaded = DaemonBinding {
             active_session_id: "loaded-1".to_string(),
@@ -5268,7 +5510,7 @@ mod tests {
         let state = Arc::new(Mutex::new(st));
         let mut fake = fake_link();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        assert!(reserve_session_slot(&json!(77), &state, &tx).await);
+        assert!(reserve_session_slot(&json!(77), &state, &tx, /*load_id*/ None).await);
 
         let replacement = DaemonBinding {
             active_session_id: "daemon-new".to_string(),

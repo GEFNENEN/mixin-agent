@@ -122,7 +122,7 @@ impl LinkConnection {
     fn try_binding_commit(&self) -> anyhow::Result<OwnedRwLockWriteGuard<()>> {
         Arc::clone(&self.bindings)
             .try_write_owned()
-            .map_err(|_| DaemonConnectionError::ClosedBeforeSend.into())
+            .map_err(|_| DaemonConnectionError::BindingPending.into())
     }
 }
 
@@ -146,6 +146,8 @@ struct Established {
 /// Only a command rejected before entering the writer can be dispatched later.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DaemonConnectionError {
+    #[error("a daemon session binding update is pending")]
+    BindingPending,
     #[error("the daemon connection is closed")]
     ClosedBeforeSend,
     #[error("the daemon connection closed mid-request")]
@@ -332,16 +334,11 @@ impl DaemonLink {
         Ok(())
     }
 
-    /// Send one command envelope with no fixed cap: the response or the
-    /// link close ends the wait (turn-long commands — declared
-    /// divergence, TS caps them at 24 h; the link-close signal is the
-    /// liveness bound here, not a timer).
-    pub(crate) async fn request_until_close(
-        &self,
-        command: &DaemonCommand,
-        target: RequestTarget,
+    /// Turn-long commands have no fixed cap. The response or a link close
+    /// ends the wait, never a retry after enqueue.
+    pub(crate) async fn receive_until_close(
+        response: oneshot::Receiver<DaemonResponse>,
     ) -> anyhow::Result<DaemonResponse> {
-        let (_, response) = self.dispatch_to(command, target)?;
         response
             .await
             .map_err(|_| DaemonConnectionError::LostResponse.into())
@@ -396,15 +393,16 @@ impl DaemonLink {
         matches!(*self.shared.transport.borrow(), LinkTransportState::Restoring(recovery) if recovery.generation == generation)
     }
 
-    /// Do not let an Attach waiter overtake a binding already queued on this
-    /// socket. Wait before locking ACP state: the consumer needs that lock.
-    pub(crate) async fn begin_restore_commit(
+    /// Wait for already classified moves without holding ACP or connection
+    /// state. A retired socket cannot authorize a read on its replacement.
+    pub(crate) async fn begin_binding_commit(
         &self,
-        generation: u64,
+        target: RequestTarget,
     ) -> anyhow::Result<OwnedRwLockWriteGuard<()>> {
+        let mut transport = self.shared.transport.subscribe();
         let bindings = {
             let connection = lock(&self.shared.connection);
-            self.check_target(RequestTarget::Restore(generation))?;
+            self.check_target(target)?;
             Arc::clone(
                 &connection
                     .as_ref()
@@ -412,7 +410,11 @@ impl DaemonLink {
                     .bindings,
             )
         };
-        Ok(bindings.write_owned().await)
+        tokio::select! {
+            biased;
+            _ = transport.changed() => Err(DaemonConnectionError::ClosedBeforeSend.into()),
+            guard = bindings.write_owned() => Ok(guard),
+        }
     }
 
     /// A restored worker can move just after its Attach was committed. Close
@@ -458,6 +460,12 @@ impl DaemonLink {
             .transport
             .send_replace(LinkTransportState::Failed(reason.to_string()));
         true
+    }
+
+    /// `next_frame` removes the request before delivering any later event,
+    /// even when the response waiter has not yet resumed.
+    pub(crate) fn response_pending(&self, id: &str) -> bool {
+        lock(&self.shared.pending).contains_key(id)
     }
 
     /// Wait only after releasing the session lock used to select and enqueue
@@ -1075,8 +1083,8 @@ mod reconnect_tests {
             .expect("next generation");
         let mut pending = std::pin::pin!(async {
             let ready = link.wait_session_ready().await?;
-            link.request_until_close(&list_command(), RequestTarget::Prompt(ready))
-                .await
+            let (_, response) = link.dispatch_to(&list_command(), RequestTarget::Prompt(ready))?;
+            DaemonLink::receive_until_close(response).await
         });
         assert!(futures::poll!(&mut pending).is_pending());
         assert!(!link.fail_reconnect(stale, "stale restore timeout"));

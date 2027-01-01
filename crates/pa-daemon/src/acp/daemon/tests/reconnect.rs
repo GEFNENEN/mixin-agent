@@ -167,16 +167,7 @@ async fn finish_prompt_delivery(
         } = cmd
         {
             prompts.push(active_session_id);
-            handle_session_event_frame(
-                &link,
-                state,
-                &json!({
-                    "type": "session_event", "activeSessionId": worker,
-                    "event": { "type": "message_update", "message": { "role": "assistant" },
-                        "assistantMessageEvent": { "type": "text_delta", "delta": "answer" } }
-                }),
-            )
-            .await;
+            handle_session_event_frame(&link, state, &live_chunk(worker, "answer")).await;
         }
     }
     assert_eq!(prompts, [worker]);
@@ -584,6 +575,268 @@ async fn a_rehosting_load_subscribes_to_the_latest_worker_or_keeps_the_previous_
         }
         assert_eq!(history, ["history"]);
         assert_prompt_delivery(&mut fake, &state, tx, frames, "B", "B2").await;
+    }
+}
+
+fn live_chunk(worker: &str, text: &str) -> Value {
+    json!({
+        "type": "session_event", "activeSessionId": worker,
+        "event": { "type": "message_update", "message": { "role": "assistant" },
+            "assistantMessageEvent": { "type": "text_delta", "delta": text } }
+    })
+}
+
+#[tokio::test]
+async fn a_successful_prompt_settles_past_queued_notifications_without_replay() {
+    let mut fake = fake_link();
+    let link = Arc::clone(&fake.link);
+    let (tx, mut frames) = mpsc::unbounded_channel();
+    let mut hosted = hosted_session();
+    hosted.producer = UpdateProducer::new("acp-1", tx.clone());
+    hosted.producer.commit_session_new_response().await;
+    let state = Arc::new(Mutex::new(state(Some(hosted))));
+    let params = json!({ "sessionId": "acp-1", "prompt": [{ "type": "text", "text": "hello" }] });
+    let admission = admit_prompt(&params, &state).await.unwrap();
+    let mut turn = std::pin::pin!(prompt_turn(json!(1), params, &admission, &link, &state));
+    assert!(futures::poll!(&mut turn).is_pending());
+    let sent = fake.expect(|_| None).await;
+    assert!(
+        matches!(&sent, DaemonCommand::PromptAndWait { active_session_id, .. } if active_session_id == "daemon-1")
+    );
+    handle_session_event_frame(&link, &state, &live_chunk("daemon-1", "answer")).await;
+    let ack = fake.pending.lock().unwrap().drain().next().unwrap().1;
+    ack.send(wire_reply(&sent)).unwrap();
+
+    // Suspend the frame consumer once after the ACK and once before the
+    // first roster read. Neither notification moves this turn's worker.
+    for notification in [
+        binding_frame("Y", "daemon-1"),
+        binding_frame("other", "elsewhere"),
+    ] {
+        fake.queue_binding(notification).await;
+        let result = futures::poll!(&mut turn);
+        assert!(
+            result.is_pending(),
+            "settled before processing the binding: {result:?}"
+        );
+        assert!(fake.commands.try_recv().is_err());
+        let Some(LinkFrame::SessionBinding(frame)) = link.next_frame().await else {
+            panic!("expected queued binding");
+        };
+        assert!(!handle_session_binding_frame(&link, &state, &frame).await);
+        drop(frame);
+        assert!(futures::poll!(&mut turn).is_pending());
+        let command = fake.expect(|cmd| Some(wire_reply(&cmd))).await;
+        assert!(matches!(
+            command,
+            DaemonCommand::WaitForHeadlessCompletion { .. } | DaemonCommand::GetRlmChildren { .. }
+        ));
+    }
+    let reply = loop {
+        tokio::select! {
+            reply = &mut turn => break reply,
+            cmd = fake.expect(|cmd| Some(wire_reply(&cmd))) => assert!(!matches!(cmd, DaemonCommand::PromptAndWait { .. })),
+        }
+    };
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    let mut chunks = Vec::new();
+    while let Ok(frame) = frames.try_recv() {
+        if let Some(text) = frame["params"]["update"]["content"]["text"].as_str() {
+            chunks.push(text.to_string());
+        }
+    }
+    assert_eq!(chunks, ["answer"]);
+    release_turn_slot(&state, &admission).await;
+    assert_prompt_delivery(&mut fake, &state, tx, frames, "acp-1", "daemon-1").await;
+}
+
+#[tokio::test]
+async fn a_pending_turn_read_yields_to_cancellation_and_connection_loss() {
+    enum Interrupt {
+        Cancel,
+        Disconnect,
+    }
+    for interrupt in [Interrupt::Cancel, Interrupt::Disconnect] {
+        let mut fake = fake_link();
+        let link = Arc::clone(&fake.link);
+        let state = Arc::new(Mutex::new(state(Some(hosted_session()))));
+        let params = json!({"sessionId":"acp-1", "prompt":[{"type":"text", "text":"one"}]});
+        let admission = admit_prompt(&params, &state).await.unwrap();
+        let mut turn = std::pin::pin!(prompt_turn(
+            json!(2),
+            params.clone(),
+            &admission,
+            &link,
+            &state
+        ));
+        assert!(futures::poll!(&mut turn).is_pending());
+        let sent = fake.expect(|cmd| Some(wire_reply(&cmd))).await;
+        assert!(matches!(sent, DaemonCommand::PromptAndWait { .. }));
+        assert!(futures::poll!(&mut turn).is_pending());
+        let status = fake.expect(|cmd| Some(wire_reply(&cmd))).await;
+        assert!(matches!(
+            status,
+            DaemonCommand::WaitForHeadlessCompletion { .. }
+        ));
+        fake.queue_binding(binding_frame("other", "new")).await;
+        assert!(futures::poll!(&mut turn).is_pending());
+        assert!(fake.commands.try_recv().is_err());
+
+        // Neither path may require the blocked consumer to drain the frame.
+        match interrupt {
+            Interrupt::Cancel => assert!(matches!(
+                cancel_order(&params, &state).await,
+                CancelOrder::Armed(_)
+            )),
+            Interrupt::Disconnect => {
+                fake.reconnect(2);
+                link.open_session_gate(2, || {});
+            }
+        }
+        let std::task::Poll::Ready(reply) = futures::poll!(&mut turn) else {
+            panic!("old turn was still waiting for the binding");
+        };
+        match interrupt {
+            Interrupt::Cancel => assert_eq!(reply, cancelled_response(&json!(2))),
+            Interrupt::Disconnect => {
+                assert_eq!(reply["error"]["data"]["kind"], "daemon_connection");
+            }
+        }
+        assert!(fake.commands.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn a_load_splices_live_events_after_history_only_on_commit() {
+    #[derive(Clone, Copy)]
+    enum Finish {
+        Rejected,
+        EarlyCancel,
+        Cancelled,
+        Moved,
+        Overflow,
+        Commit,
+    }
+
+    let mut fake = fake_link();
+    let link = Arc::clone(&fake.link);
+    let state = Arc::new(Mutex::new(DaemonAcpState {
+        binding: reconnect_binding(),
+        ..DaemonAcpState::default()
+    }));
+    let (tx, mut frames) = mpsc::unbounded_channel();
+    let options = load_options();
+    for (id, finish) in [
+        Finish::Rejected,
+        Finish::EarlyCancel,
+        Finish::Cancelled,
+        Finish::Moved,
+        Finish::Overflow,
+        Finish::Commit,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut load = std::pin::pin!(crate::acp::sessions::handle_session_load(
+            json!(id),
+            json!({ "sessionId": "B", "mcpServers": [] }),
+            &link,
+            &state,
+            &options,
+            tx.clone(),
+        ));
+        loop {
+            let cmd = tokio::select! {
+                () = &mut load => break,
+                cmd = fake.expect(|cmd| match cmd {
+                    DaemonCommand::GetMessages { .. } | DaemonCommand::GetAvailableModels { .. } | DaemonCommand::GetRlmChildren { .. } => None,
+                    _ => Some(wire_reply(&cmd)),
+                }) => cmd,
+            };
+            let text = match cmd {
+                DaemonCommand::Attach { .. } if matches!(finish, Finish::EarlyCancel) => {
+                    let _ = cancel_order(&json!({"sessionId":"B"}), &state).await;
+                    continue;
+                }
+                DaemonCommand::GetMessages { .. } => {
+                    // The link removes the waiter between the snapshot and the
+                    // next event. The load task has not run again yet.
+                    let key = fake.pending.lock().unwrap().keys().next().unwrap().clone();
+                    assert!(link.response_pending(&key));
+                    handle_session_event_frame(&link, &state, &live_chunk("worker-B", "history"))
+                        .await;
+                    let reply = fake.pending.lock().unwrap().remove(&key).unwrap();
+                    reply
+                        .send(daemon_response(
+                            "get_messages",
+                            Some(json!({
+                                "messages": [{"role":"user", "content":"history", "timestamp":1}]
+                            })),
+                        ))
+                        .unwrap();
+                    assert!(!link.response_pending(&key));
+                    handle_session_event_frame(&link, &state, &live_chunk("worker-B", "cut")).await;
+                    continue;
+                }
+                DaemonCommand::GetAvailableModels { .. } => "first",
+                DaemonCommand::GetRlmChildren { .. } => "second",
+                _ => continue,
+            };
+            let held = fake.pending.lock().unwrap().drain().next().unwrap().1;
+            handle_session_event_frame(&link, &state, &live_chunk("daemon-old", "foreign")).await;
+            handle_session_event_frame(&link, &state, &live_chunk("worker-B", text)).await;
+            let mut response = wire_reply(&cmd);
+            if matches!(cmd, DaemonCommand::GetRlmChildren { .. }) {
+                // Equal text deltas are distinct events, not duplicates.
+                handle_session_event_frame(&link, &state, &live_chunk("worker-B", text)).await;
+                match finish {
+                    Finish::Rejected => response.success = false,
+                    Finish::Cancelled => {
+                        assert!(matches!(
+                            cancel_order(&json!({"sessionId":"B"}), &state).await,
+                            CancelOrder::None
+                        ));
+                    }
+                    Finish::Moved => {
+                        assert!(
+                            handle_session_binding_frame(
+                                &link,
+                                &state,
+                                &binding_frame("worker-B", "B3")
+                            )
+                            .await
+                        );
+                    }
+                    Finish::Overflow => {
+                        let event = json!({"activeSessionId": "worker-B", "event": {}});
+                        for _ in 0..crate::backpressure::TARGETED_EVENT_QUEUE_CAPACITY {
+                            handle_session_event_frame(&link, &state, &event).await;
+                        }
+                    }
+                    Finish::EarlyCancel | Finish::Commit => {}
+                }
+            }
+            assert!(frames.try_recv().is_err(), "published before committing B");
+            held.send(response).unwrap();
+        }
+        if !matches!(finish, Finish::Commit) {
+            assert_eq!(frames.try_recv().unwrap()["error"]["code"], -32603);
+            assert!(frames.try_recv().is_err());
+            assert_eq!(state.lock().await.binding.session_id, "acp-1");
+            continue;
+        }
+        let mut chunks = Vec::new();
+        loop {
+            let frame = frames.try_recv().unwrap();
+            if frame["id"] == id {
+                assert!(frame.get("result").is_some(), "{frame}");
+                break;
+            }
+            assert_eq!(frame["params"]["sessionId"], "B");
+            chunks.push(frame["params"]["update"]["content"]["text"].clone());
+        }
+        assert_eq!(chunks, ["history", "cut", "first", "second", "second"]);
+        assert!(frames.try_recv().is_err());
     }
 }
 
