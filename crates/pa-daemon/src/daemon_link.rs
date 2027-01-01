@@ -55,10 +55,11 @@ pub(crate) enum LinkFrame {
 }
 
 /// Keep a delivered move outstanding from the socket reader until the
-/// consumer has applied it. Only an Attach commit takes the exclusive side.
+/// consumer has applied it. Selecting a worker takes the exclusive side
+/// through enqueue or commit, never while awaiting a response.
 pub(crate) struct SessionBindingFrame {
     frame: Value,
-    _pending: OwnedRwLockReadGuard<()>,
+    pending: OwnedRwLockReadGuard<()>,
 }
 
 impl std::ops::Deref for SessionBindingFrame {
@@ -73,7 +74,7 @@ impl ReadFrame {
     async fn binding(frame: Value, bindings: Arc<RwLock<()>>) -> Self {
         Self::Frame(LinkFrame::SessionBinding(SessionBindingFrame {
             frame,
-            _pending: bindings.read_owned().await,
+            pending: bindings.read_owned().await,
         }))
     }
 }
@@ -98,7 +99,10 @@ enum LinkTransportState {
 
 #[derive(Clone, Copy)]
 pub(crate) enum RequestTarget {
+    /// Work already addressed to a worker, including Attach and cleanup.
     Session,
+    /// Select the current binding, without waiting for a move to settle.
+    Binding,
     Prompt(u64),
     Restore(u64),
 }
@@ -110,6 +114,16 @@ struct LinkConnection {
     bindings: Arc<RwLock<()>>,
     protocol_version: u64,
     server_capabilities: Vec<String>,
+}
+
+impl LinkConnection {
+    // The frame consumer needs ACP state, which the caller may already hold.
+    // Never wait here. An unsent prompt can re-resolve outside both locks.
+    fn try_binding_commit(&self) -> anyhow::Result<OwnedRwLockWriteGuard<()>> {
+        Arc::clone(&self.bindings)
+            .try_write_owned()
+            .map_err(|_| DaemonConnectionError::ClosedBeforeSend.into())
+    }
 }
 
 /// How a link recovers from a closed daemon connection. `None` keeps the
@@ -220,21 +234,25 @@ impl DaemonLink {
         }
     }
 
-    /// Capture the current subscription without waiting for a reconnect.
+    /// Pin only the socket: a re-host Attach can itself be processing a move.
     pub(crate) fn pin_session(&self) -> anyhow::Result<Arc<Self>> {
-        self.on_ready_session(|generation| {
-            Arc::new(Self {
-                shared: Arc::clone(&self.shared),
-                session_generation: Some(generation),
-            })
-        })
-    }
-
-    /// Do not let a socket swap race the last check and a binding change.
-    /// Callers take their session lock first and never await in `commit`.
-    pub(crate) fn on_ready_session<T>(&self, commit: impl FnOnce(u64) -> T) -> anyhow::Result<T> {
         let _connection = lock(&self.shared.connection);
         let generation = self.check_target(RequestTarget::Session)?;
+        Ok(Arc::new(Self {
+            shared: Arc::clone(&self.shared),
+            session_generation: Some(generation),
+        }))
+    }
+
+    /// A load commits under the same socket and binding fences as dispatch.
+    /// Callers take their session lock first and never await in `commit`.
+    pub(crate) fn on_ready_session<T>(&self, commit: impl FnOnce(u64) -> T) -> anyhow::Result<T> {
+        let connection = lock(&self.shared.connection);
+        let generation = self.check_target(RequestTarget::Binding)?;
+        let _binding = connection
+            .as_ref()
+            .ok_or(DaemonConnectionError::ClosedBeforeSend)?
+            .try_binding_commit()?;
         Ok(commit(generation))
     }
 
@@ -256,6 +274,17 @@ impl DaemonLink {
                         let _ = tx.send(response);
                     }
                 }
+                // A failed writer can retire a socket while the reader still
+                // has moves buffered. Each socket owns a distinct binding lock.
+                Some(ReadFrame::Frame(LinkFrame::SessionBinding(ref moved)))
+                    if lock(&self.shared.connection)
+                        .as_ref()
+                        .is_none_or(|current| {
+                            !Arc::ptr_eq(
+                                &current.bindings,
+                                OwnedRwLockReadGuard::rwlock(&moved.pending),
+                            )
+                        }) => {}
                 Some(ReadFrame::Frame(frame)) => return Some(frame),
                 None => {
                     let recovery = self.connection_died(&mut lock(&self.shared.connection))?;
@@ -276,7 +305,8 @@ impl DaemonLink {
         command: DaemonCommand,
         target: RequestTarget,
     ) -> anyhow::Result<DaemonResponse> {
-        self.exchange(&command, Some(REQUEST_TIMEOUT), target).await
+        self.receive_response(self.dispatch_to(&command, target)?)
+            .await
     }
 
     /// Whether the linked daemon advertised `capability` in its hello: the
@@ -311,7 +341,10 @@ impl DaemonLink {
         command: &DaemonCommand,
         target: RequestTarget,
     ) -> anyhow::Result<DaemonResponse> {
-        self.exchange(command, None, target).await
+        let (_, response) = self.dispatch_to(command, target)?;
+        response
+            .await
+            .map_err(|_| DaemonConnectionError::LostResponse.into())
     }
 
     /// Only a new prompt waits for recovery. Resolve its active id after this
@@ -319,12 +352,29 @@ impl DaemonLink {
     pub(crate) async fn wait_session_ready(&self) -> anyhow::Result<u64> {
         let mut state = self.shared.transport.subscribe();
         loop {
-            match &*state.borrow_and_update() {
-                LinkTransportState::Ready(generation) => return Ok(*generation),
-                LinkTransportState::Failed(reason) => {
-                    return Err(DaemonConnectionError::Failed(reason.clone()).into());
+            let ready = {
+                let connection = lock(&self.shared.connection);
+                match &*state.borrow_and_update() {
+                    LinkTransportState::Ready(generation) => {
+                        let socket = connection
+                            .as_ref()
+                            .ok_or(DaemonConnectionError::ClosedBeforeSend)?;
+                        Some((*generation, Arc::clone(&socket.bindings)))
+                    }
+                    LinkTransportState::Failed(reason) => {
+                        return Err(DaemonConnectionError::Failed(reason.clone()).into());
+                    }
+                    LinkTransportState::Restoring(_) | LinkTransportState::Reconnecting(_) => None,
                 }
-                LinkTransportState::Restoring(_) | LinkTransportState::Reconnecting(_) => {}
+            };
+            if let Some((generation, bindings)) = ready {
+                // A queued move can close a previously ready gate. Drop both
+                // locks before waiting; dispatch rechecks after id resolution.
+                tokio::select! {
+                    biased;
+                    _ = state.changed() => continue,
+                    _ = bindings.write() => return Ok(generation),
+                }
             }
             state
                 .changed()
@@ -410,23 +460,19 @@ impl DaemonLink {
         true
     }
 
-    async fn exchange(
+    /// Wait only after releasing the session lock used to select and enqueue
+    /// the command. Once enqueued, even a lost reply must never cause replay.
+    pub(crate) async fn receive_response(
         &self,
-        command: &DaemonCommand,
-        timeout: Option<Duration>,
-        target: RequestTarget,
+        (id, rx): (String, oneshot::Receiver<DaemonResponse>),
     ) -> anyhow::Result<DaemonResponse> {
-        let (id, rx) = self.dispatch_to(command, target)?;
-        // Once enqueued the outcome is unknown, even if the socket closes
-        // before the response. Never replay the command.
-        match timeout {
-            Some(timeout) => tokio::time::timeout(timeout, rx).await.map_err(|_| {
+        tokio::time::timeout(REQUEST_TIMEOUT, rx)
+            .await
+            .map_err(|_| {
                 lock(&self.shared.pending).remove(&id);
                 DaemonConnectionError::ResponseTimeout
-            })?,
-            None => rx.await,
-        }
-        .map_err(|_| DaemonConnectionError::LostResponse.into())
+            })?
+            .map_err(|_| DaemonConnectionError::LostResponse.into())
     }
 
     /// Reader EOF and a closed writer retire the same connection once. The
@@ -512,7 +558,7 @@ impl DaemonLink {
     fn check_target(&self, target: RequestTarget) -> anyhow::Result<u64> {
         let generation = match &*self.shared.transport.borrow() {
             LinkTransportState::Ready(current) => match target {
-                RequestTarget::Session => Some(*current),
+                RequestTarget::Binding | RequestTarget::Session => Some(*current),
                 RequestTarget::Prompt(generation) => (generation == *current).then_some(generation),
                 RequestTarget::Restore(_) => None,
             },
@@ -559,6 +605,12 @@ impl DaemonLink {
             command,
         };
         let line = serde_json::to_string(&envelope)?;
+        let _binding = match target {
+            RequestTarget::Binding | RequestTarget::Prompt(_) => {
+                Some(current.try_binding_commit()?)
+            }
+            RequestTarget::Session | RequestTarget::Restore(_) => None,
+        };
         let (tx, rx) = oneshot::channel();
         // The gate/generation check, registration and enqueue all hold the
         // connection lock. A concurrent close cannot strand a pending request.

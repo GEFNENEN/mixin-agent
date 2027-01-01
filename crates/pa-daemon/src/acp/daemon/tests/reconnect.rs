@@ -33,6 +33,15 @@ fn wire_reply(command: &DaemonCommand) -> DaemonResponse {
     }
 }
 
+fn load_options() -> DaemonAcpOptions {
+    DaemonAcpOptions {
+        socket_path: PathBuf::new(),
+        actual_cwd: PathBuf::from("/tmp"),
+        product_version: String::new(),
+        create: serde_json::from_value(json!({ "type": "create", "config": {} })).unwrap(),
+    }
+}
+
 #[tokio::test]
 async fn a_load_interrupted_during_model_discovery_never_loses_the_stream() {
     let mut fake = fake_link();
@@ -41,12 +50,7 @@ async fn a_load_interrupted_during_model_discovery_never_loses_the_stream() {
         binding: reconnect_binding(),
         ..DaemonAcpState::default()
     }));
-    let options = DaemonAcpOptions {
-        socket_path: PathBuf::new(),
-        actual_cwd: PathBuf::from("/tmp"),
-        product_version: String::new(),
-        create: serde_json::from_value(json!({ "type": "create", "config": {} })).unwrap(),
-    };
+    let options = load_options();
     let (tx, mut frames) = mpsc::unbounded_channel();
     let mut subscribed = false;
     // Only the host may explicitly retry a rejected load. A successful load
@@ -125,14 +129,14 @@ async fn assert_prompt_delivery(
     fake: &mut crate::daemon_link::test_support::FakeLink,
     state: &Arc<Mutex<DaemonAcpState>>,
     tx: producer::FrameSink,
-    mut frames: mpsc::UnboundedReceiver<Value>,
+    frames: mpsc::UnboundedReceiver<Value>,
     session_id: &str,
     worker: &str,
 ) {
     let link = Arc::clone(&fake.link);
     let params = json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "next" }] });
     let admission = admit_prompt(&params, state).await.unwrap();
-    let mut turn = std::pin::pin!(handle_session_prompt(
+    let turn = std::pin::pin!(handle_session_prompt(
         json!(4),
         params,
         admission,
@@ -140,6 +144,18 @@ async fn assert_prompt_delivery(
         state,
         tx
     ));
+    finish_prompt_delivery(fake, state, turn, frames, session_id, worker).await;
+}
+
+async fn finish_prompt_delivery(
+    fake: &mut crate::daemon_link::test_support::FakeLink,
+    state: &Arc<Mutex<DaemonAcpState>>,
+    mut turn: impl std::future::Future<Output = ()> + Unpin,
+    mut frames: mpsc::UnboundedReceiver<Value>,
+    session_id: &str,
+    worker: &str,
+) {
+    let link = Arc::clone(&fake.link);
     let mut prompts = Vec::new();
     loop {
         let cmd = tokio::select! {
@@ -339,6 +355,236 @@ async fn durable_restore_with_rehost(order: RehostOrder) {
     assert!(frames.try_recv().unwrap()["result"]["sessions"].is_array());
     assert_prompt_delivery(&mut fake, &state, tx, frames, "acp-1", "latest").await;
     assert!(fake.commands.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_queued_move_on_a_ready_socket_fences_list_and_prompt() {
+    let mut fake = fake_link();
+    let link = Arc::clone(&fake.link);
+    let (tx, mut frames) = mpsc::unbounded_channel();
+    let mut hosted = hosted_session();
+    hosted.producer = UpdateProducer::new("acp-1", tx.clone());
+    hosted.producer.commit_session_new_response().await;
+    let state = Arc::new(Mutex::new(DaemonAcpState {
+        binding: reconnect_binding(),
+        session: Some(hosted),
+        ..DaemonAcpState::default()
+    }));
+    // A queued frame from the retired socket must not win even if its
+    // predecessor matches the id returned by the new Attach.
+    let mut retired_move = binding_frame("Y", "old-generation");
+    retired_move["sessionId"] = json!("acp-1");
+    fake.queue_binding(retired_move).await;
+    fake.reconnect(2);
+    let (restored, _) = tokio::join!(
+        reattach_session_after_reconnect(&link, &state, 2),
+        fake.expect(|_| Some(daemon_response(
+            "attach",
+            Some(json!({ "activeSessionId": "Y" }))
+        ))),
+    );
+    restored.unwrap();
+    assert_eq!(link.wait_session_ready().await.unwrap(), 2);
+    // Park resolution *after* the prompt observes Ready(Y), so a check in
+    // wait_session_ready alone cannot satisfy the enqueue invariant.
+    let (release, waiting) = tokio::sync::watch::channel(false);
+    state
+        .lock()
+        .await
+        .pending_rehost_attach
+        .insert("Y".to_string(), waiting);
+    let params = json!({ "sessionId": "acp-1", "prompt": [{ "type": "text", "text": "next" }] });
+    let admission = admit_prompt(&params, &state).await.unwrap();
+    let mut turn = std::pin::pin!(handle_session_prompt(
+        json!(4),
+        params,
+        admission,
+        &link,
+        &state,
+        tx.clone()
+    ));
+    assert!(futures::poll!(&mut turn).is_pending());
+    assert_eq!(release.receiver_count(), 2);
+    let mut moved = binding_frame("Y", "Z");
+    moved["sessionId"] = json!("acp-1");
+    fake.queue_binding(moved).await;
+
+    // Stop the consumer after the reader has accepted the move. Controls
+    // fail fast; an unsent prompt must wait and resolve the new target.
+    let mut list = std::pin::pin!(crate::acp::sessions::handle_session_list(
+        json!(3),
+        json!({}),
+        &link,
+        &state,
+        tx.clone(),
+    ));
+    let listed = futures::poll!(&mut list);
+    release.send(true).unwrap();
+    assert!(futures::poll!(&mut turn).is_pending());
+    let mut early = Vec::new();
+    while let Ok(line) = fake.commands.try_recv() {
+        let msg: Value = serde_json::from_str(&line).unwrap();
+        early.push(msg["command"].clone());
+    }
+    assert!(early.is_empty(), "sent before processing Y -> Z: {early:?}");
+    assert!(fake.pending.lock().unwrap().is_empty());
+    assert!(listed.is_ready());
+    assert_eq!(frames.try_recv().unwrap()["error"]["code"], -32603);
+    let Some(LinkFrame::SessionBinding(frame)) = link.next_frame().await else {
+        panic!("missing queued binding");
+    };
+    assert!(handle_session_binding_frame(&link, &state, &frame).await);
+    drop(frame);
+    let attach = fake.expect(|_| Some(daemon_response("attach", None))).await;
+    assert!(
+        matches!(attach, DaemonCommand::Attach { active_session_id, .. } if active_session_id == "Z")
+    );
+    finish_prompt_delivery(&mut fake, &state, turn, frames, "acp-1", "Z").await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LoadMove {
+    CandidateOnly,
+    Both,
+    Refused,
+    QueuedAtCommit,
+}
+
+#[tokio::test]
+async fn a_rehosting_load_subscribes_to_the_latest_worker_or_keeps_the_previous_session() {
+    for movement in [
+        LoadMove::CandidateOnly,
+        LoadMove::Both,
+        LoadMove::Refused,
+        LoadMove::QueuedAtCommit,
+    ] {
+        let move_bound = !matches!(movement, LoadMove::CandidateOnly);
+        let mut fake = fake_link();
+        let link = Arc::clone(&fake.link);
+        let state = Arc::new(Mutex::new(DaemonAcpState {
+            binding: reconnect_binding(),
+            ..DaemonAcpState::default()
+        }));
+        fake.reconnect(2);
+        let (restored, _) = tokio::join!(
+            reattach_session_after_reconnect(&link, &state, 2),
+            fake.expect(|cmd| Some(wire_reply(&cmd))),
+        );
+        restored.unwrap();
+        let options = load_options();
+        let (tx, mut frames) = mpsc::unbounded_channel();
+        let mut load = std::pin::pin!(crate::acp::sessions::handle_session_load(
+            json!(1),
+            json!({ "sessionId": "B", "mcpServers": [] }),
+            &link,
+            &state,
+            &options,
+            tx.clone(),
+        ));
+        let mut subscriptions = Vec::new();
+        let mut detached = Vec::new();
+        loop {
+            let cmd = tokio::select! {
+                () = &mut load => break,
+                cmd = fake.expect(|cmd| match cmd {
+                    DaemonCommand::GetAvailableModels { .. } => None,
+                    DaemonCommand::Attach { ref active_session_id, .. }
+                        if active_session_id == "B2" && matches!(movement, LoadMove::Refused) => {
+                            Some(DaemonResponse { success: false, error: Some("B2 unavailable".to_string()), ..wire_reply(&cmd) })
+                        }
+                    DaemonCommand::GetMessages { .. } => Some(daemon_response("get_messages", Some(json!({
+                        "messages": [{"role":"user", "content":"history", "timestamp":1}]
+                    })))),
+                    _ => Some(wire_reply(&cmd)),
+                }) => cmd,
+            };
+            match cmd {
+                DaemonCommand::Attach {
+                    active_session_id, ..
+                } => subscriptions.push(active_session_id),
+                DaemonCommand::Detach {
+                    active_session_id: Some(id),
+                    ..
+                } => detached.push(id),
+                DaemonCommand::GetRlmChildren {
+                    active_session_id, ..
+                } => {
+                    assert_eq!(active_session_id, "B2");
+                    if matches!(movement, LoadMove::QueuedAtCommit) {
+                        // The final wire reply is in, but a newer move is already queued.
+                        let mut next = binding_frame("B2", "B3");
+                        next["sessionId"] = json!("B");
+                        fake.queue_binding(next).await;
+                    }
+                }
+                DaemonCommand::GetAvailableModels { .. } => {
+                    let picker = fake.pending.lock().unwrap().drain().next().unwrap().1;
+                    if move_bound {
+                        let mut movement = binding_frame("daemon-old", "A2");
+                        movement["sessionId"] = json!("acp-1");
+                        assert!(handle_session_binding_frame(&link, &state, &movement).await);
+                    }
+                    let mut moved = binding_frame("worker-B", "B2");
+                    moved["sessionId"] = json!("unrelated");
+                    assert!(!handle_session_binding_frame(&link, &state, &moved).await);
+                    moved["sessionId"] = json!("B");
+                    assert!(handle_session_binding_frame(&link, &state, &moved).await);
+                    if move_bound {
+                        let attach = fake.expect(|cmd| Some(wire_reply(&cmd))).await;
+                        assert!(
+                            matches!(attach, DaemonCommand::Attach { active_session_id, .. } if active_session_id == "A2")
+                        );
+                        assert_eq!(link.wait_session_ready().await.unwrap(), 2);
+                    }
+                    picker.send(wire_reply(&cmd)).unwrap();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(subscriptions, ["worker-B", "B2"], "{movement:?}");
+        if matches!(movement, LoadMove::Refused | LoadMove::QueuedAtCommit) {
+            let rejected = frames.try_recv().unwrap();
+            assert_eq!(rejected["error"]["code"], -32603, "{rejected}");
+            assert!(frames.try_recv().is_err(), "no B history on failure");
+            assert_eq!(detached, ["B2"]);
+            if matches!(movement, LoadMove::QueuedAtCommit) {
+                let Some(LinkFrame::SessionBinding(frame)) = link.next_frame().await else {
+                    panic!("missing queued load supersede");
+                };
+                assert!(!handle_session_binding_frame(&link, &state, &frame).await);
+            }
+            let mut reopen = std::pin::pin!(handle_session_new(
+                json!(2),
+                json!({}),
+                &link,
+                &state,
+                tx.clone()
+            ));
+            loop {
+                tokio::select! {
+                    () = &mut reopen => break,
+                    _ = fake.expect(|cmd| Some(wire_reply(&cmd))) => {}
+                }
+            }
+            assert_eq!(frames.try_recv().unwrap()["result"]["sessionId"], "acp-1");
+            assert_prompt_delivery(&mut fake, &state, tx, frames, "acp-1", "A2").await;
+            continue;
+        }
+        assert_eq!(detached, [if move_bound { "A2" } else { "daemon-old" }]);
+        let mut history = Vec::new();
+        loop {
+            let frame = frames.try_recv().unwrap();
+            if frame["id"] == 1 {
+                assert!(frame.get("result").is_some(), "{frame}");
+                break;
+            }
+            if frame["params"]["update"]["sessionUpdate"] == "user_message_chunk" {
+                history.push(frame["params"]["update"]["content"]["text"].clone());
+            }
+        }
+        assert_eq!(history, ["history"]);
+        assert_prompt_delivery(&mut fake, &state, tx, frames, "B", "B2").await;
+    }
 }
 
 #[tokio::test]
