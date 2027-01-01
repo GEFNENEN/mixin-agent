@@ -24,14 +24,23 @@ fn internal_error(id: &Value, details: &str) -> Value {
     )
 }
 
+/// Classify local wire errors by their source, never by a worker's message.
+fn turn_request_error(id: &Value, error: &anyhow::Error, details: &str) -> Value {
+    if error.is::<crate::daemon_link::DaemonConnectionError>() {
+        return classified_turn_error(id, "daemon_connection", "daemon_connection", details);
+    }
+    turn_failure_error(id, &error.to_string(), details)
+}
+
 /// The failed-prompt reply: the nano-rlm #200 `kind`/`retryable` contract.
 /// `kind` is `"model_transport"` for the exhausted model connection family
 /// (`network_error`/`stream_drop`/`timeout` — the one class a host may
-/// re-prompt on) or a context overflow (pa-ai's provider pattern table);
-/// every other failure carries the #2117 classifier's category. The fine
-/// #2117 category rides separately in `category`. `retryable` is true only
-/// for `model_transport`: the harness auto-retry is already exhausted by
-/// the time this reply exists, and a host retry is a fresh prompt, not an
+/// re-prompt on), `"daemon_connection"` for a lost daemon link, or a
+/// context overflow (pa-ai's provider pattern table); every other failure
+/// carries the #2117 classifier's category. The fine #2117 category rides
+/// separately in `category`. `retryable` is true only for
+/// `model_transport`: the harness auto-retry is already exhausted by the
+/// time this reply exists, and a host retry is a fresh prompt, not an
 /// idempotent replay — `session/prompt` persists the user row and
 /// side-effecting tools may already have run, so a rate limit, an empty
 /// balance, or a lost supervisor link must not be marked retryable. The
@@ -51,6 +60,10 @@ fn turn_failure_error(id: &Value, failure: &str, details: &str) -> Value {
     } else {
         classification.category
     };
+    classified_turn_error(id, kind, category, details)
+}
+
+fn classified_turn_error(id: &Value, kind: &str, category: &str, details: &str) -> Value {
     jsonrpc::error_response(
         id,
         jsonrpc::INTERNAL_ERROR,
@@ -172,12 +185,11 @@ mod tests {
     }
 
     #[test]
-    fn unclassified_and_link_failures_are_classified_not_retryable() {
+    fn unclassified_failures_are_classified_not_retryable() {
         // A host can tell "classified, not retryable" from an untyped
         // error: every failed-prompt arm carries the typed data.
         for failure in [
             "Prompt cannot be empty",
-            "the daemon connection closed mid-request",
             "an opaque harness crash",
             "Failed to publish ACP completion",
         ] {
@@ -186,5 +198,23 @@ mod tests {
             assert_eq!(data["category"], "other", "{failure}: {data}");
             assert_eq!(data["retryable"], false, "{failure}: {data}");
         }
+    }
+
+    #[test]
+    fn daemon_link_failures_carry_the_daemon_connection_kind() {
+        let detail = "the daemon connection closed mid-request";
+        let error = anyhow::Error::new(crate::daemon_link::DaemonConnectionError::LostResponse);
+        let data = turn_request_error(&json!(1), &error, detail);
+        assert_eq!(
+            data["error"]["data"],
+            json!({
+                "details": detail,
+                "kind": "daemon_connection",
+                "category": "daemon_connection",
+                "retryable": false,
+            })
+        );
+        // A worker quoting the exact same text is not a local I/O failure.
+        assert_ne!(error_data(detail)["kind"], "daemon_connection");
     }
 }

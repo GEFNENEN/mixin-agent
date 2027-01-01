@@ -30,15 +30,19 @@ struct AcpChild {
     stdin: Option<std::process::ChildStdin>,
     lines: Receiver<String>,
     next_id: u64,
-    /// Held (never read) so the child's cwd directory outlives the process:
-    /// dropping the tempdir deletes it and the child's `current_dir` fails.
-    /// `None` for a second child sharing another child's home.
-    _home: Option<tempfile::TempDir>,
+    /// Held so the child's cwd directory outlives the process: dropping the
+    /// tempdir deletes it and the child's `current_dir` fails. `None` for a
+    /// second child sharing another child's home. The restart tests read it
+    /// to spawn a successor supervisor in the same sandbox.
+    home: Option<tempfile::TempDir>,
     spawn_stderr: Option<std::process::ChildStderr>,
     /// The sandboxed supervisor socket the child spawned: the drop shuts
     /// the supervisor down with it (a killed child must not leak the
     /// supervisor into later test binaries).
     socket: std::path::PathBuf,
+    /// Replacement supervisors a restart test spawned on the same socket;
+    /// the drop kills them too.
+    successors: Vec<Child>,
 }
 
 impl AcpChild {
@@ -73,10 +77,42 @@ impl AcpChild {
             stdin: Some(stdin),
             lines,
             next_id: 0,
-            _home: home,
+            home,
             spawn_stderr: Some(stderr),
             socket,
+            successors: Vec::new(),
         }
+    }
+
+    /// The sandboxed home directory the child runs in.
+    fn home(&self) -> &std::path::Path {
+        self.home
+            .as_ref()
+            .expect("the sandbox home outlives the child")
+            .path()
+    }
+
+    /// A dead listener does not prove ACP has observed the lost connection.
+    /// Use a read-only request on the same link as the disconnect barrier.
+    fn disconnect_supervisor(&mut self) {
+        kill_process(supervisor_pid(&self.socket));
+        wait_socket_gone(&self.socket);
+        let list = self.request("session/list", &json!({}));
+        let (unavailable, _) = self.wait_response(list, Duration::from_secs(5));
+        assert_eq!(unavailable["error"]["code"], -32603, "{unavailable}");
+    }
+
+    /// Start a replacement sandboxed supervisor on the child's socket (the
+    /// daemon restart under test), keeping the process handle for cleanup.
+    fn spawn_successor_supervisor(&mut self) {
+        let home = self.home().to_path_buf();
+        let mut command = daemon_attached_command(&home, &self.socket, &["--mode", "daemon"]);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = command.spawn().expect("spawn successor supervisor");
+        self.successors.push(child);
     }
 
     /// The daemon-attached transport: the child spawns its own sandboxed
@@ -253,6 +289,12 @@ fn daemon_attached_command(
         .arg("--daemon-socket")
         .arg(socket)
         .env("HOME", home)
+        // The sandbox is the temp dir: ambient agent-dir/session-dir
+        // overrides (a mixin-agent-launched test runner carries them) would
+        // point the daemon at the real user store instead.
+        .env_remove(pa_daemon::paths::AGENT_DIR_ENV)
+        .env_remove(pa_daemon::paths::SESSION_DIR_ENV)
+        .env_remove("PRIME_AGENT_ACP_RECONNECT_WINDOW_MS")
         .env("PRIME_AGENT_FAUX_SCRIPT", home.join("worker-script.json"))
         .env(
             pa_daemon::worker::WORKER_SUPERVISOR_LOST_EXIT_MS_ENV,
@@ -291,7 +333,16 @@ fn read_child_stderr(stderr: std::process::ChildStderr) -> String {
         use std::io::Read;
         let mut text = String::new();
         let mut stderr = stderr;
-        let _ = stderr.read_to_string(&mut text);
+        let mut buf = [0u8; 4096];
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    text.push_str(&String::from_utf8_lossy(&buf[..read]));
+                    let _ = tx.send(text.clone());
+                }
+            }
+        }
         let _ = tx.send(text);
     });
     rx.recv_timeout(Duration::from_millis(500))
@@ -309,6 +360,10 @@ impl Drop for AcpChild {
             }
         }
         shutdown_sandboxed_daemon(&self.socket);
+        for mut successor in self.successors.drain(..) {
+            let _ = successor.kill();
+            let _ = successor.wait();
+        }
     }
 }
 
@@ -1752,13 +1807,14 @@ fn acp_failed_prompt_error_data_marks_provider_failures_not_retryable() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn acp_daemon_attached_supervisor_loss_fails_the_prompt() {
     // The supervisor dies while a prompt is in flight: the pending
     // request must fail fast with an error response, never hang, because
     // the link close is the turn's liveness bound (turn-long requests
-    // carry no timer).
+    // carry no timer). The failure is typed as the daemon connection so
+    // the host can tell it from a harness failure, and the ACP process
+    // keeps serving after the link reconnects.
     let mut client = AcpChild::spawn(
         &["--mode", "acp", "--no-session"],
         &json!({ "engine": "faux", "tokensPerSecond": 2, "responses": [
@@ -1766,14 +1822,7 @@ fn acp_daemon_attached_supervisor_loss_fails_the_prompt() {
         ] }),
     );
     let socket = client.socket.clone();
-    let init = client.request("initialize", &initialize_params());
-    let _ = client.wait_response(init, TIMEOUT);
-    let new = client.request("session/new", &json!({ "mcpServers": [] }));
-    let (new_response, _) = client.wait_response(new, TIMEOUT);
-    let session_id = new_response["result"]["sessionId"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let session_id = initialize_and_new_session(&mut client);
     let prompt = client.request(
         "session/prompt",
         &json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": "a slow question" }] }),
@@ -1784,23 +1833,7 @@ fn acp_daemon_attached_supervisor_loss_fails_the_prompt() {
     // Crash the supervisor (no graceful drain, so the in-flight response
     // can never arrive). Its pid comes from the hello frame every new
     // connection receives.
-    let probe = pa_types::platform::transport::connect_blocking(&socket).expect("daemon socket");
-    let reader = probe.try_clone_box().expect("daemon socket clone");
-    let _ = reader.set_read_timeout(Duration::from_mins(2));
-    let hello = BufReader::new(reader)
-        .lines()
-        .map(|line| {
-            serde_json::from_str::<Value>(&line.expect("daemon line")).expect("daemon JSON")
-        })
-        .find(|frame| frame["type"] == json!("daemon_hello"))
-        .expect("the daemon closed without a hello");
-    let pid = hello["supervisorPid"].as_u64().expect("supervisor pid");
-    drop(probe);
-    let killed = std::process::Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .status()
-        .expect("kill the supervisor");
-    assert!(killed.success(), "the supervisor crash did not run");
+    kill_process(supervisor_pid(&socket));
     let (prompt_response, _) = client.wait_response(prompt, TIMEOUT);
     assert_eq!(
         prompt_response["error"],
@@ -1809,17 +1842,204 @@ fn acp_daemon_attached_supervisor_loss_fails_the_prompt() {
             "message": "Internal error",
             "data": {
                 "details": "the daemon connection closed mid-request",
-                // The lost supervisor link is classified like every other
-                // failed-prompt arm: typed data a host can distinguish
-                // from an untyped error, and never retryable — the turn's
-                // outcome is unknown, so a host retry may re-run
+                // The lost supervisor link is its own failure class: a host
+                // can tell it from an untyped error and decide to rebuild the
+                // provider when the ACP process exits. Never retryable: the
+                // turn's outcome is unknown, so a host retry may re-run
                 // side-effecting tools.
-                "kind": "other",
-                "category": "other",
+                "kind": "daemon_connection",
+                "category": "daemon_connection",
                 "retryable": false,
             }
         }),
         "the in-flight prompt fails fast on supervisor loss: {prompt_response}"
+    );
+    client.close_stdin();
+    assert!(wait_child_exit(&mut client.child, Duration::from_secs(5)).success());
+}
+
+#[test]
+fn acp_close_during_reconnect_fences_the_session_without_waiting_for_the_daemon() {
+    let mut client = AcpChild::spawn(
+        &["--mode", "acp"],
+        &json!({ "engine": "faux", "responses": ["unused"] }),
+    );
+    let session_id = initialize_and_new_session(&mut client);
+    client.disconnect_supervisor();
+    let close = client.request("session/close", &json!({ "sessionId": session_id }));
+    let (failed, _) = client.wait_response(close, Duration::from_secs(5));
+    assert_eq!(failed["error"]["code"], -32603, "{failed}");
+    let prompt = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{"type": "text", "text": "fenced"}] }),
+    );
+    let (refused, _) = client.wait_response(prompt, Duration::from_secs(5));
+    assert_eq!(
+        refused["error"]["data"]["details"],
+        format!(
+            "ACP session stop failed: {}",
+            failed["error"]["data"]["details"].as_str().unwrap()
+        )
+    );
+}
+
+#[test]
+fn acp_cancel_and_close_during_reconnect_do_not_wait_for_the_daemon() {
+    let mut client = AcpChild::spawn(
+        &["--mode", "acp"],
+        &json!({ "engine": "faux", "responses": ["unused"] }),
+    );
+    let session_id = initialize_and_new_session(&mut client);
+    client.disconnect_supervisor();
+
+    let prompt = client.request(
+        "session/prompt",
+        &json!({ "sessionId": session_id, "prompt": [{"type": "text", "text": "never send"}] }),
+    );
+    let session = json!({ "sessionId": session_id });
+    client.notify("session/cancel", &session);
+    let (cancelled, _) = client.wait_response(prompt, Duration::from_secs(5));
+    assert_eq!(
+        cancelled["result"]["stopReason"], "cancelled",
+        "{cancelled}"
+    );
+
+    let close = client.request("session/close", &session);
+    let (failed, _) = client.wait_response(close, Duration::from_secs(5));
+    assert_eq!(failed["error"]["code"], -32603, "{failed}");
+    client.close_stdin();
+    assert!(wait_child_exit(&mut client.child, Duration::from_secs(5)).success());
+}
+
+#[test]
+fn acp_eof_during_session_new_while_reconnecting_exits() {
+    let mut client = AcpChild::spawn(
+        &["--mode", "acp"],
+        &json!({ "engine": "faux", "responses": ["unused"] }),
+    );
+    let init = client.request("initialize", &initialize_params());
+    client.wait_response(init, TIMEOUT);
+    client.disconnect_supervisor();
+    client.request("session/new", &json!({ "mcpServers": [] }));
+    client.close_stdin();
+    assert!(wait_child_exit(&mut client.child, Duration::from_secs(5)).success());
+}
+
+#[test]
+fn acp_daemon_restart_reconnects_and_continues_the_session() {
+    // The supervisor restarts under a live ACP process (a resident session
+    // whose worker is still alive): the link reconnects, re-attaches the
+    // bound session, and the next prompt runs on the same session instead of
+    // failing forever with "the daemon connection is closed".
+    let script = json!({ "engine": "faux", "responses": ["FIRST-OK", "SECOND-OK"] });
+    let mut client = AcpChild::spawn(&["--mode", "acp"], &script);
+    let session_id = initialize_and_new_session(&mut client);
+    let answer = |updates: &[Value]| -> String {
+        updates
+            .iter()
+            .map(|frame| &frame["params"]["update"])
+            .filter(|update| update["sessionUpdate"] == "agent_message_chunk")
+            .filter_map(|update| update["content"]["text"].as_str())
+            .collect()
+    };
+    let first = assert_prompt_ends_turn(&mut client, &session_id, "first question");
+    assert_eq!(answer(&first), "FIRST-OK", "{first:?}");
+
+    client.disconnect_supervisor();
+    // This turn has never left ACP. Cancelling it cannot require a daemon
+    // stop, and must not fence the next turn waiting for the same restart.
+    let queued = client.request(
+        "session/prompt",
+        &json!({
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "never send" }],
+        }),
+    );
+    client.notify("session/cancel", &json!({ "sessionId": session_id }));
+    let (cancelled, _) = client.wait_response(queued, Duration::from_secs(5));
+    assert_eq!(
+        cancelled["result"]["stopReason"], "cancelled",
+        "{cancelled}"
+    );
+
+    let second = client.request(
+        "session/prompt",
+        &json!({
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "second question" }],
+        }),
+    );
+    client.spawn_successor_supervisor();
+    let (response, updates) = client.wait_response(second, TIMEOUT);
+    assert_end_turn(&response);
+    assert_eq!(answer(&updates), "SECOND-OK", "{updates:?}");
+
+    let messages = daemon_request(
+        &client.socket,
+        "after-restart",
+        &json!({ "type": "get_messages", "activeSessionId": live_sessions(&client.socket)[0]["activeSessionId"] }),
+    );
+    let questions: Vec<_> = messages["data"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "user")
+        .map(|message| &message["content"][0]["text"])
+        .collect();
+    assert_eq!(questions, ["first question", "second question"]);
+}
+
+#[test]
+fn acp_unrecoverable_daemon_loss_returns_a_typed_error_and_exits() {
+    // A daemon that stays down past the reconnect window: the waiting prompt
+    // gets the identifiable `daemon_connection` error and the ACP process
+    // exits cleanly so the host can rebuild the provider.
+    let home = tempfile::TempDir::new().unwrap();
+    let socket = home.path().join("daemon.sock");
+    let script = json!({ "engine": "faux", "responses": ["unused"] });
+    std::fs::write(home.path().join("worker-script.json"), script.to_string()).unwrap();
+    let mut command =
+        daemon_attached_command(home.path(), &socket, &["--mode", "acp", "--no-session"]);
+    command.env("PRIME_AGENT_ACP_RECONNECT_WINDOW_MS", "300");
+    let child = command.spawn().expect("binary present");
+    let mut client = AcpChild::wrap(child, Some(home), socket);
+    let socket = client.socket.clone();
+    let session_id = initialize_and_new_session(&mut client);
+
+    kill_process(supervisor_pid(&socket));
+    wait_socket_gone(&socket);
+    let prompt = client.request(
+        "session/prompt",
+        &json!({
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "after the daemon is gone" }],
+        }),
+    );
+    let (response, _) = client.wait_response(prompt, TIMEOUT);
+    assert_eq!(
+        response["error"]["data"]["kind"], "daemon_connection",
+        "the failed prompt carries the daemon connection kind: {response}"
+    );
+    assert_eq!(
+        response["error"]["data"]["category"], "daemon_connection",
+        "the category names the same class: {response}"
+    );
+    assert_eq!(
+        response["error"]["data"]["retryable"], false,
+        "a turn with an unknown outcome is never retryable: {response}"
+    );
+    assert!(
+        response["error"]["data"]["details"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("the daemon connection"),
+        "the details name the daemon connection: {response}"
+    );
+    let status = wait_child_exit(&mut client.child, Duration::from_secs(30));
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "the ACP process exits after an unrecoverable daemon loss"
     );
 }
 
@@ -1996,6 +2216,79 @@ fn shutdown_sandboxed_daemon(socket: &std::path::Path) {
     let _ = stream.flush();
     // The supervisor exits after the shutdown response.
     std::thread::sleep(Duration::from_millis(300));
+}
+
+/// Kill one process by pid (never by image name: same-named unrelated
+/// background processes must survive).
+fn kill_process(pid: u64) {
+    #[cfg(unix)]
+    {
+        let status = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status();
+        assert!(
+            status.expect("kill command").success(),
+            "killing process pid {pid}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let output = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!("Stop-Process -Id {pid} -Force"),
+            ])
+            .output()
+            .expect("powershell Stop-Process");
+        assert!(
+            output.status.success(),
+            "killing process pid {pid} failed: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// The sandboxed supervisor's pid from the hello frame every new connection
+/// receives.
+fn supervisor_pid(socket: &std::path::Path) -> u64 {
+    let probe = pa_types::platform::transport::connect_blocking(socket).expect("daemon socket");
+    let reader = probe.try_clone_box().expect("daemon socket clone");
+    let _ = reader.set_read_timeout(Duration::from_mins(2));
+    let hello = BufReader::new(reader)
+        .lines()
+        .map(|line| {
+            serde_json::from_str::<Value>(&line.expect("daemon line")).expect("daemon JSON")
+        })
+        .find(|frame| frame["type"] == json!("daemon_hello"))
+        .expect("the daemon closed without a hello");
+    hello["supervisorPid"].as_u64().expect("supervisor pid")
+}
+
+/// Wait until nothing answers on the socket (the killed supervisor is gone).
+fn wait_socket_gone(socket: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if pa_types::platform::transport::connect_blocking(socket).is_err() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("the daemon socket kept answering after the supervisor was killed");
+}
+
+/// Wait for a child process to exit and return its status.
+fn wait_child_exit(child: &mut Child, timeout: Duration) -> std::process::ExitStatus {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait().expect("child status") {
+            Some(status) => return status,
+            None if Instant::now() >= deadline => panic!("the ACP child did not exit"),
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
 }
 
 #[test]
@@ -3414,32 +3707,27 @@ fn acp_user_bash_maps_to_a_synthetic_tool_call() {
     assert!(end["params"]["update"].get("content").is_none(), "{end}");
 }
 
-#[cfg(unix)]
 #[test]
 fn acp_daemon_attached_close_stop_failure_fences_the_session() {
     let mut client = AcpChild::spawn(
         &["--mode", "acp", "--no-session"],
         &json!({ "engine": "faux", "responses": ["unused"] }),
     );
+    let socket = client.socket.clone();
     let session_id = initialize_and_new_session(&mut client);
-    let probe =
-        pa_types::platform::transport::connect_blocking(&client.socket).expect("daemon socket");
-    let reader = probe.try_clone_box().expect("daemon socket clone");
-    let _ = reader.set_read_timeout(Duration::from_mins(2));
-    let hello = BufReader::new(reader)
-        .lines()
-        .map(|line| {
-            serde_json::from_str::<Value>(&line.expect("daemon line")).expect("daemon JSON")
-        })
-        .find(|frame| frame["type"] == json!("daemon_hello"))
-        .expect("the daemon closed without a hello");
-    let pid = hello["supervisorPid"].as_u64().expect("supervisor pid");
-    drop(probe);
-    let killed = std::process::Command::new("kill")
-        .args(["-9", &pid.to_string()])
-        .status()
-        .expect("kill the supervisor");
-    assert!(killed.success(), "the supervisor crash did not run");
+    // Stop the daemon session behind the ACP adapter's back: the daemon link
+    // stays up, so the close's stop fails on the daemon route instead of the
+    // connection, and the ACP process stays alive to fence the bound session.
+    let active_session_id = live_sessions(&socket)[0]["activeSessionId"]
+        .as_str()
+        .expect("the resident daemon session")
+        .to_string();
+    let killed = daemon_request(
+        &socket,
+        "kill-session",
+        &json!({ "type": "kill", "activeSessionId": active_session_id }),
+    );
+    assert_eq!(killed["success"], true, "kill failed: {killed}");
 
     let close = client.request("session/close", &json!({ "sessionId": session_id }));
     let (close_response, _) = client.wait_response(close, TIMEOUT);
@@ -3452,7 +3740,7 @@ fn acp_daemon_attached_close_stop_failure_fences_the_session() {
         .unwrap_or_default()
         .to_string();
     assert!(
-        stop_failure.contains("the daemon connection"),
+        stop_failure.contains("Unknown active session"),
         "the stop error is the fence's message: {stop_failure}"
     );
 
@@ -3485,7 +3773,6 @@ fn acp_daemon_attached_close_stop_failure_fences_the_session() {
     );
     drop(client);
 }
-
 #[test]
 fn acp_daemon_attached_close_holds_the_input_pause_until_the_next_session_new() {
     let mut client = AcpChild::spawn(
