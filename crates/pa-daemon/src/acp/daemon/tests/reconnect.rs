@@ -1188,3 +1188,319 @@ async fn a_delivered_prompt_settles_after_a_same_connection_rehost() {
     assert_eq!(chunks, ["answer"]);
     release_turn_slot(&state, &admission).await;
 }
+
+#[tokio::test]
+async fn a_same_generation_rehost_after_restore_waits_for_delayed_attach_before_settling() {
+    let mut fake = fake_link();
+    let link = Arc::clone(&fake.link);
+    let (tx, mut frames) = mpsc::unbounded_channel();
+    let mut hosted = hosted_session();
+    hosted.producer = UpdateProducer::new("acp-1", tx.clone());
+    hosted.producer.commit_session_new_response().await;
+    let mut st = state(Some(hosted));
+    st.binding.active_session_id = "daemon-1".to_string();
+    st.binding.session_id = "acp-1".to_string();
+    st.restore = Some(SessionRestore {
+        generation: 1,
+        session_id: "acp-1".to_string(),
+        supersedes: Vec::new(),
+    });
+    let state = Arc::new(Mutex::new(st));
+    let params = json!({ "sessionId": "acp-1", "prompt": [{ "type": "text", "text": "hello" }] });
+    let admission = admit_prompt(&params, &state).await.unwrap();
+    let mut turn = std::pin::pin!(prompt_turn(json!(1), params, &admission, &link, &state));
+    assert!(futures::poll!(&mut turn).is_pending());
+    let sent = fake.expect(|_| None).await;
+    assert!(matches!(
+        &sent,
+        DaemonCommand::PromptAndWait { active_session_id, .. } if active_session_id == "daemon-1"
+    ));
+    handle_session_event_frame(&link, &state, &live_chunk("daemon-1", "answer")).await;
+    let ack = fake.pending.lock().unwrap().drain().next().unwrap().1;
+    ack.send(wire_reply(&sent)).unwrap();
+
+    let mut pre_rehost = 0;
+    while pre_rehost < 2 {
+        tokio::select! {
+            reply = &mut turn => panic!("turn finished before rehost: {reply}"),
+            command = fake.expect(|command| Some(wire_reply(&command))) => {
+                let target = match &command {
+                    DaemonCommand::WaitForHeadlessCompletion { active_session_id, .. }
+                    | DaemonCommand::GetRlmChildren { active_session_id, .. } => {
+                        active_session_id.as_str()
+                    }
+                    other => panic!("unexpected pre-rehost settlement command: {other:?}"),
+                };
+                assert_eq!(target, "daemon-1");
+                pre_rehost += 1;
+            }
+        }
+    }
+
+    let mut moved = binding_frame("daemon-1", "daemon-2");
+    moved["sessionId"] = json!("acp-1");
+    fake.queue_binding(moved).await;
+    let Some(LinkFrame::SessionBinding(frame)) = link.next_frame().await else {
+        panic!("expected queued binding");
+    };
+    assert!(handle_session_binding_frame(&link, &state, &frame).await);
+    drop(frame);
+    let attach = fake
+        .expect(|command| {
+            assert!(matches!(
+                command,
+                DaemonCommand::Attach { ref active_session_id, .. } if active_session_id == "daemon-2"
+            ));
+            None
+        })
+        .await;
+    let attach_ack = fake.pending.lock().unwrap().drain().next().unwrap().1;
+    assert!(futures::poll!(&mut turn).is_pending());
+    assert!(
+        fake.commands.try_recv().is_err(),
+        "settlement must wait for the same-generation restore Attach"
+    );
+    {
+        let guard = state.lock().await;
+        assert!(guard.pending_rehost_attach.contains_key("daemon-2"));
+    }
+
+    attach_ack.send(wire_reply(&attach)).unwrap();
+    let reply = loop {
+        tokio::select! {
+            reply = &mut turn => break reply,
+            command = fake.expect(|command| Some(wire_reply(&command))) => {
+                let target = match &command {
+                    DaemonCommand::WaitForHeadlessCompletion { active_session_id, .. }
+                    | DaemonCommand::GetRlmChildren { active_session_id, .. }
+                    | DaemonCommand::GetSessionStats { active_session_id, .. }
+                    | DaemonCommand::GetSemanticEdges { active_session_id, .. } => {
+                        active_session_id.as_str()
+                    }
+                    DaemonCommand::PromptAndWait { .. } => {
+                        panic!("prompt replayed after rehost")
+                    }
+                    other => panic!("unexpected settlement command after rehost: {other:?}"),
+                };
+                assert_eq!(target, "daemon-2");
+            }
+        }
+    };
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    let mut chunks = Vec::new();
+    while let Ok(frame) = frames.try_recv() {
+        if let Some(text) = frame["params"]["update"]["content"]["text"].as_str() {
+            chunks.push(text.to_string());
+        }
+    }
+    assert_eq!(chunks, ["answer"]);
+    {
+        let guard = state.lock().await;
+        assert_eq!(guard.binding.active_session_id, "daemon-2");
+        assert_eq!(
+            guard.session.as_ref().unwrap().daemon_active_session_id,
+            "daemon-2"
+        );
+        assert!(guard.pending_rehost_attach.is_empty());
+    }
+    release_turn_slot(&state, &admission).await;
+}
+
+#[tokio::test]
+async fn a_rejected_or_wrong_session_rehost_attach_fails_settlement_and_retains_previous_worker() {
+    for label in ["rejected", "wrong_session"] {
+        let mut fake = fake_link();
+        let link = Arc::clone(&fake.link);
+        let (tx, _frames) = mpsc::unbounded_channel();
+        let mut hosted = hosted_session();
+        hosted.producer = UpdateProducer::new("acp-1", tx.clone());
+        hosted.producer.commit_session_new_response().await;
+        let mut st = state(Some(hosted));
+        st.binding.active_session_id = "daemon-1".to_string();
+        st.binding.session_id = "acp-1".to_string();
+        let state = Arc::new(Mutex::new(st));
+        let params =
+            json!({ "sessionId": "acp-1", "prompt": [{ "type": "text", "text": "hello" }] });
+        let admission = admit_prompt(&params, &state).await.unwrap();
+        let mut turn = std::pin::pin!(prompt_turn(
+            json!(1),
+            params.clone(),
+            &admission,
+            &link,
+            &state
+        ));
+        assert!(futures::poll!(&mut turn).is_pending());
+        let sent = fake.expect(|_| None).await;
+        assert!(matches!(
+            &sent,
+            DaemonCommand::PromptAndWait { active_session_id, .. } if active_session_id == "daemon-1"
+        ));
+        let prompt_ack = fake.pending.lock().unwrap().drain().next().unwrap().1;
+        handle_session_event_frame(&link, &state, &live_chunk("daemon-1", "answer")).await;
+
+        let mut moved = binding_frame("daemon-1", "daemon-2");
+        moved["sessionId"] = json!("acp-1");
+        fake.queue_binding(moved).await;
+        let Some(LinkFrame::SessionBinding(frame)) = link.next_frame().await else {
+            panic!("expected queued binding");
+        };
+        assert!(handle_session_binding_frame(&link, &state, &frame).await);
+        drop(frame);
+        let attach = fake
+            .expect(|command| {
+                assert!(matches!(
+                    command,
+                    DaemonCommand::Attach { ref active_session_id, .. }
+                        if active_session_id == "daemon-2"
+                ));
+                None
+            })
+            .await;
+        let attach_ack = fake.pending.lock().unwrap().drain().next().unwrap().1;
+
+        prompt_ack.send(wire_reply(&sent)).unwrap();
+        assert!(futures::poll!(&mut turn).is_pending());
+        assert!(
+            fake.commands.try_recv().is_err(),
+            "{label}: settlement sent a read while the rehost attach was pending"
+        );
+        let response = match label {
+            "rejected" => DaemonResponse {
+                success: false,
+                error: Some("attach rejected".to_string()),
+                ..daemon_response("attach", None)
+            },
+            "wrong_session" => daemon_response(
+                "attach",
+                Some(json!({ "sessionId": "acp-other", "activeSessionId": "daemon-2" })),
+            ),
+            _ => unreachable!(),
+        };
+        attach_ack.send(response).unwrap();
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(2), &mut turn)
+            .await
+            .expect("settlement settles after failed attach");
+        assert!(reply.get("result").is_none(), "{label}: {reply}");
+        assert_eq!(
+            reply["error"]["code"],
+            jsonrpc::INTERNAL_ERROR,
+            "{label}: {reply}"
+        );
+        assert_ne!(
+            reply["error"]["data"]["kind"], "daemon_connection",
+            "{label}: {reply}"
+        );
+        assert!(
+            fake.commands.try_recv().is_err(),
+            "{label}: settlement continued reading after rejected attach"
+        );
+        {
+            let guard = state.lock().await;
+            assert_eq!(
+                guard.binding.active_session_id, "daemon-1",
+                "{label}: previous binding must remain usable"
+            );
+            assert_eq!(
+                guard.session.as_ref().unwrap().daemon_active_session_id,
+                "daemon-1",
+                "{label}: previous hosted worker must remain usable"
+            );
+            assert!(guard.pending_rehost_attach.is_empty());
+        }
+        release_turn_slot(&state, &admission).await;
+        let next = admit_prompt(&params, &state).await;
+        assert!(
+            next.is_ok(),
+            "{label}: previous worker must accept a new prompt"
+        );
+        if let Ok(admission) = next {
+            release_turn_slot(&state, &admission).await;
+        }
+        let _ = attach;
+    }
+}
+
+#[tokio::test]
+async fn a_first_prompt_waits_for_rehost_attach_and_fails_without_sending_on_rejection() {
+    let mut fake = fake_link();
+    let link = Arc::clone(&fake.link);
+    let (tx, _frames) = mpsc::unbounded_channel();
+    let mut hosted = hosted_session();
+    hosted.producer = UpdateProducer::new("acp-1", tx);
+    hosted.producer.commit_session_new_response().await;
+    let mut st = state(Some(hosted));
+    st.binding.active_session_id = "daemon-1".to_string();
+    st.binding.session_id = "acp-1".to_string();
+    let state = Arc::new(Mutex::new(st));
+    let params = json!({ "sessionId": "acp-1", "prompt": [{ "type": "text", "text": "first" }] });
+    let admission = admit_prompt(&params, &state).await.unwrap();
+
+    let mut moved = binding_frame("daemon-1", "daemon-2");
+    moved["sessionId"] = json!("acp-1");
+    fake.queue_binding(moved).await;
+    let Some(LinkFrame::SessionBinding(frame)) = link.next_frame().await else {
+        panic!("expected queued binding");
+    };
+    assert!(handle_session_binding_frame(&link, &state, &frame).await);
+    drop(frame);
+    let attach = fake
+        .expect(|command| {
+            assert!(matches!(
+                command,
+                DaemonCommand::Attach { ref active_session_id, .. } if active_session_id == "daemon-2"
+            ));
+            None
+        })
+        .await;
+    let attach_ack = fake.pending.lock().unwrap().drain().next().unwrap().1;
+
+    let mut turn = std::pin::pin!(prompt_turn(
+        json!(9),
+        params.clone(),
+        &admission,
+        &link,
+        &state
+    ));
+    assert!(futures::poll!(&mut turn).is_pending());
+    assert!(
+        fake.commands.try_recv().is_err(),
+        "first prompt sent before the rehost attach resolved"
+    );
+
+    attach_ack
+        .send(DaemonResponse {
+            success: false,
+            error: Some("attach rejected".to_string()),
+            ..daemon_response("attach", None)
+        })
+        .unwrap();
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(2), &mut turn)
+        .await
+        .expect("first prompt settles after failed attach");
+    assert!(reply.get("result").is_none(), "{reply}");
+    assert_eq!(reply["error"]["code"], jsonrpc::INTERNAL_ERROR, "{reply}");
+    assert_ne!(
+        reply["error"]["data"]["kind"], "daemon_connection",
+        "{reply}"
+    );
+    assert!(
+        fake.commands.try_recv().is_err(),
+        "first prompt must not be sent after rejected attach"
+    );
+    {
+        let guard = state.lock().await;
+        assert_eq!(guard.binding.active_session_id, "daemon-1");
+        assert_eq!(
+            guard.session.as_ref().unwrap().daemon_active_session_id,
+            "daemon-1"
+        );
+        assert!(guard.pending_rehost_attach.is_empty());
+    }
+    release_turn_slot(&state, &admission).await;
+    let next = admit_prompt(&params, &state).await;
+    assert!(next.is_ok(), "the previous worker must remain usable");
+    if let Ok(admission) = next {
+        release_turn_slot(&state, &admission).await;
+    }
+    let _ = attach;
+}

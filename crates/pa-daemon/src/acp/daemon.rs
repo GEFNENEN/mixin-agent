@@ -109,6 +109,9 @@ pub(crate) struct HostedSession {
     /// previous turn's stop reason (read after the settlement for the
     /// stop-reason response).
     assistant_stop_reason: Option<pa_types::ai::StopReason>,
+    /// A rejected re-host attach fails the active turn once instead of
+    /// letting its settlement read the rolled-back worker.
+    pub(crate) rehost_attach_failure: Option<(String, String)>,
     /// Aggregated token usage across assistant model calls in the running
     /// prompt turn, cleared at `admit_prompt` so model-less turns emit `None`.
     turn_usage: Option<types::AcpUsage>,
@@ -139,6 +142,30 @@ struct SessionRestore {
     supersedes: Vec<(String, String)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RehostAttachFailure {
+    Rejected(String),
+    ConnectionLost,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RehostAttachOutcome {
+    Pending,
+    Attached,
+    Superseded,
+    Failed(RehostAttachFailure),
+}
+
+#[derive(Clone)]
+struct RehostAttachContext {
+    attempt: u64,
+    generation: u64,
+    session_id: String,
+    rollback_active_session_id: String,
+    outcome: RehostAttachOutcome,
+    signal: tokio::sync::watch::Sender<bool>,
+}
+
 /// Only frames following this load's history reply belong behind its replay.
 /// A failed capture rejects admission rather than publishing a partial stream.
 pub(super) struct LoadEvents {
@@ -163,6 +190,8 @@ pub(crate) struct DaemonAcpState {
     /// `activeSessionId` so requests targeting that worker wait for
     /// subscription before sending commands like `PromptAndWait`.
     pub(crate) pending_rehost_attach: HashMap<String, tokio::sync::watch::Receiver<bool>>,
+    rehost_attach_context: HashMap<String, RehostAttachContext>,
+    rehost_attach_attempt: u64,
     pub(crate) session_close_done: Option<tokio::sync::watch::Receiver<bool>>,
     pub(crate) closed_input_pause_id: Option<String>,
     pub(crate) closed_input_pause_key: Option<String>,
@@ -575,6 +604,140 @@ async fn publish_session_events<'a>(
     }
 }
 
+/// Mark an in-flight re-host on `target` superseded by a newer move.
+fn supersede_rehost_target(guard: &mut DaemonAcpState, target: &str) {
+    if let Some(context) = guard.rehost_attach_context.get_mut(target) {
+        if matches!(context.outcome, RehostAttachOutcome::Pending) {
+            context.outcome = RehostAttachOutcome::Superseded;
+            let _ = context.signal.send(true);
+        }
+        guard.pending_rehost_attach.remove(target);
+    }
+}
+
+/// Follow chained in-flight moves back to the last worker known to be live.
+fn rehost_rollback_target(
+    guard: &DaemonAcpState,
+    previous_active_session_id: &str,
+    session_id: &str,
+) -> String {
+    let mut target = previous_active_session_id.to_string();
+    let mut seen = std::collections::HashSet::new();
+    while seen.insert(target.clone()) {
+        let Some(context) = guard.rehost_attach_context.get(&target) else {
+            break;
+        };
+        if context.session_id != session_id
+            || !matches!(context.outcome, RehostAttachOutcome::Pending)
+            || context.rollback_active_session_id.is_empty()
+            || context.rollback_active_session_id == target
+        {
+            break;
+        }
+        target.clone_from(&context.rollback_active_session_id);
+    }
+    target
+}
+
+fn rehost_target_is_latest(guard: &DaemonAcpState, target: &str, session_id: &str) -> bool {
+    if let Some(hosted) = guard.session.as_ref() {
+        return hosted.acp_session_id == session_id && hosted.daemon_active_session_id == target;
+    }
+    if let Some(pending) = guard.pending_load.as_ref() {
+        return pending.session_id == session_id && pending.active_session_id == target;
+    }
+    guard.binding.session_id == session_id && guard.binding.active_session_id == target
+}
+
+fn rehost_failure_message(target: &str, failure: &RehostAttachFailure) -> String {
+    match failure {
+        RehostAttachFailure::Rejected(reason) => {
+            format!("the daemon could not attach re-hosted worker {target}: {reason}")
+        }
+        RehostAttachFailure::ConnectionLost => {
+            format!("the daemon connection was lost while attaching re-hosted worker {target}")
+        }
+    }
+}
+
+/// Roll back the moved ids after an Attach rejection and fail any active turn.
+fn settle_rehost_rejection(
+    guard: &mut DaemonAcpState,
+    target: &str,
+    session_id: &str,
+    rollback_active_session_id: &str,
+    failure: &RehostAttachFailure,
+) {
+    if rollback_active_session_id.is_empty() {
+        return;
+    }
+    let message = rehost_failure_message(target, failure);
+    if let Some(hosted) = guard.session.as_mut().filter(|hosted| {
+        hosted.acp_session_id == session_id && hosted.daemon_active_session_id == target
+    }) {
+        hosted.daemon_active_session_id = rollback_active_session_id.to_string();
+        if let Some(turn) = hosted.turn.as_ref() {
+            hosted.rehost_attach_failure = Some((turn.admission_id.clone(), message));
+        }
+    }
+    if guard.binding.session_id == session_id && guard.binding.active_session_id == target {
+        guard.binding.active_session_id = rollback_active_session_id.to_string();
+    }
+    if let Some(pending) = guard
+        .pending_load
+        .as_mut()
+        .filter(|pending| pending.session_id == session_id && pending.active_session_id == target)
+    {
+        pending.active_session_id = rollback_active_session_id.to_string();
+    }
+}
+
+/// Complete the re-host watches owned by a successful restore on `generation`.
+fn complete_restore_rehost_contexts(
+    guard: &mut DaemonAcpState,
+    generation: u64,
+    session_id: &str,
+    attached_active_session_id: &str,
+) {
+    let mut finished = Vec::new();
+    for (target, context) in &mut guard.rehost_attach_context {
+        if context.generation != generation
+            || context.session_id != session_id
+            || !matches!(context.outcome, RehostAttachOutcome::Pending)
+        {
+            continue;
+        }
+        context.outcome = if target == attached_active_session_id {
+            RehostAttachOutcome::Attached
+        } else {
+            RehostAttachOutcome::Superseded
+        };
+        let _ = context.signal.send(true);
+        finished.push(target.clone());
+    }
+    for target in finished {
+        guard.pending_rehost_attach.remove(&target);
+    }
+}
+
+/// Fail the re-host watches owned by an exhausted restore on `generation`.
+fn fail_restore_rehost_contexts(guard: &mut DaemonAcpState, generation: u64) {
+    let mut finished = Vec::new();
+    for (target, context) in &mut guard.rehost_attach_context {
+        if context.generation != generation
+            || !matches!(context.outcome, RehostAttachOutcome::Pending)
+        {
+            continue;
+        }
+        context.outcome = RehostAttachOutcome::Failed(RehostAttachFailure::ConnectionLost);
+        let _ = context.signal.send(true);
+        finished.push(target.clone());
+    }
+    for target in finished {
+        guard.pending_rehost_attach.remove(&target);
+    }
+}
+
 /// Apply one `session_binding` supersede frame from the supervisor when a
 /// worker re-hosts this session: update the bound, pending-load, or hosted
 /// `activeSessionId`, register a completion watch for callers targeting the
@@ -593,7 +756,7 @@ async fn handle_session_binding_frame(
     {
         return false;
     }
-    let (link, attach_tx) = {
+    let (spawn, attach_tx) = {
         let mut guard = state.lock().await;
         let bound = guard.binding.active_session_id == previous_active_session_id;
         let session_id = summary_str(frame, "sessionId");
@@ -612,6 +775,7 @@ async fn handle_session_binding_frame(
                 return true;
             }
         }
+        let mut restoring_generation = None;
         let DaemonAcpState {
             binding, restore, ..
         } = &mut *guard;
@@ -641,8 +805,23 @@ async fn handle_session_binding_frame(
                 if !bound {
                     return true;
                 }
+                restoring_generation = Some(generation);
             }
         }
+        let expected_session_id = guard
+            .session
+            .as_ref()
+            .filter(|hosted| {
+                hosted.daemon_active_session_id == previous_active_session_id
+                    && (session_id.is_empty() || session_id == hosted.acp_session_id)
+            })
+            .map(|hosted| hosted.acp_session_id.clone())
+            .or_else(|| {
+                (!guard.binding.session_id.is_empty()).then(|| guard.binding.session_id.clone())
+            })
+            .unwrap_or_else(|| session_id.to_string());
+        let rollback_active_session_id =
+            rehost_rollback_target(&guard, previous_active_session_id, &expected_session_id);
         let mut rebound = bound;
         if bound {
             guard.binding.active_session_id = active_session_id.to_string();
@@ -660,30 +839,149 @@ async fn handle_session_binding_frame(
         // During recovery, updating the binding invalidates an outstanding
         // restore of the old id. The restore loop owns the replacement Attach.
         // Otherwise pin this task to the socket that delivered the frame.
-        let Ok(link) = link.pin_session() else {
-            return true;
+        let (pinned, generation) = if let Some(generation) = restoring_generation {
+            (None, generation)
+        } else {
+            let Ok(pinned) = link.pin_session() else {
+                return true;
+            };
+            let Some(generation) = pinned.pinned_generation() else {
+                return true;
+            };
+            (Some(pinned), generation)
         };
+        supersede_rehost_target(&mut guard, previous_active_session_id);
+        supersede_rehost_target(&mut guard, active_session_id);
+        guard.rehost_attach_attempt = guard.rehost_attach_attempt.wrapping_add(1);
+        let attempt = guard.rehost_attach_attempt;
         let (tx, rx) = tokio::sync::watch::channel(false);
+        guard.rehost_attach_context.insert(
+            active_session_id.to_string(),
+            RehostAttachContext {
+                attempt,
+                generation,
+                session_id: expected_session_id.clone(),
+                rollback_active_session_id,
+                outcome: RehostAttachOutcome::Pending,
+                signal: tx.clone(),
+            },
+        );
         guard
             .pending_rehost_attach
             .insert(active_session_id.to_string(), rx);
-        (link, tx)
+        let spawn = pinned.map(|pinned| {
+            (
+                pinned,
+                active_session_id.to_string(),
+                expected_session_id,
+                attempt,
+            )
+        });
+        (spawn, tx)
+    };
+    let Some((link, target, expected_session_id, attempt)) = spawn else {
+        return true;
     };
     let state = Arc::clone(state);
-    let target = active_session_id.to_string();
     tokio::spawn(async move {
-        let _ = attach_daemon_session(&link, &target).await;
+        let result = attach_rehosted_daemon_session(&link, &expected_session_id, &target).await;
         let mut guard = state.lock().await;
-        let _ = attach_tx.send(true);
-        if guard
-            .pending_rehost_attach
+        let current = guard
+            .rehost_attach_context
             .get(&target)
-            .is_some_and(|rx| *rx.borrow())
-        {
+            .filter(|context| context.attempt == attempt)
+            .cloned();
+        let Some(context) = current else {
+            drop(guard);
+            let _ = attach_tx.send(true);
+            return;
+        };
+        if !matches!(context.outcome, RehostAttachOutcome::Pending) {
             guard.pending_rehost_attach.remove(&target);
+            drop(guard);
+            let _ = attach_tx.send(true);
+            return;
         }
+        if !rehost_target_is_latest(&guard, &target, &context.session_id) {
+            if let Some(active) = guard
+                .rehost_attach_context
+                .get_mut(&target)
+                .filter(|active| active.attempt == attempt)
+            {
+                active.outcome = RehostAttachOutcome::Superseded;
+                let _ = active.signal.send(true);
+            }
+            guard.pending_rehost_attach.remove(&target);
+            drop(guard);
+            let _ = attach_tx.send(true);
+            return;
+        }
+        match result {
+            Ok(()) => {
+                if let Some(active) = guard
+                    .rehost_attach_context
+                    .get_mut(&target)
+                    .filter(|active| active.attempt == attempt)
+                {
+                    active.outcome = RehostAttachOutcome::Attached;
+                    let _ = active.signal.send(true);
+                }
+            }
+            Err(error) => {
+                let failure = if error.is::<DaemonConnectionError>() {
+                    RehostAttachFailure::ConnectionLost
+                } else {
+                    RehostAttachFailure::Rejected(format!("{error:#}"))
+                };
+                if matches!(failure, RehostAttachFailure::Rejected(_)) {
+                    settle_rehost_rejection(
+                        &mut guard,
+                        &target,
+                        &context.session_id,
+                        &context.rollback_active_session_id,
+                        &failure,
+                    );
+                }
+                if let Some(active) = guard
+                    .rehost_attach_context
+                    .get_mut(&target)
+                    .filter(|active| active.attempt == attempt)
+                {
+                    active.outcome = RehostAttachOutcome::Failed(failure);
+                    let _ = active.signal.send(true);
+                }
+            }
+        }
+        guard.pending_rehost_attach.remove(&target);
+        drop(guard);
+        let _ = attach_tx.send(true);
     });
     true
+}
+
+/// Attach a re-hosted worker and verify both its durable session and live
+/// active id against the binding that received the move.
+async fn attach_rehosted_daemon_session(
+    link: &Arc<DaemonLink>,
+    expected_session_id: &str,
+    active_session_id: &str,
+) -> anyhow::Result<()> {
+    let response = link.request(attach_command(active_session_id)).await?;
+    if !response.success {
+        anyhow::bail!(response
+            .error
+            .unwrap_or_else(|| format!("failed to attach re-hosted worker {active_session_id}")));
+    }
+    let worker = attached_worker(
+        response.data.as_ref(),
+        expected_session_id,
+        active_session_id,
+    )?;
+    anyhow::ensure!(
+        worker == active_session_id,
+        "the daemon attached a different worker during re-host"
+    );
+    Ok(())
 }
 
 /// Resolve a caller-selected live daemon `activeSessionId` (plus any caller
@@ -692,27 +990,93 @@ async fn handle_session_binding_frame(
 /// one settled-worker wait loop.
 pub(super) async fn resolve_attached_daemon_session<T>(
     state: &Arc<Mutex<DaemonAcpState>>,
-    mut select: impl FnMut(&mut DaemonAcpState) -> Option<(String, T)>,
+    select: impl FnMut(&mut DaemonAcpState) -> Option<(String, T)>,
 ) -> Option<(String, T)> {
+    resolve_attached_daemon_session_inner(state, None, select)
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn resolve_attached_daemon_session_inner<T>(
+    state: &Arc<Mutex<DaemonAcpState>>,
+    generation: Option<u64>,
+    mut select: impl FnMut(&mut DaemonAcpState) -> Option<(String, T)>,
+) -> anyhow::Result<Option<(String, T)>> {
     loop {
         let (resolved, pending) = {
             let mut guard = state.lock().await;
-            match select(&mut guard) {
-                None => return None,
-                Some((id, value)) => {
-                    let pending = guard
-                        .pending_rehost_attach
-                        .get(&id)
-                        .filter(|rx| !*rx.borrow())
-                        .cloned();
-                    ((id, value), pending)
+            let Some((id, value)) = select(&mut guard) else {
+                return Ok(None);
+            };
+            let context = guard
+                .rehost_attach_context
+                .get(&id)
+                .filter(|context| {
+                    generation.is_none_or(|generation| context.generation == generation)
+                })
+                .cloned();
+            if let Some(context) = context.as_ref() {
+                match &context.outcome {
+                    RehostAttachOutcome::Failed(RehostAttachFailure::Rejected(reason)) => {
+                        return Err(anyhow::anyhow!(reason.clone()));
+                    }
+                    RehostAttachOutcome::Failed(RehostAttachFailure::ConnectionLost) => {
+                        return Err(DaemonConnectionError::LostResponse.into());
+                    }
+                    RehostAttachOutcome::Pending
+                    | RehostAttachOutcome::Attached
+                    | RehostAttachOutcome::Superseded => {}
                 }
             }
+            let pending = guard
+                .pending_rehost_attach
+                .get(&id)
+                .filter(|rx| !*rx.borrow())
+                .cloned()
+                .map(|rx| {
+                    (
+                        rx,
+                        context
+                            .as_ref()
+                            .map(|context| (context.attempt, context.session_id.clone())),
+                    )
+                })
+                .or_else(|| {
+                    context.as_ref().and_then(|context| {
+                        matches!(context.outcome, RehostAttachOutcome::Pending).then(|| {
+                            (
+                                context.signal.subscribe(),
+                                Some((context.attempt, context.session_id.clone())),
+                            )
+                        })
+                    })
+                });
+            ((id, value), pending)
         };
-        let Some(mut rx) = pending else {
-            return Some(resolved);
+        let Some((mut rx, waited)) = pending else {
+            return Ok(Some(resolved));
         };
         let _ = rx.wait_for(|done| *done).await;
+        let outcome = {
+            let guard = state.lock().await;
+            waited.and_then(|(attempt, _)| {
+                guard
+                    .rehost_attach_context
+                    .get(&resolved.0)
+                    .filter(|context| context.attempt == attempt)
+                    .map(|context| context.outcome.clone())
+            })
+        };
+        match outcome {
+            Some(RehostAttachOutcome::Failed(RehostAttachFailure::Rejected(reason))) => {
+                return Err(anyhow::anyhow!(reason));
+            }
+            Some(RehostAttachOutcome::Failed(RehostAttachFailure::ConnectionLost)) => {
+                return Err(DaemonConnectionError::LostResponse.into());
+            }
+            _ => {}
+        }
     }
 }
 
@@ -956,8 +1320,16 @@ async fn reattach_session_after_reconnect(
                 .as_mut()
                 .filter(|hosted| hosted.acp_session_id == binding.session_id)
             {
-                hosted.daemon_active_session_id = active_session_id;
+                hosted
+                    .daemon_active_session_id
+                    .clone_from(&active_session_id);
             }
+            complete_restore_rehost_contexts(
+                &mut guard,
+                generation,
+                &binding.session_id,
+                &active_session_id,
+            );
         });
         return Ok(());
     }
@@ -1033,9 +1405,15 @@ fn spawn_session_reattach(
             );
             let reason =
                 format!("the daemon connection could not re-attach the ACP session: {details}");
+            fail_restore_rehost_contexts(&mut *state.lock().await, generation);
             if link.fail_reconnect(generation, &reason) {
                 let _ = fatal_tx.send(Some(reason));
             }
+        } else {
+            // A successful restore already settled its contexts. Any still
+            // pending here belong to a generation that was replaced while
+            // the loop was exiting (a real connection loss).
+            fail_restore_rehost_contexts(&mut *state.lock().await, generation);
         }
     });
 }
@@ -1170,6 +1548,7 @@ async fn admit_prompt(
     // call (a slash command) must not inherit the previous turn's values.
     hosted.assistant_stop_reason = None;
     hosted.turn_usage = None;
+    hosted.rehost_attach_failure = None;
     hosted.turn = Some(ActiveTurn {
         admission_id: admission_id.clone(),
         cancellation: CancellationToken::new(),
@@ -1734,6 +2113,7 @@ pub(crate) async fn admit_session(
         cancel_task: None,
         turn: None,
         assistant_stop_reason: None,
+        rehost_attach_failure: None,
         turn_usage: None,
         mapping,
         observed_children: std::collections::HashSet::new(),
@@ -2247,7 +2627,7 @@ async fn handle_session_steering(
         let _ = tx.send(reply);
         return;
     }
-    let daemon_session_id = resolve_attached_daemon_session(state, |guard| {
+    let daemon_session_id = match resolve_attached_daemon_session_inner(state, None, |guard| {
         guard
             .session
             .as_ref()
@@ -2262,7 +2642,14 @@ async fn handle_session_steering(
             .map(|hosted| (hosted.daemon_active_session_id.clone(), ()))
     })
     .await
-    .map(|(id, ())| id);
+    {
+        Ok(Some((daemon_id, ()))) => Some(daemon_id),
+        Ok(None) => None,
+        Err(error) => {
+            let _ = tx.send(super::internal_error(&id, &error.to_string()));
+            return;
+        }
+    };
     let queued = match daemon_session_id {
         None => false,
         Some(daemon_session_id) => {
@@ -2354,7 +2741,26 @@ async fn release_turn_slot(state: &Arc<Mutex<DaemonAcpState>>, admission_id: &st
             .is_some_and(|turn| turn.admission_id == admission_id)
     }) {
         hosted.turn = None;
+        hosted.rehost_attach_failure = None;
     }
+}
+
+/// The failure of a rejected re-host attach while `admission_id` is active.
+fn active_rehost_failure(
+    state: &DaemonAcpState,
+    session_id: &str,
+    admission_id: &str,
+) -> Option<String> {
+    let hosted = state
+        .session
+        .as_ref()
+        .filter(|hosted| hosted.acp_session_id == session_id)?;
+    let admitted = hosted
+        .turn
+        .as_ref()
+        .is_some_and(|turn| turn.admission_id == admission_id);
+    let (failure_admission, reason) = hosted.rehost_attach_failure.as_ref()?;
+    (admitted && failure_admission == admission_id).then(|| reason.clone())
 }
 
 /// Whether this prompt lost its turn: cancelled, or its session was closed
@@ -2462,7 +2868,14 @@ async fn prompt_turn(
                 Err(error) => return super::turn_request_error(&id, &error, &error.to_string()),
             }
         };
-        let resolve = resolve_attached_daemon_session(state, |guard| {
+        {
+            let guard = state.lock().await;
+            if let Some(reason) = active_rehost_failure(&guard, &params.session_id, admission_id) {
+                let error = anyhow::anyhow!(reason);
+                return super::turn_request_error(&id, &error, &error.to_string());
+            }
+        }
+        let resolve = resolve_attached_daemon_session_inner(state, Some(generation), |guard| {
             guard
                 .session
                 .as_ref()
@@ -2478,7 +2891,10 @@ async fn prompt_turn(
             () = cancel.cancelled() => return cancelled_response(&id),
             target = resolve => target,
         };
-        let Some((target, producer)) = resolved else {
+        let Some((target, producer)) = (match resolved {
+            Ok(resolved) => resolved,
+            Err(error) => return super::turn_request_error(&id, &error, &error.to_string()),
+        }) else {
             return cancelled_response(&id);
         };
         let turn_id = producer.begin_prompt().await;
@@ -2486,10 +2902,50 @@ async fn prompt_turn(
         let sent = loop {
             let sent = {
                 let mut guard = state.lock().await;
-                let rehost_attach_pending = guard
-                    .pending_rehost_attach
+                if let Some(reason) =
+                    active_rehost_failure(&guard, &params.session_id, admission_id)
+                {
+                    drop(guard);
+                    drop(binding_guard.take());
+                    producer.finish_prompt(turn_id).await;
+                    let error = anyhow::anyhow!(reason);
+                    return super::turn_request_error(&id, &error, &error.to_string());
+                }
+                let context_failure = guard
+                    .rehost_attach_context
                     .get(&target)
-                    .is_some_and(|rx| !*rx.borrow());
+                    .filter(|context| {
+                        context.generation == generation && context.session_id == params.session_id
+                    })
+                    .and_then(|context| match &context.outcome {
+                        RehostAttachOutcome::Failed(RehostAttachFailure::Rejected(reason)) => {
+                            Some(anyhow::anyhow!(reason.clone()))
+                        }
+                        RehostAttachOutcome::Failed(RehostAttachFailure::ConnectionLost) => {
+                            Some(anyhow::Error::new(DaemonConnectionError::LostResponse))
+                        }
+                        RehostAttachOutcome::Pending
+                        | RehostAttachOutcome::Attached
+                        | RehostAttachOutcome::Superseded => None,
+                    });
+                if let Some(error) = context_failure {
+                    drop(guard);
+                    drop(binding_guard.take());
+                    producer.finish_prompt(turn_id).await;
+                    return super::turn_request_error(&id, &error, &error.to_string());
+                }
+                let context_pending = guard
+                    .rehost_attach_context
+                    .get(&target)
+                    .filter(|context| {
+                        context.generation == generation && context.session_id == params.session_id
+                    })
+                    .is_some_and(|context| matches!(context.outcome, RehostAttachOutcome::Pending));
+                let rehost_attach_pending = context_pending
+                    || guard
+                        .pending_rehost_attach
+                        .get(&target)
+                        .is_some_and(|rx| !*rx.borrow());
                 let Some((live_id, turn)) = guard.session.as_mut().and_then(|hosted| {
                     let turn = hosted.turn.as_mut()?;
                     (turn.admission_id == admission_id && !turn.cancellation.is_cancelled())
@@ -2945,6 +3401,9 @@ impl SessionRead<'_> {
                 if turn_cancelled(&guard, admission_id) {
                     return Err(DaemonConnectionError::LostResponse.into());
                 }
+                if let Some(reason) = active_rehost_failure(&guard, session_id, admission_id) {
+                    return Err(anyhow::anyhow!(reason));
+                }
                 let Some(live_id) = guard
                     .session
                     .as_ref()
@@ -2953,11 +3412,33 @@ impl SessionRead<'_> {
                 else {
                     return Err(DaemonConnectionError::LostResponse.into());
                 };
+                let context = guard.rehost_attach_context.get(&live_id).filter(|context| {
+                    context.generation == generation && context.session_id == session_id
+                });
+                if let Some(context) = context {
+                    match &context.outcome {
+                        RehostAttachOutcome::Failed(RehostAttachFailure::Rejected(reason)) => {
+                            return Err(anyhow::anyhow!(reason.clone()));
+                        }
+                        RehostAttachOutcome::Failed(RehostAttachFailure::ConnectionLost) => {
+                            return Err(DaemonConnectionError::LostResponse.into());
+                        }
+                        RehostAttachOutcome::Pending
+                        | RehostAttachOutcome::Attached
+                        | RehostAttachOutcome::Superseded => {}
+                    }
+                }
                 let pending_attach = guard
                     .pending_rehost_attach
                     .get(&live_id)
                     .filter(|rx| !*rx.borrow())
-                    .cloned();
+                    .cloned()
+                    .or_else(|| {
+                        context.and_then(|context| {
+                            matches!(context.outcome, RehostAttachOutcome::Pending)
+                                .then(|| context.signal.subscribe())
+                        })
+                    });
                 if pending_attach.is_some() {
                     (pending_attach, None, false)
                 } else {
@@ -3000,6 +3481,23 @@ impl SessionRead<'_> {
                         () = cancel.cancelled() => return Err(DaemonConnectionError::LostResponse.into()),
                         ready = link.begin_binding_commit(target) => ready?,
                     });
+                }
+                Err(error)
+                    if matches!(
+                        error.downcast_ref(),
+                        Some(DaemonConnectionError::ClosedBeforeSend)
+                    ) =>
+                {
+                    // A same-generation restore (after load or reconnect) holds
+                    // the gate closed while its re-host Attach is in flight.
+                    // Wait for that gate; a real reconnect or generation change
+                    // still retires this turn.
+                    binding_guard = None;
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(DaemonConnectionError::LostResponse.into()),
+                        ready = link.wait_restore_generation(generation) => ready?,
+                    }
                 }
                 result => {
                     let pending = result?;
@@ -3404,6 +3902,7 @@ mod tests {
             cancel_task: None,
             turn: None,
             assistant_stop_reason: None,
+            rehost_attach_failure: None,
             turn_usage: None,
             mapping: WireMappingState::default(),
             observed_children: std::collections::HashSet::new(),

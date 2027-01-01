@@ -246,6 +246,10 @@ impl DaemonLink {
         }))
     }
 
+    pub(crate) fn pinned_generation(&self) -> Option<u64> {
+        self.session_generation
+    }
+
     /// A load commits under the same socket and binding fences as dispatch.
     /// Callers take their session lock first and never await in `commit`.
     pub(crate) fn on_ready_session<T>(&self, commit: impl FnOnce(u64) -> T) -> anyhow::Result<T> {
@@ -391,6 +395,34 @@ impl DaemonLink {
 
     pub(crate) fn restoring(&self, generation: u64) -> bool {
         matches!(*self.shared.transport.borrow(), LinkTransportState::Restoring(recovery) if recovery.generation == generation)
+    }
+
+    /// Wait for a same-generation restore to reopen the gate. A different
+    /// generation, a closed link, or a failed restore retires the caller.
+    pub(crate) async fn wait_restore_generation(&self, generation: u64) -> anyhow::Result<()> {
+        let mut transport = self.shared.transport.subscribe();
+        loop {
+            {
+                let connection = lock(&self.shared.connection);
+                match &*transport.borrow_and_update() {
+                    LinkTransportState::Ready(current)
+                        if *current == generation && connection.is_some() =>
+                    {
+                        return Ok(());
+                    }
+                    LinkTransportState::Restoring(recovery)
+                        if recovery.generation == generation => {}
+                    LinkTransportState::Failed(reason) => {
+                        return Err(DaemonConnectionError::Failed(reason.clone()).into());
+                    }
+                    _ => return Err(DaemonConnectionError::ClosedBeforeSend.into()),
+                }
+            }
+            transport
+                .changed()
+                .await
+                .map_err(|_| DaemonConnectionError::ClosedBeforeSend)?;
+        }
     }
 
     /// Wait for already classified moves without holding ACP or connection
