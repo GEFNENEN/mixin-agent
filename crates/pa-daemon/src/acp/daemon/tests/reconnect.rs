@@ -894,3 +894,101 @@ async fn only_an_enqueued_admission_needs_a_daemon_stop_after_disconnect() {
     assert!(refusal.contains("stop failed"), "{refusal}");
     assert!(fake.commands.try_recv().is_err());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_successful_prompt_settles_while_binding_notifications_keep_competing() {
+    let mut fake = fake_link();
+    let link = Arc::clone(&fake.link);
+    let (tx, mut frames) = mpsc::unbounded_channel();
+    let mut hosted = hosted_session();
+    hosted.producer = UpdateProducer::new("acp-1", tx.clone());
+    hosted.producer.commit_session_new_response().await;
+    let state = Arc::new(Mutex::new(state(Some(hosted))));
+    let params = json!({ "sessionId": "acp-1", "prompt": [{ "type": "text", "text": "hello" }] });
+    let admission = admit_prompt(&params, &state).await.unwrap();
+    let mut turn = std::pin::pin!(prompt_turn(json!(1), params, &admission, &link, &state));
+    assert!(futures::poll!(&mut turn).is_pending());
+    let sent = fake.expect(|_| None).await;
+    assert!(matches!(sent, DaemonCommand::PromptAndWait { .. }));
+    handle_session_event_frame(&link, &state, &live_chunk("daemon-1", "answer")).await;
+    let ack = fake.pending.lock().unwrap().drain().next().unwrap().1;
+    ack.send(wire_reply(&sent)).unwrap();
+
+    // Each notification holds the binding read lock until its frame is
+    // consumed. A continuous stream must not starve the already-delivered
+    // turn's settlement read of its enqueue opportunity.
+    fake.queue_binding(binding_frame("other", "notice-0")).await;
+    assert!(futures::poll!(&mut turn).is_pending());
+    let started = tokio::time::Instant::now();
+    let mut settlement = None;
+    let mut notifications = 0u32;
+    for notice in 1..=1024u32 {
+        // Simulate a consumer holding the ACP state while the next
+        // notification acquires its read guard.
+        let blocker = state.lock().await;
+        let frame = link.next_frame().await.expect("queued notification");
+        let LinkFrame::SessionBinding(frame) = frame else {
+            panic!("expected queued binding");
+        };
+        drop(frame);
+        assert!(futures::poll!(&mut turn).is_pending());
+        let read_ready = {
+            let mut next = std::pin::pin!(
+                fake.queue_binding(binding_frame("other", &format!("notice-{notice}")))
+            );
+            futures::poll!(&mut next).is_ready()
+        };
+        drop(blocker);
+        assert!(futures::poll!(&mut turn).is_pending());
+        notifications = notice;
+        if let Ok(line) = fake.commands.try_recv() {
+            settlement = Some(line);
+            break;
+        }
+        assert!(
+            read_ready,
+            "notification {notice} did not acquire its binding read guard"
+        );
+        tokio::time::advance(Duration::from_millis(100)).await;
+    }
+    let Some(settlement_json) = settlement else {
+        panic!(
+            "settlement did not enqueue after {notifications} notifications over {:?}",
+            started.elapsed()
+        );
+    };
+    let envelope: pa_types::daemon::DaemonCommandEnvelope =
+        serde_json::from_str(&settlement_json).unwrap();
+    assert!(matches!(
+        envelope.command,
+        DaemonCommand::WaitForHeadlessCompletion { .. }
+    ));
+    let id = envelope.id.clone();
+    fake.pending
+        .lock()
+        .unwrap()
+        .remove(&id)
+        .expect("settlement request is pending")
+        .send(wire_reply(&envelope.command))
+        .unwrap();
+    let reply = loop {
+        tokio::select! {
+            reply = &mut turn => break reply,
+            command = fake.expect(|command| Some(wire_reply(&command))) => {
+                assert!(
+                    !matches!(command, DaemonCommand::PromptAndWait { .. }),
+                    "settlement replayed the prompt"
+                );
+            }
+        }
+    };
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    let mut chunks = Vec::new();
+    while let Ok(frame) = frames.try_recv() {
+        if let Some(text) = frame["params"]["update"]["content"]["text"].as_str() {
+            chunks.push(text.to_string());
+        }
+    }
+    assert_eq!(chunks, ["answer"]);
+    release_turn_slot(&state, &admission).await;
+}

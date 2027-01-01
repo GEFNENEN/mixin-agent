@@ -2887,6 +2887,7 @@ impl SessionRead<'_> {
             } => (state, generation, session_id, admission_id, cancel),
         };
         let target = RequestTarget::Prompt(generation);
+        let mut binding_guard = None;
         let pending = loop {
             let sent = {
                 let guard = state.lock().await;
@@ -2898,7 +2899,10 @@ impl SessionRead<'_> {
                 {
                     return Err(DaemonConnectionError::LostResponse.into());
                 }
-                link.dispatch_to(&command, target)
+                match binding_guard.take() {
+                    Some(binding) => link.dispatch_after_binding(&command, target, binding),
+                    None => link.dispatch_to(&command, target),
+                }
             };
             match sent {
                 Err(error)
@@ -2907,12 +2911,13 @@ impl SessionRead<'_> {
                         Some(DaemonConnectionError::BindingPending)
                     ) =>
                 {
-                    // The consumer needs ACP state to apply the move. Recheck both
-                    // identity and generation at enqueue after it has drained.
-                    tokio::select! {
+                    // The consumer needs ACP state to apply the move. Keep the
+                    // binding write guard through the recheck and enqueue so a
+                    // continuous notification stream cannot starve settlement.
+                    binding_guard = Some(tokio::select! {
                         () = cancel.cancelled() => return Err(DaemonConnectionError::LostResponse.into()),
-                        ready = link.begin_binding_commit(target) => drop(ready?),
-                    }
+                        ready = link.begin_binding_commit(target) => ready?,
+                    });
                 }
                 result => break result?,
             }

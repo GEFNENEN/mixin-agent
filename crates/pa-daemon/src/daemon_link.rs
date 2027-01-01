@@ -592,6 +592,27 @@ impl DaemonLink {
         command: &DaemonCommand,
         target: RequestTarget,
     ) -> anyhow::Result<(String, oneshot::Receiver<DaemonResponse>)> {
+        self.dispatch_with_binding_guard(command, target, None)
+    }
+
+    /// Enqueue after waiting for a pending binding update. The caller keeps
+    /// this guard through its session recheck, so readers cannot repeatedly
+    /// overtake a turn before the command enters the writer queue.
+    pub(crate) fn dispatch_after_binding(
+        &self,
+        command: &DaemonCommand,
+        target: RequestTarget,
+        binding: OwnedRwLockWriteGuard<()>,
+    ) -> anyhow::Result<(String, oneshot::Receiver<DaemonResponse>)> {
+        self.dispatch_with_binding_guard(command, target, Some(binding))
+    }
+
+    fn dispatch_with_binding_guard(
+        &self,
+        command: &DaemonCommand,
+        target: RequestTarget,
+        binding: Option<OwnedRwLockWriteGuard<()>>,
+    ) -> anyhow::Result<(String, oneshot::Receiver<DaemonResponse>)> {
         let mut connection = lock(&self.shared.connection);
         self.check_target(target)?;
         let Some(current) = connection.as_ref() else {
@@ -614,9 +635,15 @@ impl DaemonLink {
         };
         let line = serde_json::to_string(&envelope)?;
         let _binding = match target {
-            RequestTarget::Binding | RequestTarget::Prompt(_) => {
-                Some(current.try_binding_commit()?)
-            }
+            RequestTarget::Binding | RequestTarget::Prompt(_) => Some(match binding {
+                Some(binding) => {
+                    if !Arc::ptr_eq(&current.bindings, OwnedRwLockWriteGuard::rwlock(&binding)) {
+                        return Err(DaemonConnectionError::ClosedBeforeSend.into());
+                    }
+                    binding
+                }
+                None => current.try_binding_commit()?,
+            }),
             RequestTarget::Session | RequestTarget::Restore(_) => None,
         };
         let (tx, rx) = oneshot::channel();
