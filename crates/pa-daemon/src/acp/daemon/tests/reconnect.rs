@@ -992,3 +992,199 @@ async fn a_successful_prompt_settles_while_binding_notifications_keep_competing(
     assert_eq!(chunks, ["answer"]);
     release_turn_slot(&state, &admission).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_first_prompt_enqueues_while_binding_notifications_keep_competing() {
+    let mut fake = fake_link();
+    let link = Arc::clone(&fake.link);
+    let (tx, mut frames) = mpsc::unbounded_channel();
+    let mut hosted = hosted_session();
+    hosted.producer = UpdateProducer::new("acp-1", tx.clone());
+    hosted.producer.commit_session_new_response().await;
+    let state = Arc::new(Mutex::new(state(Some(hosted))));
+    let params = json!({ "sessionId": "acp-1", "prompt": [{ "type": "text", "text": "hello" }] });
+    let admission = admit_prompt(&params, &state).await.unwrap();
+    let mut turn = std::pin::pin!(prompt_turn(json!(1), params, &admission, &link, &state));
+
+    // A queued notification holds the binding read lock while the prompt
+    // waits in wait_session_ready for its first send opportunity.
+    fake.queue_binding(binding_frame("other", "notice-0")).await;
+    assert!(futures::poll!(&mut turn).is_pending());
+    let started = tokio::time::Instant::now();
+    let mut prompt_json = None;
+    let mut notifications = 0u32;
+    for notice in 1..=1024u32 {
+        // Simulate the consumer holding ACP state while the next
+        // notification acquires its binding read guard.
+        let blocker = state.lock().await;
+        let frame = link.next_frame().await.expect("queued notification");
+        let LinkFrame::SessionBinding(frame) = frame else {
+            panic!("expected queued binding");
+        };
+        drop(frame);
+        assert!(futures::poll!(&mut turn).is_pending());
+        let read_ready = {
+            let mut next = std::pin::pin!(
+                fake.queue_binding(binding_frame("other", &format!("notice-{notice}")))
+            );
+            futures::poll!(&mut next).is_ready()
+        };
+        drop(blocker);
+        assert!(futures::poll!(&mut turn).is_pending());
+        notifications = notice;
+        if let Ok(line) = fake.commands.try_recv() {
+            prompt_json = Some(line);
+            break;
+        }
+        assert!(
+            read_ready,
+            "notification {notice} did not acquire its binding read guard"
+        );
+        tokio::time::advance(Duration::from_millis(100)).await;
+    }
+    let Some(prompt_json) = prompt_json else {
+        panic!(
+            "first prompt did not enqueue after {notifications} notifications over {:?}",
+            started.elapsed()
+        );
+    };
+    let envelope: pa_types::daemon::DaemonCommandEnvelope =
+        serde_json::from_str(&prompt_json).unwrap();
+    assert!(
+        matches!(
+            &envelope.command,
+            DaemonCommand::PromptAndWait { active_session_id, .. } if active_session_id == "daemon-1"
+        ),
+        "unexpected first prompt: {:?}",
+        envelope.command
+    );
+    handle_session_event_frame(&link, &state, &live_chunk("daemon-1", "answer")).await;
+    let id = envelope.id.clone();
+    fake.pending
+        .lock()
+        .unwrap()
+        .remove(&id)
+        .expect("prompt request is pending")
+        .send(wire_reply(&envelope.command))
+        .unwrap();
+    let reply = loop {
+        tokio::select! {
+            reply = &mut turn => break reply,
+            command = fake.expect(|command| Some(wire_reply(&command))) => {
+                assert!(
+                    !matches!(command, DaemonCommand::PromptAndWait { .. }),
+                    "first prompt replayed"
+                );
+            }
+        }
+    };
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    let mut chunks = Vec::new();
+    while let Ok(frame) = frames.try_recv() {
+        if let Some(text) = frame["params"]["update"]["content"]["text"].as_str() {
+            chunks.push(text.to_string());
+        }
+    }
+    assert_eq!(chunks, ["answer"]);
+    release_turn_slot(&state, &admission).await;
+}
+
+#[tokio::test]
+async fn a_delivered_prompt_settles_after_a_same_connection_rehost() {
+    let mut fake = fake_link();
+    let link = Arc::clone(&fake.link);
+    let (tx, mut frames) = mpsc::unbounded_channel();
+    let mut hosted = hosted_session();
+    hosted.producer = UpdateProducer::new("acp-1", tx.clone());
+    hosted.producer.commit_session_new_response().await;
+    let state = Arc::new(Mutex::new(state(Some(hosted))));
+    let params = json!({ "sessionId": "acp-1", "prompt": [{ "type": "text", "text": "hello" }] });
+    let admission = admit_prompt(&params, &state).await.unwrap();
+    let mut turn = std::pin::pin!(prompt_turn(json!(1), params, &admission, &link, &state));
+    assert!(futures::poll!(&mut turn).is_pending());
+    let sent = fake.expect(|_| None).await;
+    assert!(matches!(
+        &sent,
+        DaemonCommand::PromptAndWait { active_session_id, .. } if active_session_id == "daemon-1"
+    ));
+    handle_session_event_frame(&link, &state, &live_chunk("daemon-1", "answer")).await;
+    let ack = fake.pending.lock().unwrap().drain().next().unwrap().1;
+    ack.send(wire_reply(&sent)).unwrap();
+
+    // Complete the first two settlement reads on the original worker.
+    let mut pre_rehost = 0;
+    while pre_rehost < 2 {
+        tokio::select! {
+            reply = &mut turn => panic!("turn finished before rehost: {reply}"),
+            command = fake.expect(|command| Some(wire_reply(&command))) => {
+                let target = match &command {
+                    DaemonCommand::WaitForHeadlessCompletion { active_session_id, .. }
+                    | DaemonCommand::GetRlmChildren { active_session_id, .. } => {
+                        active_session_id.as_str()
+                    }
+                    other => panic!("unexpected pre-rehost settlement command: {other:?}"),
+                };
+                assert_eq!(target, "daemon-1");
+                pre_rehost += 1;
+            }
+        }
+    }
+
+    // A real same-connection rehost moves the hosted session to daemon-2
+    // while the delivered response's settlement is still in flight.
+    let mut moved = binding_frame("daemon-1", "daemon-2");
+    moved["sessionId"] = json!("acp-1");
+    fake.queue_binding(moved).await;
+    let Some(LinkFrame::SessionBinding(frame)) = link.next_frame().await else {
+        panic!("expected queued binding");
+    };
+    assert!(handle_session_binding_frame(&link, &state, &frame).await);
+    drop(frame);
+    let attach = fake.expect(|command| Some(wire_reply(&command))).await;
+    assert!(matches!(
+        attach,
+        DaemonCommand::Attach { active_session_id, .. } if active_session_id == "daemon-2"
+    ));
+    let resolved = resolve_attached_daemon_session(&state, |guard| {
+        guard
+            .session
+            .as_ref()
+            .filter(|hosted| hosted.acp_session_id == "acp-1")
+            .map(|hosted| (hosted.daemon_active_session_id.clone(), ()))
+    })
+    .await;
+    assert_eq!(
+        resolved.map(|(active, ())| active).as_deref(),
+        Some("daemon-2")
+    );
+
+    let reply = loop {
+        tokio::select! {
+            reply = &mut turn => break reply,
+            command = fake.expect(|command| Some(wire_reply(&command))) => {
+                let target = match &command {
+                    DaemonCommand::WaitForHeadlessCompletion { active_session_id, .. }
+                    | DaemonCommand::GetRlmChildren { active_session_id, .. }
+                    | DaemonCommand::GetSessionStats { active_session_id, .. }
+                    | DaemonCommand::GetSemanticEdges { active_session_id, .. } => {
+                        active_session_id.as_str()
+                    }
+                    DaemonCommand::PromptAndWait { .. } => {
+                        panic!("prompt replayed after rehost")
+                    }
+                    other => panic!("unexpected settlement command after rehost: {other:?}"),
+                };
+                assert_eq!(target, "daemon-2");
+            }
+        }
+    };
+    assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    let mut chunks = Vec::new();
+    while let Ok(frame) = frames.try_recv() {
+        if let Some(text) = frame["params"]["update"]["content"]["text"].as_str() {
+            chunks.push(text.to_string());
+        }
+    }
+    assert_eq!(chunks, ["answer"]);
+    release_turn_slot(&state, &admission).await;
+}

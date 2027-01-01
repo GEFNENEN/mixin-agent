@@ -2451,7 +2451,7 @@ async fn prompt_turn(
         },
         rest: Map::default(),
     };
-    let (hosted_daemon_session_id, producer, turn_id, response, generation) = loop {
+    let (hosted_daemon_session_id, producer, turn_id, response, generation) = 'enqueue: loop {
         // A new prompt can wait for the next generation. Cancellation must
         // wake this wait even if the supervisor never comes back.
         let generation = tokio::select! {
@@ -2482,55 +2482,101 @@ async fn prompt_turn(
             return cancelled_response(&id);
         };
         let turn_id = producer.begin_prompt().await;
-        // Re-check the turn and binding under the same lock as cancellation
-        // and session_binding. Release it immediately after synchronous enqueue.
-        let mut guard = state.lock().await;
-        let Some((live_id, turn)) = guard.session.as_mut().and_then(|hosted| {
-            let turn = hosted.turn.as_mut()?;
-            (turn.admission_id == admission_id && !turn.cancellation.is_cancelled())
-                .then_some((&hosted.daemon_active_session_id, turn))
-        }) else {
-            drop(guard);
-            producer.finish_prompt(turn_id).await;
-            return cancelled_response(&id);
+        let mut binding_guard = None;
+        let sent = loop {
+            let sent = {
+                let mut guard = state.lock().await;
+                let rehost_attach_pending = guard
+                    .pending_rehost_attach
+                    .get(&target)
+                    .is_some_and(|rx| !*rx.borrow());
+                let Some((live_id, turn)) = guard.session.as_mut().and_then(|hosted| {
+                    let turn = hosted.turn.as_mut()?;
+                    (turn.admission_id == admission_id && !turn.cancellation.is_cancelled())
+                        .then_some((&hosted.daemon_active_session_id, turn))
+                }) else {
+                    drop(guard);
+                    drop(binding_guard.take());
+                    producer.finish_prompt(turn_id).await;
+                    return cancelled_response(&id);
+                };
+                if *live_id != target || rehost_attach_pending {
+                    drop(guard);
+                    drop(binding_guard.take());
+                    producer.finish_prompt(turn_id).await;
+                    continue 'enqueue;
+                }
+                if let DaemonCommand::PromptAndWait {
+                    active_session_id, ..
+                } = &mut prompt
+                {
+                    active_session_id.clone_from(&target);
+                }
+                let turn_target = RequestTarget::Prompt(generation);
+                let sent = match binding_guard.take() {
+                    Some(binding) => link.dispatch_after_binding(&prompt, turn_target, binding),
+                    None => link.dispatch_to(&prompt, turn_target),
+                };
+                if sent.is_ok() {
+                    turn.enqueued = true;
+                }
+                sent
+            };
+            match sent {
+                Ok(reply) => break Ok(reply),
+                Err(error)
+                    if matches!(
+                        error.downcast_ref(),
+                        Some(DaemonConnectionError::BindingPending)
+                    ) =>
+                {
+                    // A fair write guard before the state recheck keeps a
+                    // notification reader stream from overtaking this first
+                    // send forever. Never wait for it while holding ACP state.
+                    let acquired = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => None,
+                        guard = link.begin_binding_commit(RequestTarget::Prompt(generation)) => Some(guard),
+                    };
+                    match acquired {
+                        Some(Ok(guard)) => binding_guard = Some(guard),
+                        Some(Err(error))
+                            if matches!(
+                                error.downcast_ref(),
+                                Some(DaemonConnectionError::ClosedBeforeSend)
+                            ) =>
+                        {
+                            drop(binding_guard.take());
+                            producer.finish_prompt(turn_id).await;
+                            continue 'enqueue;
+                        }
+                        Some(Err(error)) => break Err(error),
+                        None => {
+                            drop(binding_guard.take());
+                            producer.finish_prompt(turn_id).await;
+                            return cancelled_response(&id);
+                        }
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.downcast_ref(),
+                        Some(DaemonConnectionError::ClosedBeforeSend)
+                    ) =>
+                {
+                    drop(binding_guard.take());
+                    producer.finish_prompt(turn_id).await;
+                    continue 'enqueue;
+                }
+                Err(error) => break Err(error),
+            }
         };
-        if *live_id != target {
-            drop(guard);
-            producer.finish_prompt(turn_id).await;
-            continue;
-        }
-        if let DaemonCommand::PromptAndWait {
-            active_session_id, ..
-        } = &mut prompt
-        {
-            active_session_id.clone_from(&target);
-        }
-        let turn_target = RequestTarget::Prompt(generation);
-        let sent = link.dispatch_to(&prompt, turn_target);
-        if sent.is_ok() {
-            turn.enqueued = true;
-        }
-        drop(guard);
         let response = match sent {
             Ok((_, reply)) => DaemonLink::receive_until_close(reply).await,
-            Err(error)
-                if matches!(
-                    error.downcast_ref(),
-                    Some(
-                        DaemonConnectionError::BindingPending
-                            | DaemonConnectionError::ClosedBeforeSend
-                    )
-                ) =>
-            {
-                // Nothing reached the writer. Resolve the next live id before
-                // dispatching, without cloning or replaying the prompt.
-                producer.finish_prompt(turn_id).await;
-                continue;
-            }
             Err(error) => Err(error),
         };
         match response {
-            Ok(response) => break (target, producer, turn_id, response, generation),
+            Ok(response) => break 'enqueue (target, producer, turn_id, response, generation),
             Err(error) => {
                 publish_error_boundary(&producer, turn_id).await;
                 producer.finish_prompt(turn_id).await;
@@ -2855,8 +2901,9 @@ async fn publish_error_boundary(producer: &Arc<UpdateProducer>, turn_id: u64) {
         .await;
 }
 
-/// A control read fails fast. Only a successful prompt can wait for a
-/// pending notification, and only before enqueueing its next observation.
+/// A control read fails fast. A successful prompt's settlement read may wait
+/// for a pending binding update or rehost attach, always re-resolving the
+/// latest live worker for the same ACP session before enqueueing.
 #[derive(Clone, Copy)]
 enum SessionRead<'a> {
     Immediate(RequestTarget),
@@ -2873,11 +2920,15 @@ impl SessionRead<'_> {
     async fn request(
         self,
         link: &DaemonLink,
-        worker: &str,
-        command: DaemonCommand,
+        active_session_id: &str,
+        make_command: impl Fn(&str) -> DaemonCommand,
     ) -> anyhow::Result<pa_types::daemon::DaemonResponse> {
         let (state, generation, session_id, admission_id, cancel) = match self {
-            Self::Immediate(target) => return link.request_on(command, target).await,
+            Self::Immediate(target) => {
+                return link
+                    .request_on(make_command(active_session_id), target)
+                    .await;
+            }
             Self::Turn {
                 state,
                 generation,
@@ -2888,41 +2939,75 @@ impl SessionRead<'_> {
         };
         let target = RequestTarget::Prompt(generation);
         let mut binding_guard = None;
-        let pending = loop {
-            let sent = {
+        let (pending, wait_for_headless) = loop {
+            let (pending_attach, sent, wait_for_headless) = {
                 let guard = state.lock().await;
-                if turn_cancelled(&guard, admission_id)
-                    || !guard.session.as_ref().is_some_and(|hosted| {
-                        hosted.acp_session_id == session_id
-                            && hosted.daemon_active_session_id == worker
-                    })
-                {
+                if turn_cancelled(&guard, admission_id) {
                     return Err(DaemonConnectionError::LostResponse.into());
                 }
-                match binding_guard.take() {
-                    Some(binding) => link.dispatch_after_binding(&command, target, binding),
-                    None => link.dispatch_to(&command, target),
+                let Some(live_id) = guard
+                    .session
+                    .as_ref()
+                    .filter(|hosted| hosted.acp_session_id == session_id)
+                    .map(|hosted| hosted.daemon_active_session_id.clone())
+                else {
+                    return Err(DaemonConnectionError::LostResponse.into());
+                };
+                let pending_attach = guard
+                    .pending_rehost_attach
+                    .get(&live_id)
+                    .filter(|rx| !*rx.borrow())
+                    .cloned();
+                if pending_attach.is_some() {
+                    (pending_attach, None, false)
+                } else {
+                    let command = make_command(&live_id);
+                    let wait_for_headless =
+                        matches!(&command, DaemonCommand::WaitForHeadlessCompletion { .. });
+                    let sent = match binding_guard.take() {
+                        Some(binding) => link.dispatch_after_binding(&command, target, binding),
+                        None => link.dispatch_to(&command, target),
+                    };
+                    (None, Some(sent), wait_for_headless)
                 }
             };
+            if let Some(mut rx) = pending_attach {
+                // Never hold the binding guard while waiting for a rehost attach.
+                binding_guard = None;
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return Err(DaemonConnectionError::LostResponse.into()),
+                    _ = rx.wait_for(|done| *done) => {}
+                }
+                continue;
+            }
+            let Some(sent) = sent else {
+                unreachable!("a dispatch result accompanies no pending attach");
+            };
             match sent {
+                Ok(reply) => break (reply, wait_for_headless),
                 Err(error)
                     if matches!(
                         error.downcast_ref(),
                         Some(DaemonConnectionError::BindingPending)
                     ) =>
                 {
-                    // The consumer needs ACP state to apply the move. Keep the
-                    // binding write guard through the recheck and enqueue so a
-                    // continuous notification stream cannot starve settlement.
+                    // Wait outside ACP state for a fair binding write turn,
+                    // then rebuild for the latest same-session worker under
+                    // the next locked recheck.
                     binding_guard = Some(tokio::select! {
+                        biased;
                         () = cancel.cancelled() => return Err(DaemonConnectionError::LostResponse.into()),
                         ready = link.begin_binding_commit(target) => ready?,
                     });
                 }
-                result => break result?,
+                result => {
+                    let pending = result?;
+                    break (pending, wait_for_headless);
+                }
             }
         };
-        if matches!(command, DaemonCommand::WaitForHeadlessCompletion { .. }) {
+        if wait_for_headless {
             DaemonLink::receive_until_close(pending.1).await
         } else {
             link.receive_response(pending).await
@@ -2959,16 +3044,14 @@ async fn fetch_autonomous_status(
     target: SessionRead<'_>,
 ) -> anyhow::Result<HeadlessCompletionStatus> {
     let response = target
-        .request(
-            link,
-            active_session_id,
+        .request(link, active_session_id, |session_id| {
             DaemonCommand::WaitForHeadlessCompletion {
                 id: None,
-                active_session_id: active_session_id.to_string(),
+                active_session_id: session_id.to_string(),
                 wait_for_rlm_quiescence: wait_for_rlm_quiescence.then_some(true),
                 rest: Map::default(),
-            },
-        )
+            }
+        })
         .await?;
     if !response.success {
         anyhow::bail!(response
@@ -3008,15 +3091,13 @@ async fn fetch_rlm_children(
     target: SessionRead<'_>,
 ) -> anyhow::Result<Vec<Value>> {
     let response = target
-        .request(
-            link,
-            active_session_id,
+        .request(link, active_session_id, |session_id| {
             DaemonCommand::GetRlmChildren {
                 id: None,
-                active_session_id: active_session_id.to_string(),
+                active_session_id: session_id.to_string(),
                 rest: Map::default(),
-            },
-        )
+            }
+        })
         .await?;
     if !response.success {
         anyhow::bail!(response
@@ -3042,15 +3123,13 @@ async fn fetch_semantic_edges_meta(
     target: SessionRead<'_>,
 ) -> Option<Value> {
     let response = target
-        .request(
-            link,
-            active_session_id,
+        .request(link, active_session_id, |session_id| {
             DaemonCommand::GetSemanticEdges {
                 id: None,
-                active_session_id: active_session_id.to_string(),
+                active_session_id: session_id.to_string(),
                 rest: Map::default(),
-            },
-        )
+            }
+        })
         .await
         .ok()?;
     if !response.success {
@@ -3070,15 +3149,13 @@ async fn fetch_session_cost(
     target: SessionRead<'_>,
 ) -> Option<f64> {
     let response = target
-        .request(
-            link,
-            active_session_id,
+        .request(link, active_session_id, |session_id| {
             DaemonCommand::GetSessionStats {
                 id: None,
-                active_session_id: active_session_id.to_string(),
+                active_session_id: session_id.to_string(),
                 rest: Map::default(),
-            },
-        )
+            }
+        })
         .await
         .ok()?;
     if !response.success {
